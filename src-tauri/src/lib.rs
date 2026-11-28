@@ -249,6 +249,8 @@ pub fn run() {
             app_settings::get_app_settings,
             app_settings::validate_app_settings,
             app_settings::save_app_settings,
+            app_settings::get_media_tools_status,
+            app_settings::verify_media_tool,
             updater::is_updater_configured,
             network::get_network_interfaces,
             network::test_connectivity,

@@ -210,6 +210,15 @@ type DownloadSettings = {
   notifyOnFailure: boolean;
 };
 
+type MediaToolInfo = {
+  tool: "yt-dlp" | "ffmpeg" | "ffprobe";
+  path: string | null;
+  status: "verified" | "missing" | "invalid";
+  downloadUrl: string;
+  expectedSha256: string;
+  message: string | null;
+};
+
 type AppSettings = {
   launchOnStartup: boolean;
   minimizeToTray: boolean;
@@ -222,6 +231,12 @@ type AppSettings = {
   networkAlertFailureThreshold: number;
   networkAlertCooldownSeconds: number;
   autoCheckUpdates: boolean;
+  ytdlpToolPath?: string | null;
+  ytdlpToolStatus?: string | null;
+  ffmpegToolPath?: string | null;
+  ffmpegToolStatus?: string | null;
+  ffprobeToolPath?: string | null;
+  ffprobeToolStatus?: string | null;
 };
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -236,6 +251,12 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   networkAlertFailureThreshold: 3,
   networkAlertCooldownSeconds: 300,
   autoCheckUpdates: false,
+  ytdlpToolPath: null,
+  ytdlpToolStatus: null,
+  ffmpegToolPath: null,
+  ffmpegToolStatus: null,
+  ffprobeToolPath: null,
+  ffprobeToolStatus: null,
 };
 
 type UpdateStatus =
@@ -940,6 +961,14 @@ function SettingsPage({
     ? Math.min(100, Math.round(downloadedBytes / updateContentLength * 100))
     : null;
 
+  const [mediaTools, setMediaTools] = useState<MediaToolInfo[]>([]);
+  const [toolPaths, setToolPaths] = useState<Record<string, string>>({
+    "yt-dlp": settings.ytdlpToolPath ?? "",
+    ffmpeg: settings.ffmpegToolPath ?? "",
+    ffprobe: settings.ffprobeToolPath ?? "",
+  });
+  const [verifyingTool, setVerifyingTool] = useState<string | null>(null);
+
   const refreshBrowserStatus = useCallback(async () => {
     try {
       setBrowserStatus(await invoke<BrowserBridgeStatus>("get_browser_bridge_status"));
@@ -951,6 +980,54 @@ function SettingsPage({
       });
     }
   }, []);
+
+  const verifyMediaTool = useCallback(async (tool: MediaToolInfo["tool"], candidatePath: string) => {
+    setVerifyingTool(tool);
+    setFeedback(null);
+    try {
+      const updated = await invoke<MediaToolInfo>("verify_media_tool", { tool, path: candidatePath });
+      setMediaTools((current) => {
+        const exists = current.some((item) => item.tool === tool);
+        return exists
+          ? current.map((item) => (item.tool === tool ? updated : item))
+          : [...current, updated];
+      });
+      if (updated.path) {
+        setToolPaths((current) => ({ ...current, [tool]: updated.path ?? "" }));
+      }
+      if (updated.status === "verified") {
+        setFeedback({ kind: "success", message: `${tool} verified and installed into FluxNet's trusted tools directory.` });
+      } else {
+        setFeedback({ kind: "error", message: updated.message ?? `${tool} verification failed.` });
+      }
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message: `Could not verify ${tool}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      setVerifyingTool(null);
+    }
+  }, []);
+
+  const browseMediaTool = useCallback(async (tool: MediaToolInfo["tool"]) => {
+    try {
+      const selected = await openDialog({
+        multiple: false,
+        title: `Select ${tool}.exe`,
+        filters: [{ name: "Executable", extensions: ["exe"] }],
+      });
+      if (typeof selected === "string") {
+        setToolPaths((current) => ({ ...current, [tool]: selected }));
+        await verifyMediaTool(tool, selected);
+      }
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message: `Could not open file picker for ${tool}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }, [verifyMediaTool]);
 
   useEffect(() => {
     let disposed = false;
@@ -971,10 +1048,19 @@ function SettingsPage({
     void Promise.all([
       invoke<DownloadSettings>("get_download_settings"),
       invoke<BrowserBridgeStatus>("get_browser_bridge_status"),
-    ]).then(([downloads, browser]) => {
+      invoke<MediaToolInfo[]>("get_media_tools_status").catch(() => [] as MediaToolInfo[]),
+    ]).then(([downloads, browser, tools]) => {
       if (disposed) return;
       setDownloadSettings(downloads);
       setBrowserStatus(browser);
+      setMediaTools(tools);
+      setToolPaths((current) => {
+        const next = { ...current };
+        for (const item of tools) {
+          if (item.path) next[item.tool] = item.path;
+        }
+        return next;
+      });
     }).catch((error: unknown) => {
       if (!disposed) {
         setFeedback({
@@ -1234,6 +1320,66 @@ function SettingsPage({
             </label>
           </div>
         )}
+      </section>
+
+      <section className="panel settings-section">
+        <div className="panel-heading"><div><div className="eyebrow">USER-PROVIDED MEDIA ENGINE</div><h2>Tools</h2></div></div>
+        <div className="settings-grid">
+          {(["yt-dlp", "ffmpeg", "ffprobe"] as const).map((toolName) => {
+            const info = mediaTools.find((item) => item.tool === toolName);
+            const status = info?.status ?? "missing";
+            const statusLabel = status === "verified"
+              ? "FOUND + verified"
+              : status === "invalid"
+                ? "INVALID — wrong size or SHA"
+                : "MISSING";
+            return (
+              <div key={toolName} className="settings-field settings-folder-field">
+                <span>
+                  {toolName} ·{" "}
+                  <strong className={status === "verified" ? "is-connected" : "is-disconnected"}>
+                    {verifyingTool === toolName ? "Verifying…" : statusLabel}
+                  </strong>
+                </span>
+                <div className="settings-folder-row">
+                  <input
+                    value={toolPaths[toolName] ?? ""}
+                    onChange={(event) => {
+                      const val = event.currentTarget.value;
+                      setToolPaths((current) => ({ ...current, [toolName]: val }));
+                    }}
+                    placeholder={`Select verified ${toolName}.exe`}
+                    aria-label={`${toolName} executable path`}
+                  />
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={verifyingTool !== null}
+                    onClick={() => void browseMediaTool(toolName)}
+                  >
+                    Browse
+                  </button>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={verifyingTool !== null}
+                    onClick={() => void verifyMediaTool(toolName, toolPaths[toolName] ?? "")}
+                  >
+                    Verify
+                  </button>
+                </div>
+                {info && status !== "verified" && (
+                  <small className="settings-note">
+                    Download from {info.downloadUrl} · SHA-256: {info.expectedSha256}
+                  </small>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <p className="settings-note">
+          FluxNet verifies each binary’s exact file size and SHA-256 before copying it into its trusted tools directory. Unverified binaries are never executed.
+        </p>
       </section>
 
       <section className="panel settings-section">
@@ -2890,6 +3036,7 @@ function VideoDetectionPage({ defaultDownloadDirectory }: { defaultDownloadDirec
         pageTitle: resource.pageTitle,
         pageDomain: resource.pageDomain,
         mediaType: resource.mediaType,
+        preferredFilename: resource.filename,
         directory: defaultDownloadDirectory,
       });
       const defaultPath = defaultDownloadDirectory

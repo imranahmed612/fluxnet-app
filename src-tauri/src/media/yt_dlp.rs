@@ -29,7 +29,15 @@ pub(crate) const VERIFIED_YTDLP_SHA256: [u8; 32] = [
     0xe9, 0xac, 0x13, 0x96, 0x22, 0x8c, 0x89, 0x90, 0xb8, 0xd3, 0x41, 0x6d, 0x6d, 0x17, 0x7a, 0x7d,
 ];
 #[cfg(windows)]
-const VERIFIED_YTDLP_UNAVAILABLE_MSG: &str = "The verified yt-dlp media engine is not available.";
+pub(crate) const YTDLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.10.26";
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_YTDLP_SHA256_HEX: &str =
+    "F5389D3698ECDE4EF06F4E6B1CE0294FE9AC1396228C8990B8D3416D6D177A7D";
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_YTDLP_UNAVAILABLE_MSG: &str = "Missing or unverified yt-dlp tool. Download yt-dlp 2026.10.26 from https://github.com/yt-dlp/yt-dlp/releases/tag/2026.10.26 (expected SHA-256: F5389D3698ECDE4EF06F4E6B1CE0294FE9AC1396228C8990B8D3416D6D177A7D) and verify it in Settings -> Tools.";
 
 #[cfg(windows)]
 struct RuntimeTempDir {
@@ -2286,20 +2294,24 @@ pub(crate) fn verify_ytdlp_executable(candidate: &Path) -> Result<PathBuf, Strin
 }
 
 #[cfg(windows)]
-fn collect_trusted_release_candidates(app: Option<&tauri::AppHandle>) -> Vec<PathBuf> {
-    use tauri::Manager;
+pub(crate) fn trusted_tools_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("tools")
+}
 
+#[cfg(windows)]
+pub(crate) fn collect_release_candidates_with_app_data(
+    app_data_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(app) = app {
-        if let Ok(resource_dir) = app.path().resource_dir() {
-            candidates.push(resource_dir.join("yt-dlp.exe"));
-            candidates.push(resource_dir.join("binaries").join("yt-dlp.exe"));
-            candidates.push(resource_dir.join("tools").join("yt-dlp.exe"));
-        }
-        if let Ok(app_data_dir) = app.path().app_data_dir() {
-            candidates.push(app_data_dir.join("tools").join("yt-dlp.exe"));
-            candidates.push(app_data_dir.join("yt-dlp.exe"));
-        }
+    if let Some(app_data_dir) = app_data_dir {
+        candidates.push(trusted_tools_dir(app_data_dir).join("yt-dlp.exe"));
+        candidates.push(app_data_dir.join("yt-dlp.exe"));
+    }
+    if let Some(resource_dir) = resource_dir {
+        candidates.push(resource_dir.join("yt-dlp.exe"));
+        candidates.push(resource_dir.join("binaries").join("yt-dlp.exe"));
+        candidates.push(resource_dir.join("tools").join("yt-dlp.exe"));
     }
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(exe_dir) = current_exe.parent() {
@@ -2308,6 +2320,15 @@ fn collect_trusted_release_candidates(app: Option<&tauri::AppHandle>) -> Vec<Pat
         }
     }
     candidates
+}
+
+#[cfg(windows)]
+fn collect_trusted_release_candidates(app: Option<&tauri::AppHandle>) -> Vec<PathBuf> {
+    use tauri::Manager;
+
+    let app_data_dir = app.and_then(|app| app.path().app_data_dir().ok());
+    let resource_dir = app.and_then(|app| app.path().resource_dir().ok());
+    collect_release_candidates_with_app_data(app_data_dir.as_deref(), resource_dir.as_deref())
 }
 
 #[cfg(windows)]
@@ -2823,6 +2844,42 @@ mod tests {
                 .unwrap_err();
         assert_eq!(missing_err, VERIFIED_YTDLP_UNAVAILABLE_MSG);
         std::fs::remove_dir_all(dir).unwrap();
+
+        // Part 10: Release-profile trusted tools directory resolves a valid pinned binary
+        // and fails closed on a tampered binary (never falls back to unverified).
+        let app_data = unique_workspace("trusted-tools-release");
+        let tools_dir = trusted_tools_dir(&app_data);
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        let release_candidates_with_tools =
+            collect_release_candidates_with_app_data(Some(&app_data), None);
+        assert_eq!(release_candidates_with_tools[0], tools_dir.join("yt-dlp.exe"));
+        assert!(release_candidates_with_tools.iter().all(|path| {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            !lower.contains("experiments") && !lower.contains("media-engine-poc")
+        }));
+
+        if let Ok(real_pinned) = resolve_verified_executable(None) {
+            let installed = tools_dir.join("yt-dlp.exe");
+            std::fs::copy(&real_pinned, &installed).unwrap();
+            let resolved =
+                resolve_verified_executable_from_candidates(&release_candidates_with_tools)
+                    .expect("valid pinned yt-dlp in trusted tools dir must resolve in release profile");
+            assert_eq!(
+                resolved,
+                strip_verbatim_drive_prefix(&std::fs::canonicalize(&installed).unwrap())
+            );
+
+            // Tamper with the binary in the trusted tools directory -> must fail closed.
+            std::fs::write(&installed, b"tampered-ytdlp-binary").unwrap();
+            let tampered_err =
+                resolve_verified_executable_from_candidates(&release_candidates_with_tools)
+                    .unwrap_err();
+            assert_eq!(tampered_err, VERIFIED_YTDLP_UNAVAILABLE_MSG);
+            assert!(tampered_err.contains("yt-dlp"));
+            assert!(tampered_err.contains(YTDLP_DOWNLOAD_URL));
+            assert!(tampered_err.contains(VERIFIED_YTDLP_SHA256_HEX));
+        }
+        std::fs::remove_dir_all(&app_data).unwrap();
 
         if let Ok(resolved) = resolve_verified_executable(None) {
             assert!(resolved.is_absolute());

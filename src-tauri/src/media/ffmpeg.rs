@@ -34,11 +34,21 @@ pub(crate) const VERIFIED_FFPROBE_SHA256: [u8; 32] = [
 ];
 
 #[cfg(windows)]
-const VERIFIED_FFMPEG_UNAVAILABLE_MSG: &str = "The verified FFmpeg media processor is not available.";
+pub(crate) const FFMPEG_DOWNLOAD_URL: &str = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-9.0.zip";
 
 #[cfg(windows)]
-const VERIFIED_FFPROBE_UNAVAILABLE_MSG: &str =
-    "The verified ffprobe media inspector is not available.";
+pub(crate) const VERIFIED_FFMPEG_SHA256_HEX: &str =
+    "113100D755A0AFDBA73A45722047B1AFBDF8500EA64FB556F6E9AD3AD5B154F5";
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_FFPROBE_SHA256_HEX: &str =
+    "D8E59E55129460F77A1DC9C40B5BA90846558FB35DABE21B96A2C1F0FE78C360";
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_FFMPEG_UNAVAILABLE_MSG: &str = "Missing or unverified FFmpeg tool. Download BtbN LGPL FFmpeg 9.0.2 from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-9.0.zip (expected ffmpeg.exe SHA-256: 113100D755A0AFDBA73A45722047B1AFBDF8500EA64FB556F6E9AD3AD5B154F5) and verify it in Settings -> Tools.";
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_FFPROBE_UNAVAILABLE_MSG: &str = "Missing or unverified ffprobe tool. Download BtbN LGPL FFmpeg 9.0.2 from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-9.0.zip (expected ffprobe.exe SHA-256: D8E59E55129460F77A1DC9C40B5BA90846558FB35DABE21B96A2C1F0FE78C360) and verify it in Settings -> Tools.";
 
 #[allow(dead_code)]
 pub(crate) const FFMPEG_WALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -710,23 +720,20 @@ fn verify_pinned_tool_executable(
 }
 
 #[cfg(windows)]
-fn collect_trusted_release_tool_candidates(
-    app: Option<&tauri::AppHandle>,
+pub(crate) fn collect_release_tool_candidates_with_app_data(
+    app_data_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
     binary_name: &str,
 ) -> Vec<PathBuf> {
-    use tauri::Manager;
-
     let mut candidates = Vec::new();
-    if let Some(app) = app {
-        if let Ok(resource_dir) = app.path().resource_dir() {
-            candidates.push(resource_dir.join(binary_name));
-            candidates.push(resource_dir.join("binaries").join(binary_name));
-            candidates.push(resource_dir.join("tools").join(binary_name));
-        }
-        if let Ok(app_data_dir) = app.path().app_data_dir() {
-            candidates.push(app_data_dir.join("tools").join(binary_name));
-            candidates.push(app_data_dir.join(binary_name));
-        }
+    if let Some(app_data_dir) = app_data_dir {
+        candidates.push(app_data_dir.join("tools").join(binary_name));
+        candidates.push(app_data_dir.join(binary_name));
+    }
+    if let Some(resource_dir) = resource_dir {
+        candidates.push(resource_dir.join(binary_name));
+        candidates.push(resource_dir.join("binaries").join(binary_name));
+        candidates.push(resource_dir.join("tools").join(binary_name));
     }
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(exe_dir) = current_exe.parent() {
@@ -735,6 +742,22 @@ fn collect_trusted_release_tool_candidates(
         }
     }
     candidates
+}
+
+#[cfg(windows)]
+fn collect_trusted_release_tool_candidates(
+    app: Option<&tauri::AppHandle>,
+    binary_name: &str,
+) -> Vec<PathBuf> {
+    use tauri::Manager;
+
+    let app_data_dir = app.and_then(|app| app.path().app_data_dir().ok());
+    let resource_dir = app.and_then(|app| app.path().resource_dir().ok());
+    collect_release_tool_candidates_with_app_data(
+        app_data_dir.as_deref(),
+        resource_dir.as_deref(),
+        binary_name,
+    )
 }
 
 #[cfg(windows)]
@@ -779,6 +802,32 @@ fn collect_tool_candidates_for_profile(
 
 #[cfg(windows)]
 #[allow(dead_code)]
+pub(crate) fn resolve_verified_ffmpeg_from_candidates(
+    candidates: &[PathBuf],
+) -> Result<PathBuf, String> {
+    for candidate in candidates {
+        if let Ok(verified) = verify_ffmpeg_executable(candidate) {
+            return Ok(verified);
+        }
+    }
+    Err(VERIFIED_FFMPEG_UNAVAILABLE_MSG.into())
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn resolve_verified_ffprobe_from_candidates(
+    candidates: &[PathBuf],
+) -> Result<PathBuf, String> {
+    for candidate in candidates {
+        if let Ok(verified) = verify_ffprobe_executable(candidate) {
+            return Ok(verified);
+        }
+    }
+    Err(VERIFIED_FFPROBE_UNAVAILABLE_MSG.into())
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn resolve_verified_ffmpeg_executable(
     app: Option<&tauri::AppHandle>,
 ) -> Result<PathBuf, String> {
@@ -788,12 +837,7 @@ pub(crate) fn resolve_verified_ffmpeg_executable(
         &["FLUXNET_FFMPEG_REAL_EXE", "FLUXNET_FFMPEG_EXE"],
         cfg!(any(test, debug_assertions)),
     );
-    for candidate in &candidates {
-        if let Ok(verified) = verify_ffmpeg_executable(candidate) {
-            return Ok(verified);
-        }
-    }
-    Err(VERIFIED_FFMPEG_UNAVAILABLE_MSG.into())
+    resolve_verified_ffmpeg_from_candidates(&candidates)
 }
 
 #[cfg(windows)]
@@ -807,12 +851,7 @@ pub(crate) fn resolve_verified_ffprobe_executable(
         &["FLUXNET_FFPROBE_REAL_EXE", "FLUXNET_FFPROBE_EXE"],
         cfg!(any(test, debug_assertions)),
     );
-    for candidate in &candidates {
-        if let Ok(verified) = verify_ffprobe_executable(candidate) {
-            return Ok(verified);
-        }
-    }
-    Err(VERIFIED_FFPROBE_UNAVAILABLE_MSG.into())
+    resolve_verified_ffprobe_from_candidates(&candidates)
 }
 
 #[cfg(windows)]
@@ -1567,5 +1606,37 @@ mod tests {
         );
 
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn trusted_tools_directory_rejects_tampered_and_prioritizes_release_tools_dir() {
+        let app_data = std::env::temp_dir().join(format!(
+            "fluxnet-trusted-ffmpeg-release-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let tools_dir = app_data.join("tools");
+        std::fs::create_dir_all(&tools_dir).unwrap();
+
+        let release_candidates =
+            collect_release_tool_candidates_with_app_data(Some(&app_data), None, "ffmpeg.exe");
+        assert_eq!(release_candidates[0], tools_dir.join("ffmpeg.exe"));
+        assert!(release_candidates.iter().all(|path| {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            !lower.contains("experiments") && !lower.contains("media-engine-poc")
+        }));
+
+        // Tampered ffmpeg.exe in trusted tools dir must fail closed with actionable guidance.
+        std::fs::write(tools_dir.join("ffmpeg.exe"), b"tampered-ffmpeg-binary").unwrap();
+        let err = resolve_verified_ffmpeg_from_candidates(&release_candidates).unwrap_err();
+        assert_eq!(err, VERIFIED_FFMPEG_UNAVAILABLE_MSG);
+        assert!(err.contains("FFmpeg"));
+        assert!(err.contains(FFMPEG_DOWNLOAD_URL));
+        assert!(err.contains(VERIFIED_FFMPEG_SHA256_HEX));
+
+        std::fs::remove_dir_all(app_data).unwrap();
     }
 }

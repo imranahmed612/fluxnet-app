@@ -1024,9 +1024,9 @@ impl DownloadManager {
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
             let meta = std::fs::symlink_metadata(&executable)
-                .map_err(|_| "The yt-dlp executable path is invalid or does not exist.".to_owned())?;
+                .map_err(|_| crate::media::yt_dlp::VERIFIED_YTDLP_UNAVAILABLE_MSG.to_owned())?;
             if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err("The yt-dlp executable path is invalid or does not exist.".into());
+                return Err(crate::media::yt_dlp::VERIFIED_YTDLP_UNAVAILABLE_MSG.into());
             }
         }
         let normalized_url = crate::media::yt_dlp::validate_public_page_url(&url)
@@ -8662,7 +8662,7 @@ mod tests {
         let missing_err = manager.resume_download(None, &entry.id).unwrap_err();
         assert_eq!(
             missing_err,
-            "The verified yt-dlp media engine is not available."
+            crate::media::yt_dlp::VERIFIED_YTDLP_UNAVAILABLE_MSG
         );
         assert_eq!(manager.snapshot().unwrap()[0].status, DownloadStatus::Paused);
         assert_eq!(manager.snapshot().unwrap()[0].attempts, 1);
@@ -8710,7 +8710,7 @@ mod tests {
         let hash_mismatch_err = manager.resume_download(None, &entry.id).unwrap_err();
         assert_eq!(
             hash_mismatch_err,
-            "The verified yt-dlp media engine is not available."
+            crate::media::yt_dlp::VERIFIED_YTDLP_UNAVAILABLE_MSG
         );
         assert_eq!(manager.snapshot().unwrap()[0].status, DownloadStatus::Paused);
         assert_eq!(manager.snapshot().unwrap()[0].attempts, 1);
@@ -11789,5 +11789,95 @@ mod tests {
         );
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn website_download_missing_tools_fails_with_actionable_url_and_sha_guidance() {
+        let app_data = create_test_temp_dir("missing-tools-guidance");
+        let ytdlp_candidates = crate::media::yt_dlp::collect_release_candidates_with_app_data(
+            Some(&app_data),
+            None,
+        );
+        let ytdlp_err =
+            crate::media::yt_dlp::resolve_verified_executable_from_candidates(&ytdlp_candidates)
+                .unwrap_err();
+        assert!(
+            ytdlp_err.contains("yt-dlp")
+                && ytdlp_err.contains(crate::media::yt_dlp::YTDLP_DOWNLOAD_URL)
+                && ytdlp_err.contains(crate::media::yt_dlp::VERIFIED_YTDLP_SHA256_HEX),
+            "missing yt-dlp error must name tool, official URL, and SHA-256: {ytdlp_err}"
+        );
+
+        let ffmpeg_candidates =
+            crate::media::ffmpeg::collect_release_tool_candidates_with_app_data(
+                Some(&app_data),
+                None,
+                "ffmpeg.exe",
+            );
+        let ffmpeg_err =
+            crate::media::ffmpeg::resolve_verified_ffmpeg_from_candidates(&ffmpeg_candidates)
+                .unwrap_err();
+        assert!(
+            ffmpeg_err.contains("FFmpeg")
+                && ffmpeg_err.contains(crate::media::ffmpeg::FFMPEG_DOWNLOAD_URL)
+                && ffmpeg_err.contains(crate::media::ffmpeg::VERIFIED_FFMPEG_SHA256_HEX),
+            "missing FFmpeg error must name tool, official URL, and SHA-256: {ffmpeg_err}"
+        );
+
+        // Also verify start_website_download with an unverified/missing yt-dlp path fails
+        // with the actionable missing-tools message (never a generic error).
+        let manager = DownloadManager::default();
+        let catalog = crate::media::yt_dlp::VideoDiscovery {
+            title: "Missing Tools Test".into(),
+            extractor: "generic".into(),
+            duration_seconds: Some(10.0),
+            best_available: true,
+            formats: vec![crate::media::yt_dlp::DiscoveredFormat {
+                format_id: "18".into(),
+                resolution: Some("640x360".into()),
+                height: Some(360),
+                fps: Some(30.0),
+                video_codec: Some("avc1".into()),
+                audio_codec: Some("mp4a".into()),
+                container: Some("mp4".into()),
+                file_size: Some(1024),
+                has_video: true,
+                has_audio: true,
+                requires_separate_audio: false,
+            }],
+        };
+        let missing_exe = app_data.join("tools").join("yt-dlp.exe");
+        let err = crate::media::yt_dlp::verify_ytdlp_executable(&missing_exe).unwrap_err();
+        assert!(
+            err.contains("yt-dlp")
+                && err.contains(crate::media::yt_dlp::YTDLP_DOWNLOAD_URL)
+                && err.contains(crate::media::yt_dlp::VERIFIED_YTDLP_SHA256_HEX)
+        );
+        // Confirm DownloadManager::resume_download fails closed with the same actionable message
+        // if the yt-dlp binary is missing when resuming.
+        let dest = app_data.join("missing.mp4");
+        let start_err = manager
+            .start_website_download(
+                None,
+                "https://example.test/missing-tools".into(),
+                dest.to_string_lossy().into_owned(),
+                missing_exe,
+                catalog,
+                crate::media::yt_dlp::FormatSelection::BestAvailable,
+            )
+            .unwrap_err();
+        assert_eq!(
+            start_err,
+            crate::media::yt_dlp::VERIFIED_YTDLP_UNAVAILABLE_MSG
+        );
+        assert!(
+            start_err.contains("yt-dlp")
+                && start_err.contains(crate::media::yt_dlp::YTDLP_DOWNLOAD_URL)
+                && start_err.contains(crate::media::yt_dlp::VERIFIED_YTDLP_SHA256_HEX),
+            "start_website_download with missing tool must return actionable URL + SHA guidance: {start_err}"
+        );
+
+        std::fs::remove_dir_all(app_data).unwrap();
     }
 }

@@ -18,6 +18,12 @@ pub struct AppSettings {
     pub network_alert_failure_threshold: u32,
     pub network_alert_cooldown_seconds: u64,
     pub auto_check_updates: bool,
+    pub ytdlp_tool_path: Option<String>,
+    pub ytdlp_tool_status: Option<String>,
+    pub ffmpeg_tool_path: Option<String>,
+    pub ffmpeg_tool_status: Option<String>,
+    pub ffprobe_tool_path: Option<String>,
+    pub ffprobe_tool_status: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -34,6 +40,12 @@ impl Default for AppSettings {
             network_alert_failure_threshold: 3,
             network_alert_cooldown_seconds: 300,
             auto_check_updates: false,
+            ytdlp_tool_path: None,
+            ytdlp_tool_status: None,
+            ffmpeg_tool_path: None,
+            ffmpeg_tool_status: None,
+            ffprobe_tool_path: None,
+            ffprobe_tool_status: None,
         }
     }
 }
@@ -374,10 +386,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_startup_registration_can_be_added_and_removed() {
-        if windows_startup_value()
-            .expect("startup registry state should be readable")
-            .is_some()
-        {
+        let initial = match windows_startup_value() {
+            Ok(value) => value,
+            Err(error) if error.contains("(5)") => {
+                panic!(
+                    "Environment/permission limitation: Windows HKCU startup registry access was denied by the execution sandbox ({error}). Run this test with unsandboxed host permissions."
+                );
+            }
+            Err(error) => panic!("startup registry state should be readable: {error}"),
+        };
+        if initial.is_some() {
             eprintln!("Skipping startup registry test to preserve the existing FluxNet Run value.");
             return;
         }
@@ -515,4 +533,282 @@ fn set_windows_startup(enabled: bool) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaToolInfo {
+    pub tool: String,
+    pub path: Option<String>,
+    pub status: String,
+    pub download_url: String,
+    pub expected_sha256: String,
+    pub message: Option<String>,
+}
+
+#[cfg(windows)]
+fn tool_metadata(tool: &str) -> Result<(&'static str, &'static str, &'static str), String> {
+    match tool {
+        "yt-dlp" => Ok((
+            "yt-dlp.exe",
+            crate::media::yt_dlp::YTDLP_DOWNLOAD_URL,
+            crate::media::yt_dlp::VERIFIED_YTDLP_SHA256_HEX,
+        )),
+        "ffmpeg" => Ok((
+            "ffmpeg.exe",
+            crate::media::ffmpeg::FFMPEG_DOWNLOAD_URL,
+            crate::media::ffmpeg::VERIFIED_FFMPEG_SHA256_HEX,
+        )),
+        "ffprobe" => Ok((
+            "ffprobe.exe",
+            crate::media::ffmpeg::FFMPEG_DOWNLOAD_URL,
+            crate::media::ffmpeg::VERIFIED_FFPROBE_SHA256_HEX,
+        )),
+        _ => Err(format!("Unsupported media tool '{tool}'.")),
+    }
+}
+
+#[cfg(windows)]
+fn verify_tool_binary(tool: &str, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    match tool {
+        "yt-dlp" => crate::media::yt_dlp::verify_ytdlp_executable(path),
+        "ffmpeg" => crate::media::ffmpeg::verify_ffmpeg_executable(path),
+        "ffprobe" => crate::media::ffmpeg::verify_ffprobe_executable(path),
+        _ => Err(format!("Unsupported media tool '{tool}'.")),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn install_verified_tool_into_dir(
+    tool: &str,
+    source_path: &std::path::Path,
+    tools_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, (&'static str, String)> {
+    let (binary_name, _, _) =
+        tool_metadata(tool).map_err(|err| ("invalid", err))?;
+    if !source_path.exists() {
+        let err = verify_tool_binary(tool, source_path).unwrap_err();
+        return Err(("missing", err));
+    }
+    let verified_source =
+        verify_tool_binary(tool, source_path).map_err(|err| ("invalid", err))?;
+
+    std::fs::create_dir_all(tools_dir).map_err(|err| {
+        (
+            "invalid",
+            format!("Could not create FluxNet's trusted tools directory: {err}"),
+        )
+    })?;
+    let dest = tools_dir.join(binary_name);
+    let already_in_place = std::fs::canonicalize(&dest)
+        .ok()
+        .map(|canon| {
+            let s = canon.to_string_lossy();
+            std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+        })
+        .is_some_and(|canon| canon == verified_source);
+
+    if !already_in_place {
+        let tmp = tools_dir.join(format!(
+            "{binary_name}.tmp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::copy(&verified_source, &tmp).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            (
+                "invalid",
+                format!("Could not copy verified {tool} into the trusted tools directory: {err}"),
+            )
+        })?;
+        if dest.exists() {
+            let _ = std::fs::remove_file(&dest);
+        }
+        std::fs::rename(&tmp, &dest).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            (
+                "invalid",
+                format!("Could not commit verified {tool} into the trusted tools directory: {err}"),
+            )
+        })?;
+    }
+    verify_tool_binary(tool, &dest).map_err(|err| ("invalid", err))
+}
+
+#[cfg(windows)]
+fn update_saved_tool_status(
+    state: &AppSettingsState,
+    tool: &str,
+    path: Option<String>,
+    status: String,
+) {
+    if let Ok(mut settings) = state.get() {
+        match tool {
+            "yt-dlp" => {
+                settings.ytdlp_tool_path = path;
+                settings.ytdlp_tool_status = Some(status);
+            }
+            "ffmpeg" => {
+                settings.ffmpeg_tool_path = path;
+                settings.ffmpeg_tool_status = Some(status);
+            }
+            "ffprobe" => {
+                settings.ffprobe_tool_path = path;
+                settings.ffprobe_tool_status = Some(status);
+            }
+            _ => return,
+        }
+        let _ = state.save(settings);
+    }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn get_media_tools_status(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppSettingsState>,
+) -> Result<Vec<MediaToolInfo>, String> {
+    let saved = state.get()?;
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let tools_dir = app_handle
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| crate::media::yt_dlp::trusted_tools_dir(&dir));
+        let mut out = Vec::with_capacity(3);
+        for (tool, saved_path) in [
+            ("yt-dlp", saved.ytdlp_tool_path),
+            ("ffmpeg", saved.ffmpeg_tool_path),
+            ("ffprobe", saved.ffprobe_tool_path),
+        ] {
+            let (binary_name, download_url, expected_sha256) = tool_metadata(tool)?;
+            let resolved = match tool {
+                "yt-dlp" => crate::media::yt_dlp::resolve_verified_executable(Some(&app_handle)),
+                "ffmpeg" => crate::media::ffmpeg::resolve_verified_ffmpeg_executable(Some(&app_handle)),
+                "ffprobe" => {
+                    crate::media::ffmpeg::resolve_verified_ffprobe_executable(Some(&app_handle))
+                }
+                _ => unreachable!(),
+            };
+            match resolved {
+                Ok(verified_path) => out.push(MediaToolInfo {
+                    tool: tool.into(),
+                    path: Some(verified_path.to_string_lossy().into_owned()),
+                    status: "verified".into(),
+                    download_url: download_url.into(),
+                    expected_sha256: expected_sha256.into(),
+                    message: None,
+                }),
+                Err(err) => {
+                    let trusted_candidate = tools_dir.as_ref().map(|d| d.join(binary_name));
+                    let has_unverified_file = trusted_candidate
+                        .as_ref()
+                        .is_some_and(|p| p.exists())
+                        || saved_path
+                            .as_ref()
+                            .is_some_and(|p| std::path::Path::new(p).exists());
+                    out.push(MediaToolInfo {
+                        tool: tool.into(),
+                        path: saved_path,
+                        status: if has_unverified_file {
+                            "invalid".into()
+                        } else {
+                            "missing".into()
+                        },
+                        download_url: download_url.into(),
+                        expected_sha256: expected_sha256.into(),
+                        message: Some(err),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|_| "Could not inspect media tools status.".to_owned())?
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn get_media_tools_status(
+    _app: tauri::AppHandle,
+    _state: tauri::State<'_, AppSettingsState>,
+) -> Result<Vec<MediaToolInfo>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn verify_media_tool(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppSettingsState>,
+    tool: String,
+    path: String,
+) -> Result<MediaToolInfo, String> {
+    let trimmed = path.trim().to_owned();
+    let (_, download_url, expected_sha256) = tool_metadata(&tool)?;
+    let tools_dir = app
+        .path()
+        .app_data_dir()
+        .map(|dir| crate::media::yt_dlp::trusted_tools_dir(&dir))
+        .map_err(|err| format!("Could not resolve FluxNet app data directory: {err}"))?;
+
+    let tool_clone = tool.clone();
+    let trimmed_clone = trimmed.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        if trimmed_clone.is_empty() {
+            return Err((
+                "missing",
+                verify_tool_binary(&tool_clone, std::path::Path::new("")).unwrap_err(),
+            ));
+        }
+        install_verified_tool_into_dir(
+            &tool_clone,
+            std::path::Path::new(&trimmed_clone),
+            &tools_dir,
+        )
+    })
+    .await
+    .map_err(|_| "Media tool verification worker failed.".to_owned())?;
+
+    match outcome {
+        Ok(verified_dest) => {
+            let verified_str = verified_dest.to_string_lossy().into_owned();
+            update_saved_tool_status(&state, &tool, Some(verified_str.clone()), "verified".into());
+            Ok(MediaToolInfo {
+                tool,
+                path: Some(verified_str),
+                status: "verified".into(),
+                download_url: download_url.into(),
+                expected_sha256: expected_sha256.into(),
+                message: None,
+            })
+        }
+        Err((status, err_msg)) => {
+            let stored_path = (!trimmed.is_empty()).then_some(trimmed);
+            update_saved_tool_status(&state, &tool, stored_path.clone(), status.into());
+            Ok(MediaToolInfo {
+                tool,
+                path: stored_path,
+                status: status.into(),
+                download_url: download_url.into(),
+                expected_sha256: expected_sha256.into(),
+                message: Some(err_msg),
+            })
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn verify_media_tool(
+    _app: tauri::AppHandle,
+    _state: tauri::State<'_, AppSettingsState>,
+    tool: String,
+    _path: String,
+) -> Result<MediaToolInfo, String> {
+    Err(format!("Media tool verification for {tool} is supported on Windows only."))
 }

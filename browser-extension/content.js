@@ -11,11 +11,257 @@ const overlays = new Map();
 const trackedVideos = new Set();
 const watchedVideos = new WeakSet();
 const resizeObservedVideos = new WeakSet();
+const videoElementIds = new WeakMap();
+let nextVideoElementId = 1;
 const confirmedVideoResources = new Map();
+const blobToMediaUrl = new Map();
+const FLUXNET_CONTENT_BUILD_ID = "phase-a1-diag-v3";
+let mseBridgeActive = false;
+let observedMseBuildId = "";
+let confirmedResourceSeq = 0;
+let nextHandoffSeq = 1;
+
+function createHandoffId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `handoff-${Date.now()}-${nextHandoffSeq++}`;
+}
+
+function isConfirmedInstagramVideoOnlyUrl(rawUrl, explicitTrackKind = "") {
+  if (explicitTrackKind === "video-only") return true;
+  if (globalThis.FluxNetVideoMedia?.isInstagramVideoOnlyMediaUrl) {
+    return globalThis.FluxNetVideoMedia.isInstagramVideoOnlyMediaUrl(rawUrl);
+  }
+  return false;
+}
+
+function safeDiagHash(value) {
+  const str = String(value || "");
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function safeDiagUrlTag(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return { hash: "", pathTail: "" };
+  try {
+    const parsed = new URL(rawUrl);
+    const canonical = `${parsed.origin}${parsed.pathname}`;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    return { hash: safeDiagHash(canonical), pathTail: segments.slice(-2).join("/") };
+  } catch {
+    return { hash: safeDiagHash(rawUrl), pathTail: "" };
+  }
+}
+
+function syncContentDomDiag(lastEvent = "sync") {
+  try {
+    if (!isInstagramHost()) return;
+    if (typeof document === "undefined" || !document.documentElement?.dataset) return;
+    const overlaySummaries = [...overlays.values()].slice(0, 12).map((ov) => ({
+      videoId: ov.videoId,
+      generation: ov.boundGeneration ?? null,
+      shortcodeHash: ov.boundShortcode ? safeDiagHash(ov.boundShortcode) : "",
+      trackKind: ov.trackKind || "",
+      sourceReset: Boolean(ov.sourceReset),
+      overlayUrl: safeDiagUrlTag(ov.url),
+      selectedQualityUrl: ov.quality?.value ? safeDiagUrlTag(ov.quality.value) : null,
+      selectedFormat: ov.format?.value || "",
+      availableSourcesCount: Array.isArray(ov.availableSources) ? ov.availableSources.length : 0,
+      registeredSourcesCount: Array.isArray(ov.availableSources)
+        ? ov.availableSources.filter((s) => s.registered === true).length
+        : 0,
+      pendingSourcesCount: Array.isArray(ov.availableSources)
+        ? ov.availableSources.filter((s) => s.pending === true).length
+        : 0,
+      downloadDisabled: Boolean(ov.download?.disabled),
+      statusText: String(ov.status?.textContent || "").slice(0, 160),
+    }));
+    const blobMappingSummaries = [...blobToMediaUrl.entries()].slice(-12).map(([blobUrl, info]) => ({
+      blobHash: safeDiagHash(blobUrl),
+      generation: info.generation,
+      trackKind: info.trackKind,
+      dims: info.width && info.height ? `${info.width}x${info.height}` : "",
+      mediaUrl: safeDiagUrlTag(info.mediaUrl),
+    }));
+    let domMseBuild = observedMseBuildId;
+    if (!domMseBuild && document.documentElement.dataset.fluxnetMseDiag) {
+      try {
+        domMseBuild = JSON.parse(document.documentElement.dataset.fluxnetMseDiag)?.build || "";
+      } catch {
+        // ignore
+      }
+    }
+    document.documentElement.dataset.fluxnetContentDiag = JSON.stringify({
+      build: FLUXNET_CONTENT_BUILD_ID,
+      extensionId: typeof chrome !== "undefined" ? (chrome.runtime?.id || "") : "",
+      observedMseBuild: domMseBuild,
+      buildMatch: Boolean(domMseBuild && domMseBuild === FLUXNET_CONTENT_BUILD_ID),
+      contentStarted: true,
+      mseBridgeActive,
+      lastEvent,
+      at: Date.now(),
+      trackedVideosCount: trackedVideos.size,
+      confirmedResourcesCount: confirmedVideoResources.size,
+      sentCandidatesCount: sentCandidateUrls.size,
+      registrationFailuresCount: registrationFailures.size,
+      blobMappings: blobMappingSummaries,
+      overlays: overlaySummaries,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+function contentDiag(event, payload) {
+  try {
+    if (!isInstagramHost()) return;
+    if (typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn("[FluxNet-Diag][Content]", event, payload);
+    }
+    syncContentDomDiag(event);
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+      void chrome.runtime.sendMessage({
+        type: "fluxnet:diag-event",
+        context: "content",
+        event,
+        payload,
+      }).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
 const sentCandidateUrls = new Set();
 const candidateRegistrations = new Map();
 const registrationFailures = new Map();
 const downloadGestureTracker = globalThis.FluxNetDownloadGesture.createDownloadGestureTracker();
+let currentPageKey = typeof location.href === "string"
+  ? `${location.origin || ""}${location.pathname || ""}`
+  : "";
+
+function getVideoId(video) {
+  if (!videoElementIds.has(video)) {
+    videoElementIds.set(video, `vid-${nextVideoElementId++}`);
+  }
+  return videoElementIds.get(video);
+}
+
+function getCurrentPageKey() {
+  return typeof location.href === "string"
+    ? `${location.origin || ""}${location.pathname || ""}`
+    : "";
+}
+
+function syncPageNavigationState() {
+  const nextPageKey = getCurrentPageKey();
+  if (!nextPageKey || nextPageKey === currentPageKey) return;
+  currentPageKey = nextPageKey;
+  // Prune unattached resources from the previous SPA route so stale videos
+  // cannot bind to newly rendered players on the new Instagram route.
+  for (const [url, resource] of confirmedVideoResources.entries()) {
+    if (!resource.attachedVideo || !resource.attachedVideo.isConnected) {
+      confirmedVideoResources.delete(url);
+    }
+  }
+}
+
+function extractVideoContext(video) {
+  let pageUrl = typeof location.href === "string" ? location.href : "";
+  let shortcode = "";
+  let creator = "";
+  const parseHref = (href) => {
+    try {
+      const parsed = new URL(href, pageUrl || undefined);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      if (host !== "instagram.com" && !host.endsWith(".instagram.com")) return null;
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      if (segments.length >= 2 && ["reel", "reels", "p", "tv"].includes(segments[0].toLowerCase())) {
+        if (/^[A-Za-z0-9_-]{5,64}$/.test(segments[1])) {
+          return { href: parsed.href, shortcode: segments[1], creator: "" };
+        }
+      } else if (segments.length >= 3 && ["reel", "reels", "p", "tv"].includes(segments[1].toLowerCase())) {
+        if (/^[A-Za-z0-9_-]{5,64}$/.test(segments[2])) {
+          return {
+            href: parsed.href,
+            shortcode: segments[2],
+            creator: /^[A-Za-z0-9._]{1,40}$/.test(segments[0]) ? segments[0] : "",
+          };
+        }
+      } else if (segments.length >= 3 && segments[0].toLowerCase() === "stories") {
+        if (/^[A-Za-z0-9_-]{5,64}$/.test(segments[2])) {
+          return {
+            href: parsed.href,
+            shortcode: segments[2],
+            creator: /^[A-Za-z0-9._]{1,40}$/.test(segments[1]) ? segments[1] : "",
+          };
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  if (typeof video?.closest === "function") {
+    const container = video.closest("article") || video.closest('[role="presentation"]');
+    if (container && typeof container.querySelectorAll === "function") {
+      for (const link of container.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[href*="/tv/"]')) {
+        const found = parseHref(link.href || link.getAttribute?.("href") || "");
+        if (found) {
+          pageUrl = found.href;
+          shortcode = found.shortcode;
+          if (found.creator) creator = found.creator;
+          break;
+        }
+      }
+      if (!creator) {
+        const headerLink = container.querySelector?.('header a[href^="/"]');
+        const rawPath = headerLink?.getAttribute?.("href") || "";
+        const firstSeg = rawPath.split("/").filter(Boolean)[0] || "";
+        if (firstSeg && !["reel", "reels", "p", "tv", "explore", "stories"].includes(firstSeg.toLowerCase())
+          && /^[A-Za-z0-9._]{1,40}$/.test(firstSeg)) {
+          creator = firstSeg;
+        }
+      }
+    }
+  }
+  if (!shortcode && pageUrl) {
+    const fromLocation = parseHref(pageUrl);
+    if (fromLocation) {
+      shortcode = fromLocation.shortcode;
+      if (!creator && fromLocation.creator) creator = fromLocation.creator;
+    }
+  }
+  // Facebook feed / watch / reel permalink extraction so feed videos resolve to their own post URL
+  try {
+    const currentHost = String(location?.hostname || "").toLowerCase().replace(/^www\./, "");
+    if ((currentHost === "facebook.com" || currentHost.endsWith(".facebook.com") || currentHost === "fb.watch")
+      && typeof video?.closest === "function") {
+      const fbContainer = video.closest('[role="article"]') || video.closest("article") || video.parentElement?.parentElement;
+      if (fbContainer && typeof fbContainer.querySelectorAll === "function") {
+        for (const link of fbContainer.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/watch"]')) {
+          try {
+            const parsed = new URL(link.href || link.getAttribute?.("href") || "", pageUrl || undefined);
+            if (["http:", "https:"].includes(parsed.protocol)) {
+              pageUrl = parsed.href;
+              break;
+            }
+          } catch {
+            // ignore malformed href
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore DOM traversal errors
+  }
+  return { pageUrl, shortcode, creator };
+}
 /* DEV_DIAGNOSTICS_START */
 const overlayDiagnosticIds = new WeakMap();
 let nextOverlayDiagnosticId = 1;
@@ -53,11 +299,27 @@ let positionQueued = false;
 const videoResizeObserver = new ResizeObserver(() => schedulePositionOverlays());
 
 function playerCandidates() {
+  syncPageNavigationState();
+  for (const [video, overlay] of overlays.entries()) {
+    const liveSrc = video.currentSrc || video.src || "";
+    if (video.isConnected && overlay.boundBlobSrc && liveSrc && overlay.boundBlobSrc !== liveSrc) {
+      // Instagram recycled this <video> element for a different blob stream.
+      overlay.host.remove();
+      overlays.delete(video);
+      for (const [url, resource] of confirmedVideoResources.entries()) {
+        if (resource.attachedVideo === video) confirmedVideoResources.delete(url);
+      }
+    }
+  }
   return [...trackedVideos].map((video) => {
     const rect = video.getBoundingClientRect();
     const style = getComputedStyle(video);
+    const existingOverlay = overlays.get(video);
     return {
       video,
+      videoId: getVideoId(video),
+      boundUrl: existingOverlay?.url || null,
+      blobSrc: video.currentSrc || video.src || "",
       urls: [...new Set([video.currentSrc, video.src,
         ...[...video.querySelectorAll("source")].map((source) => source.src)].filter(Boolean))],
       visible: video.isConnected && video.videoWidth > 0 && video.videoHeight > 0
@@ -72,9 +334,17 @@ function playerCandidates() {
   });
 }
 
+function isInstagramHost() {
+  const host = String(location?.hostname || "").toLowerCase().replace(/\.$/, "");
+  return host === "instagram.com" || host.endsWith(".instagram.com");
+}
+
 function attachConfirmedVideoResources() {
   const players = playerCandidates();
   for (const resource of confirmedVideoResources.values()) {
+    if (resource.attachedVideo && !resource.attachedVideo.isConnected) {
+      resource.attachedVideo = null;
+    }
     if (resource.attachedVideo) continue;
     const player = players.find((candidate) => candidate.visible && candidate.urls.includes(resource.url))?.video;
     if (player && addPlayerOverlay(player, resource.url, resource.mimeType || "", {
@@ -95,28 +365,126 @@ function attachConfirmedVideoResources() {
       resource.attachedVideo = player;
     }
   }
-  const pending = [...confirmedVideoResources.values()]
-    .filter((resource) => !resource.attachedVideo && Date.now() - resource.receivedAt <= 15_000)
-    .sort((left, right) => right.receivedAt - left.receivedAt)[0];
-  if (pending) {
-    const player = globalThis.FluxNetVideoMedia.selectVideoOverlayPlayer(players, pending.url);
-    if (player && addPlayerOverlay(player, pending.url, pending.mimeType || "", {
+  // Exact MSE blob-to-CDN correlation (populated by instagram-mse-bridge.js).
+  // Binds each <video src="blob:..."> strictly to the exact CDN MP4 URL that
+  // fed bytes into that <video> element's own video SourceBuffer.
+  for (const candidate of players) {
+    if (!candidate.visible || !candidate.blobSrc || !candidate.blobSrc.startsWith("blob:")) continue;
+    const mapping = blobToMediaUrl.get(candidate.blobSrc);
+    if (!mapping || !mapping.mediaUrl) continue;
+    const mappedMediaUrl = mapping.mediaUrl;
+    const matchedResource = [...confirmedVideoResources.values()]
+      .filter((resource) => sameMediaResourceUrl(resource.url, mappedMediaUrl))
+      .sort((left, right) => right.receivedAt - left.receivedAt)[0];
+    if (!matchedResource) continue;
+    const videoOnly = matchedResource.videoOnly === true
+      || isConfirmedInstagramVideoOnlyUrl(matchedResource.url, mapping.trackKind);
+    const ctx = extractVideoContext(candidate.video);
+    const resolvedWidth = Number.isInteger(mapping.width) && mapping.width > 0
+      ? mapping.width
+      : candidate.video.videoWidth;
+    const resolvedHeight = Number.isInteger(mapping.height) && mapping.height > 0
+      ? mapping.height
+      : candidate.video.videoHeight;
+    const videoOnlySources = [];
+    if (videoOnly) {
+      if (ctx.pageUrl && /^https?:\/\//i.test(ctx.pageUrl)) {
+        videoOnlySources.push({
+          url: ctx.pageUrl,
+          sourceId: `website-video:${ctx.pageUrl}`,
+          mediaType: "website-video",
+          fallbackUrl: matchedResource.url,
+          width: resolvedWidth,
+          height: resolvedHeight,
+          registered: true,
+        });
+      }
+      videoOnlySources.push({
+        url: matchedResource.url,
+        sourceId: `video-only:${matchedResource.url}`,
+        mediaType: "video-only",
+        videoOnly: true,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        registered: true,
+      });
+    }
+    if (addPlayerOverlay(candidate.video, matchedResource.url, matchedResource.mimeType || "video/mp4", {
+      width: resolvedWidth,
+      height: resolvedHeight,
+      mseGeneration: mapping.generation,
+      trackKind: videoOnly ? "video-only" : (mapping.trackKind || "muxed"),
+      boundShortcode: ctx.shortcode || mapping.shortcode || "",
+      manifestVariants: matchedResource.manifestVariants,
+      manifestAudioTracks: matchedResource.manifestAudioTracks,
+      hlsPlaylist: matchedResource.hlsPlaylist,
+      availableSources: videoOnly
+        ? videoOnlySources
+        : (matchedResource.downloadable && matchedResource.hlsPlaylist ? [{
+          url: matchedResource.url,
+          mediaType: "hls",
+          width: resolvedWidth,
+          height: resolvedHeight,
+          registered: true,
+        }] : undefined),
+      manifestStatus: videoOnly
+        ? "Video-only DASH detected in browser. FluxNet will merge audio + video via yt-dlp + FFmpeg, or select Video-only below."
+        : matchedResource.manifestStatus,
+    })) {
+      matchedResource.attachedVideo = candidate.video;
+      contentDiag("overlay-bind-mse", {
+        videoId: candidate.videoId,
+        shortcode: ctx.shortcode || mapping.shortcode || "",
+        generation: mapping.generation,
+        trackKind: videoOnly ? "video-only" : (mapping.trackKind || "muxed"),
+        blobHash: safeDiagHash(candidate.blobSrc),
+        mappedUrl: safeDiagUrlTag(mappedMediaUrl),
+        confirmedUrl: safeDiagUrlTag(matchedResource.url),
+        width: resolvedWidth,
+        height: resolvedHeight,
+      });
+    }
+  }
+  // Fail closed on Instagram (and whenever the MSE bridge is active):
+  // NEVER fall back to blind timing-based attachment ("currently playing video"),
+  // which can attach a preloaded feed/Reel video to an unbound playing video.
+  if (mseBridgeActive || isInstagramHost()) return;
+
+  const activePageKey = getCurrentPageKey();
+  const unattached = [...confirmedVideoResources.values()]
+    .filter((resource) => !resource.attachedVideo
+      && Date.now() - resource.receivedAt <= 15_000
+      && (!activePageKey || !resource.pageKey || resource.pageKey === activePageKey))
+    .sort((left, right) => right.receivedAt - left.receivedAt);
+  if (!unattached.length) return;
+  // Deduplicate unattached resources by canonical media identity. If multiple
+  // distinct CDN videos arrived without a direct URL match, refuse ambiguous
+  // auto-association rather than attaching the wrong video to a blob player.
+  const distinctUnattached = [];
+  for (const candidate of unattached) {
+    if (!distinctUnattached.some((existing) => sameMediaResourceUrl(existing.url, candidate.url))) {
+      distinctUnattached.push(candidate);
+    }
+  }
+  if (distinctUnattached.length !== 1) return;
+  const pending = distinctUnattached[0];
+  const player = globalThis.FluxNetVideoMedia.selectVideoOverlayPlayer(players, pending.url);
+  if (player && addPlayerOverlay(player, pending.url, pending.mimeType || "", {
+    width: player.videoWidth,
+    height: player.videoHeight,
+    manifestVariants: pending.manifestVariants,
+    manifestAudioTracks: pending.manifestAudioTracks,
+    hlsPlaylist: pending.hlsPlaylist,
+    availableSources: pending.downloadable && pending.hlsPlaylist ? [{
+      url: pending.url,
+      mediaType: "hls",
       width: player.videoWidth,
       height: player.videoHeight,
-      manifestVariants: pending.manifestVariants,
-      manifestAudioTracks: pending.manifestAudioTracks,
-      hlsPlaylist: pending.hlsPlaylist,
-      availableSources: pending.downloadable && pending.hlsPlaylist ? [{
-        url: pending.url,
-        mediaType: "hls",
-        width: player.videoWidth,
-        height: player.videoHeight,
-        registered: true,
-      }] : undefined,
-      manifestStatus: pending.manifestStatus,
-    })) {
-      pending.attachedVideo = player;
-    }
+      registered: true,
+    }] : undefined,
+    manifestStatus: pending.manifestStatus,
+  })) {
+    pending.attachedVideo = player;
   }
 }
 
@@ -128,6 +496,10 @@ function classifyMediaUrl(rawUrl, mimeType = "", playableVideo = false) {
     return null;
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+  if (globalThis.FluxNetVideoMedia?.isInstagramAudioOnlyMediaUrl?.(url)) return null;
+  if (globalThis.FluxNetVideoMedia?.isInstagramVideoOnlyMediaUrl?.(url)) {
+    return { url: url.href, mediaType: "mp4", downloadable: false, videoOnly: true };
+  }
   const extension = url.pathname.toLowerCase().split(".").pop();
   if (STREAM_TYPES.has(extension)) return { url: url.href, mediaType: STREAM_TYPES.get(extension), downloadable: false };
   if (NON_VIDEO_EXTENSIONS.has(extension)) return null;
@@ -239,6 +611,10 @@ function sameMediaResourceUrl(leftValue, rightValue) {
     left.hash = "";
     right.hash = "";
     if (isInstagramCdn(left) && isInstagramCdn(right)) {
+      const extractAssetId = globalThis.FluxNetVideoMedia?.extractInstagramAssetId;
+      const leftAssetId = typeof extractAssetId === "function" ? extractAssetId(left) : "";
+      const rightAssetId = typeof extractAssetId === "function" ? extractAssetId(right) : "";
+      if (leftAssetId !== rightAssetId) return false;
       left.search = "";
       right.search = "";
     }
@@ -251,6 +627,9 @@ function sameMediaResourceUrl(leftValue, rightValue) {
 function retrySelectedSourceRegistration(overlay) {
   const source = overlay.availableSources.find((item) => item.url === overlay.quality.value);
   if (!source || source.registered || source.pending) return;
+  if (/selected video format is no longer available/i.test(overlay.message)) {
+    overlay.message = "";
+  }
   source.pending = true;
   source.registrationError = "";
   updateSelector(overlay);
@@ -295,24 +674,38 @@ function updateSelector(overlay) {
   const requestedUrl = quality.value;
   quality.replaceChildren();
   format.replaceChildren();
-  const classified = classifyMediaUrl(overlay.url, overlay.mimeType);
-  const downloadable = classified?.downloadable
-    || (classified?.mediaType === "hls" && Boolean(overlay.hlsPlaylist));
+  const classified = overlay.websiteVideo
+    ? { url: overlay.url, mediaType: "website-video", downloadable: true }
+    : classifyMediaUrl(overlay.url, overlay.mimeType);
+  const videoOnly = !overlay.websiteVideo && (overlay.trackKind === "video-only"
+    || isConfirmedInstagramVideoOnlyUrl(overlay.url, overlay.trackKind));
+  const hasExplicitActionableSources = overlay.availableSources.some((source) => (
+    source.mediaType === "website-video" || source.mediaType === "video-only"
+  ));
+  const downloadable = hasExplicitActionableSources
+    || (!videoOnly && (classified?.downloadable
+      || (classified?.mediaType === "hls" && Boolean(overlay.hlsPlaylist))));
 
   if (downloadable) {
     const sources = overlay.availableSources.length
       ? overlay.availableSources
-      : [{ url: overlay.url, mediaType: classified.mediaType, width: overlay.width, height: overlay.height }];
+      : [{ url: overlay.url, mediaType: classified.mediaType, width: overlay.width, height: overlay.height, registered: overlay.websiteVideo === true }];
     const availableFormats = [...new Set(sources.map((source) => source.mediaType))];
     for (const mediaType of availableFormats) {
       const option = document.createElement("option");
       option.value = mediaType;
-      option.textContent = mediaType.toUpperCase();
+      option.textContent = mediaType === "website-video"
+        ? "MP4 (auto audio + video)"
+        : mediaType === "video-only"
+          ? "MP4 (video only)"
+          : mediaType.toUpperCase();
       format.append(option);
     }
     format.value = availableFormats.includes(requestedFormat)
       ? requestedFormat
-      : availableFormats.includes("mp4") ? "mp4" : availableFormats[0];
+      : availableFormats.includes("website-video")
+        ? "website-video"
+        : availableFormats.includes("mp4") ? "mp4" : availableFormats[0];
     const formatSources = sources.filter((source) => source.mediaType === format.value);
     const uniqueSources = [...new Map(formatSources.map((source) => [
       `${source.width || ""}x${source.height || ""}:${source.url}`,
@@ -341,6 +734,8 @@ function updateSelector(overlay) {
     };
     download.disabled = !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted);
     if (!overlay.message) updateQualityStatus(overlay);
+    else status.textContent = overlay.message;
+    syncContentDomDiag("selector-downloadable");
     return;
   }
 
@@ -365,11 +760,17 @@ function updateSelector(overlay) {
   formatOption.disabled = true;
   format.append(formatOption);
   download.disabled = true;
-  if (!overlay.message) {
+  if (videoOnly && !overlay.message) {
+    overlay.message = "Instagram supplied a video-only DASH stream without audio; complete video download is unavailable.";
+  }
+  if (overlay.message) {
+    status.textContent = overlay.message;
+  } else {
     status.textContent = variants.length
       ? `${variants.length} variant(s) found. Segment merging is unavailable; no download was started.`
       : "Manifest detected; no downloadable video variant is available.";
   }
+  syncContentDomDiag("selector-unavailable");
 }
 
 function positionOverlays() {
@@ -459,8 +860,13 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     };
   });
   /* DEV_DIAGNOSTICS_END */
-  if (!settings.videoOverlay || !video?.isConnected || video.videoWidth <= 0 || video.videoHeight <= 0) return false;
-  const classified = classifyMediaUrl(url, mimeType);
+  if (!settings.videoOverlay || !video?.isConnected) return false;
+  const rect = video.getBoundingClientRect();
+  const hasVisibleBox = rect.width >= 80 && rect.height >= 50;
+  if (video.videoWidth <= 0 && video.videoHeight <= 0 && !(metadata.websiteVideo === true && hasVisibleBox)) return false;
+  const classified = metadata.websiteVideo === true && /^https?:\/\//i.test(String(url || ""))
+    ? { url: String(url), mediaType: "website-video", downloadable: true }
+    : classifyMediaUrl(url, mimeType);
   if (!classified) return false;
   let overlay = overlays.get(video);
   if (!overlay) {
@@ -498,8 +904,17 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     const panel = shadow.querySelector(".panel");
     const status = shadow.querySelector(".status");
     const download = shadow.querySelector(".start");
+    const initialContext = extractVideoContext(video);
     overlay = {
       host,
+      video,
+      videoId: getVideoId(video),
+      boundBlobSrc: video.currentSrc || video.src || "",
+      boundGeneration: Number.isInteger(metadata.mseGeneration) ? metadata.mseGeneration : 1,
+      boundShortcode: metadata.boundShortcode ?? initialContext.shortcode ?? "",
+      trackKind: metadata.trackKind || "muxed",
+      websiteVideo: metadata.websiteVideo === true,
+      sourceReset: false,
       url: classified.url,
       mimeType,
       width: metadata.width || video.videoWidth,
@@ -524,27 +939,103 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
       event.preventDefault();
       event.stopPropagation();
       if (download.disabled) return;
+      if (!overlay.video?.isConnected || getVideoId(overlay.video) !== overlay.videoId) {
+        overlay.message = "The selected video element is no longer active. Reopen FluxNet on this post to retry.";
+        status.textContent = overlay.message;
+        download.disabled = true;
+        return;
+      }
+      const liveSrc = overlay.video.currentSrc || overlay.video.src || "";
+      if (overlay.boundBlobSrc !== liveSrc || overlay.sourceReset) {
+        overlay.message = "The video stream changed while scrolling. Reopen FluxNet on this post to retry.";
+        status.textContent = overlay.message;
+        download.disabled = true;
+        return;
+      }
+      const context = extractVideoContext(overlay.video);
+      if (overlay.boundShortcode && context.shortcode !== overlay.boundShortcode) {
+        overlay.message = "The Instagram post changed before download started. Reopen FluxNet on this post to retry.";
+        status.textContent = overlay.message;
+        download.disabled = true;
+        return;
+      }
       const selected = overlay.availableSources.find((item) => item.url === overlay.quality.value);
-      if (!globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted)) return;
+      if (!selected || !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted)) {
+        overlay.message = "Selected video source is no longer available. Reopen the selector and try again.";
+        status.textContent = overlay.message;
+        return;
+      }
+      const isWebsiteOrVideoOnly = selected.mediaType === "website-video" || selected.mediaType === "video-only";
+      if (!isWebsiteOrVideoOnly && (overlay.trackKind === "video-only" || isConfirmedInstagramVideoOnlyUrl(selected.url, overlay.trackKind))) {
+        overlay.message = "Instagram supplied a video-only DASH stream without audio; complete video download is unavailable.";
+        status.textContent = overlay.message;
+        download.disabled = true;
+        return;
+      }
+      if (!isWebsiteOrVideoOnly && liveSrc.startsWith("blob:") && (mseBridgeActive || isInstagramHost())) {
+        const liveMapping = blobToMediaUrl.get(liveSrc);
+        if (!liveMapping
+          || liveMapping.generation !== overlay.boundGeneration
+          || liveMapping.trackKind === "video-only"
+          || !sameMediaResourceUrl(liveMapping.mediaUrl, selected.url)) {
+          overlay.message = "Verified video identity changed or became ambiguous. Reopen FluxNet on this post to retry.";
+          status.textContent = overlay.message;
+          download.disabled = true;
+          return;
+        }
+      }
+      const handoffId = createHandoffId();
+      const lockedSelection = Object.freeze({
+        type: "fluxnet:video-download",
+        handoffId,
+        videoId: overlay.videoId,
+        mseGeneration: overlay.boundGeneration,
+        trackKind: overlay.trackKind || "muxed",
+        videoOnly: selected.videoOnly === true || selected.mediaType === "video-only",
+        fallbackUrl: selected.fallbackUrl || null,
+        sourceId: selected.sourceId || `${selected.mediaType}:${selected.url}`,
+        url: selected.url,
+        format: overlay.format.value || selected.mediaType,
+        width: selected.width ?? overlay.width ?? null,
+        height: selected.height ?? overlay.height ?? null,
+        pageTitle: document.title.slice(0, 512),
+        pageUrl: context.pageUrl,
+        shortcode: overlay.boundShortcode || context.shortcode,
+        creator: context.creator,
+      });
+      contentDiag("download-click", {
+        videoId: overlay.videoId,
+        shortcode: context.shortcode,
+        blobHash: safeDiagHash(overlay.video?.currentSrc || overlay.boundBlobSrc),
+        overlayUrl: safeDiagUrlTag(overlay.url),
+        selectedUrl: safeDiagUrlTag(selected.url),
+        width: lockedSelection.width,
+        height: lockedSelection.height,
+      });
       download.disabled = true;
+      overlay.downloadStarted = true;
       overlay.message = "Starting FluxNet handoff…";
       status.textContent = overlay.message;
       try {
-        const result = await chrome.runtime.sendMessage({
-          type: "fluxnet:video-download",
-          url: overlay.quality.value,
-          format: overlay.format.value,
-        });
+        const result = await chrome.runtime.sendMessage(lockedSelection);
         if (!result?.ok) throw new Error(result?.error || "FluxNet did not accept the download.");
         overlay.downloadStarted = false;
         overlay.message = "Handoff sent to FluxNet. If you cancel the save dialog, click to retry.";
         status.textContent = overlay.message;
         download.disabled = !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted);
       } catch (error) {
-        overlay.message = `FluxNet unavailable: ${error.message}. No download was started.`;
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        overlay.message = `FluxNet unavailable: ${errorMessage}. No download was started.`;
         status.textContent = overlay.message;
         overlay.downloadStarted = false;
-        download.disabled = false;
+        if (/selected video format is no longer available/i.test(errorMessage)) {
+          sentCandidateUrls.delete(selected.url);
+          selected.registered = false;
+          selected.pending = false;
+          download.disabled = !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted);
+        } else {
+          download.disabled = false;
+        }
       }
     });
     shadow.querySelectorAll("button,select").forEach((element) => {
@@ -556,16 +1047,53 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     overlayDiagnostic("host-create", () => ({ video: overlayVideoId(video), url: diagnosticUrlIdentity(classified.url), hostCount: document.querySelectorAll('[data-fluxnet-video-overlay="true"]').length }));
     /* DEV_DIAGNOSTICS_END */
   }
+  const isCurrentSource = classified.url === video.currentSrc;
+  const currentBlobSrc = video.currentSrc || video.src || "";
+  const incomingGen = Number.isInteger(metadata.mseGeneration) ? metadata.mseGeneration : null;
+  const hasNewerMseGeneration = incomingGen !== null && incomingGen > (overlay.boundGeneration || 0);
+  const nextTrackKind = isConfirmedInstagramVideoOnlyUrl(classified.url, metadata.trackKind)
+    ? "video-only"
+    : (metadata.trackKind || "muxed");
+  const isVerifiedVideoOnlyRecovery = overlay.trackKind === "video-only"
+    && nextTrackKind === "muxed"
+    && incomingGen !== null
+    && incomingGen >= (overlay.boundGeneration || 0);
+  const wasReset = overlay.sourceReset === true;
   const urlChanged = overlay.url !== classified.url;
+  const trackKindChanged = overlay.trackKind !== nextTrackKind;
   if (urlChanged) {
+    // Allow updating an existing blob overlay ONLY when a newer MSE generation
+    // is verified, the overlay is recovering from a verified reset, or a
+    // video-only MSE mapping upgraded to its verified progressive MP4.
+    if (!isCurrentSource && overlay.boundBlobSrc && overlay.boundBlobSrc === currentBlobSrc
+      && !sameMediaResourceUrl(overlay.url, classified.url)
+      && !hasNewerMseGeneration
+      && !wasReset
+      && !isVerifiedVideoOnlyRecovery) {
+      return false;
+    }
     overlay.message = "";
     overlay.downloadStarted = false;
     overlay.availableSources = [];
     overlay.hlsPlaylist = null;
+  } else if (wasReset || trackKindChanged) {
+    overlay.message = "";
+    overlay.downloadStarted = false;
+    overlay.availableSources = [];
+  }
+  overlay.sourceReset = false;
+  overlay.boundBlobSrc = currentBlobSrc;
+  if (incomingGen !== null) overlay.boundGeneration = incomingGen;
+  overlay.trackKind = nextTrackKind;
+  if (hasNewerMseGeneration || urlChanged || wasReset || !overlay.boundShortcode) {
+    const refreshedContext = extractVideoContext(video);
+    overlay.boundShortcode = metadata.boundShortcode ?? refreshedContext.shortcode ?? "";
+  }
+  if (overlay.trackKind === "video-only") {
+    overlay.availableSources = [];
   }
   overlay.url = classified.url;
   overlay.mimeType = mimeType;
-  const isCurrentSource = classified.url === video.currentSrc;
   overlay.width = metadata.width || (isCurrentSource ? video.videoWidth : null);
   overlay.height = metadata.height || (isCurrentSource ? video.videoHeight : null);
   overlay.manifestVariants = Array.isArray(metadata.manifestVariants) ? metadata.manifestVariants : overlay.manifestVariants;
@@ -574,15 +1102,20 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     const mergedSources = new Map(overlay.availableSources.map((source) => [source.url, source]));
     metadata.availableSources.forEach((source) => mergedSources.set(source.url, {
       ...source,
+      sourceId: source.sourceId || `${source.mediaType}:${source.url}`,
       ...registrationState(source.url),
-      ...(source.mediaType === "hls" ? { registered: true, pending: false } : {}),
+      ...((source.mediaType === "hls" || source.mediaType === "website-video" || source.mediaType === "video-only")
+        ? { registered: true, pending: false }
+        : {}),
     }));
     overlay.availableSources = [...mergedSources.values()];
   } else if ((classified.downloadable || (classified.mediaType === "hls" && overlay.hlsPlaylist))
     && !overlay.availableSources.length) {
+    const resolvedType = classified.mediaType === "hls" ? "hls" : classified.mediaType;
     overlay.availableSources = [{
       url: classified.url,
-      mediaType: classified.mediaType === "hls" ? "hls" : classified.mediaType,
+      sourceId: `${resolvedType}:${classified.url}`,
+      mediaType: resolvedType,
       width: overlay.width,
       height: overlay.height,
       ...(classified.mediaType === "hls"
@@ -643,7 +1176,33 @@ function inspectVideo(video) {
       url === video.currentSrc && video.videoWidth > 0 && video.videoHeight > 0);
   });
   attachConfirmedVideoResources();
-  if (!selectedUrl) return;
+  if (!selectedUrl) {
+    // Universal fallback: on any non-Instagram site (YouTube, Facebook, X, TikTok, Vimeo, news sites, etc.),
+    // attach a FluxNet Video overlay to visible <video> elements (including MSE/blob: players) so the user
+    // can route the page/post video URL through FluxNet's yt-dlp + FFmpeg discovery and merge pipeline.
+    if (!overlays.has(video) && !isInstagramHost()) {
+      const rect = video.getBoundingClientRect();
+      const visible = rect.width >= 80 && rect.height >= 50;
+      const context = extractVideoContext(video);
+      if (visible && context.pageUrl && /^https?:\/\//i.test(context.pageUrl)) {
+        addPlayerOverlay(video, context.pageUrl, "", {
+          websiteVideo: true,
+          width: video.videoWidth || null,
+          height: video.videoHeight || null,
+          availableSources: [{
+            url: context.pageUrl,
+            sourceId: `website-video:${context.pageUrl}`,
+            mediaType: "website-video",
+            width: video.videoWidth || null,
+            height: video.videoHeight || null,
+            registered: true,
+          }],
+          manifestStatus: "Video detected. Click Download to fetch via FluxNet (yt-dlp + FFmpeg).",
+        });
+      }
+    }
+    return;
+  }
   const selectedSource = sources.find((source) => source.src === selectedUrl);
   const selectedMimeType = selectedSource?.type || video.getAttribute("type") || "";
   const selected = classifyMediaUrl(selectedUrl, selectedMimeType,
@@ -677,7 +1236,7 @@ function inspectVideo(video) {
 function scanResources() {
   for (const entry of performance.getEntriesByType("resource")) {
     const classified = classifyMediaUrl(entry.name);
-    if (classified && !classified.downloadable) sendCandidate(entry.name);
+    if (classified && !classified.downloadable && !classified.videoOnly) sendCandidate(entry.name);
   }
   document.querySelectorAll("video").forEach(inspectVideo);
   schedulePositionOverlays();
@@ -732,7 +1291,7 @@ if ("PerformanceObserver" in window) {
     const observer = new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         const classified = classifyMediaUrl(entry.name);
-        if (classified && !classified.downloadable) sendCandidate(entry.name);
+        if (classified && !classified.downloadable && !classified.videoOnly) sendCandidate(entry.name);
       }
     });
     observer.observe({ type: "resource", buffered: true });
@@ -776,7 +1335,10 @@ document.addEventListener("click", (event) => {
 }, true);
 
 chrome.runtime.onMessage.addListener((message) => {
-  if (message?.type === "fluxnet:collect") scheduleScan();
+  if (message?.type === "fluxnet:collect") {
+    syncPageNavigationState();
+    scheduleScan();
+  }
   if (message?.type === "fluxnet:resource-rejected" && typeof message.url === "string") {
     const reason = String(message.reason || "FluxNet rejected this incomplete media response.").slice(0, 240);
     registrationFailures.set(message.url, reason);
@@ -791,15 +1353,33 @@ chrome.runtime.onMessage.addListener((message) => {
     }
   }
   if (message?.type === "fluxnet:resource-confirmed") {
-    const confirmed = classifyMediaUrl(message.url, message.mimeType || "");
-    if (confirmed?.downloadable) {
+    if (globalThis.FluxNetVideoMedia?.isInstagramAudioOnlyMediaUrl?.(message.url)) return;
+    const isVideoOnly = message.videoOnly === true || isConfirmedInstagramVideoOnlyUrl(message.url);
+    const confirmed = classifyMediaUrl(message.url, message.mimeType || "", isVideoOnly);
+    if (confirmed?.downloadable && !isVideoOnly && message.downloadable !== false) {
       sentCandidateUrls.add(confirmed.url);
       registrationFailures.delete(confirmed.url);
       updateOverlaySourceRegistration(confirmed.url, true);
     }
-    if (confirmed?.downloadable || message.mediaType === "hls" || message.mediaType === "dash") {
+    if (confirmed?.downloadable || isVideoOnly || message.mediaType === "hls" || message.mediaType === "dash") {
+      syncPageNavigationState();
+      const seq = ++confirmedResourceSeq;
+      contentDiag("resource-confirmed", {
+        seq,
+        url: safeDiagUrlTag(message.url),
+        mediaType: message.mediaType,
+        videoOnly: isVideoOnly,
+      });
+      const existingConfirmed = confirmedVideoResources.get(message.url);
       confirmedVideoResources.delete(message.url);
-      confirmedVideoResources.set(message.url, { ...message, receivedAt: Date.now() });
+      confirmedVideoResources.set(message.url, {
+        ...message,
+        videoOnly: isVideoOnly,
+        downloadable: !isVideoOnly && message.downloadable !== false,
+        receivedAt: Date.now(),
+        pageKey: getCurrentPageKey(),
+        attachedVideo: existingConfirmed?.attachedVideo?.isConnected ? existingConfirmed.attachedVideo : null,
+      });
       if (confirmedVideoResources.size > 100) {
         confirmedVideoResources.delete(confirmedVideoResources.keys().next().value);
       }
@@ -823,7 +1403,136 @@ window.addEventListener("fullscreenchange", schedulePositionOverlays);
 window.visualViewport?.addEventListener("resize", schedulePositionOverlays, { passive: true });
 window.visualViewport?.addEventListener("scroll", schedulePositionOverlays, { passive: true });
 
+document.addEventListener("fluxnet:mse-bridge-ready", (event) => {
+  mseBridgeActive = true;
+  if (typeof event?.detail?.build === "string") {
+    observedMseBuildId = event.detail.build;
+  }
+  contentDiag("mse-bridge-ready", {
+    mseBridgeActive: true,
+    contentBuild: FLUXNET_CONTENT_BUILD_ID,
+    mseBuild: observedMseBuildId,
+    buildMatch: observedMseBuildId === FLUXNET_CONTENT_BUILD_ID,
+  });
+});
+
+document.addEventListener("fluxnet:mse-diag-report", (event) => {
+  if (event?.detail && typeof event.detail === "object") {
+    contentDiag("pipeline-report", event.detail);
+  }
+});
+
+document.addEventListener("fluxnet:mse-blob-reset", (event) => {
+  mseBridgeActive = true;
+  const detail = event?.detail;
+  if (!detail || typeof detail.blobUrl !== "string") return;
+  blobToMediaUrl.delete(detail.blobUrl);
+  contentDiag("mse-blob-reset", {
+    blobHash: safeDiagHash(detail.blobUrl),
+    generation: detail.generation ?? null,
+    reason: detail.reason || "reset",
+  });
+  for (const overlay of overlays.values()) {
+    if (overlay.boundBlobSrc === detail.blobUrl) {
+      overlay.sourceReset = true;
+      overlay.availableSources = [];
+      overlay.download.disabled = true;
+      overlay.message = "Video stream reset; waiting for verified video source…";
+      overlay.status.textContent = overlay.message;
+      updateSelector(overlay);
+    }
+  }
+});
+
+document.addEventListener("fluxnet:mse-video-source", (event) => {
+  mseBridgeActive = true;
+  const detail = event?.detail;
+  if (!detail || typeof detail.blobUrl !== "string" || typeof detail.mediaUrl !== "string") return;
+  if (!detail.blobUrl.startsWith("blob:")) return;
+  if (globalThis.FluxNetVideoMedia?.isInstagramAudioOnlyMediaUrl?.(detail.mediaUrl)) return;
+  const generation = Number.isInteger(detail.generation) && detail.generation > 0 ? detail.generation : 1;
+  const trackKind = detail.trackKind === "video-only" || isConfirmedInstagramVideoOnlyUrl(detail.mediaUrl)
+    ? "video-only"
+    : "muxed";
+  const width = Number.isInteger(detail.width) && detail.width > 0 ? detail.width : null;
+  const height = Number.isInteger(detail.height) && detail.height > 0 ? detail.height : null;
+  const shortcode = typeof detail.shortcode === "string" ? detail.shortcode : "";
+  contentDiag("mse-video-source", {
+    blobHash: safeDiagHash(detail.blobUrl),
+    generation,
+    trackKind,
+    sourceOrigin: detail.sourceOrigin || "mse-stream",
+    mediaUrl: safeDiagUrlTag(detail.mediaUrl),
+  });
+  if (trackKind === "video-only" || (detail.mseStreamVideoOnly === true && typeof detail.mseStreamUrl === "string")) {
+    const rawVideoOnlyUrl = typeof detail.mseStreamUrl === "string" && detail.mseStreamUrl
+      ? detail.mseStreamUrl
+      : detail.mediaUrl;
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+      void chrome.runtime.sendMessage({
+        type: "fluxnet:media-video-only",
+        url: rawVideoOnlyUrl,
+      }).catch(() => {});
+    }
+  }
+  blobToMediaUrl.delete(detail.blobUrl);
+  blobToMediaUrl.set(detail.blobUrl, {
+    mediaUrl: detail.mediaUrl,
+    generation,
+    trackKind,
+    width,
+    height,
+    shortcode,
+  });
+  if (blobToMediaUrl.size > 120) {
+    blobToMediaUrl.delete(blobToMediaUrl.keys().next().value);
+  }
+  const matchingVideo = [...trackedVideos].find((video) => (
+    video.isConnected && (video.currentSrc === detail.blobUrl || video.src === detail.blobUrl)
+  ));
+  if (trackKind !== "video-only") {
+    void sendCandidate(detail.mediaUrl, {
+      mimeType: "video/mp4",
+      width: width || matchingVideo?.videoWidth || null,
+      height: height || matchingVideo?.videoHeight || null,
+      fromPlayer: true,
+      playableVideo: Boolean(matchingVideo && matchingVideo.videoWidth > 0 && matchingVideo.videoHeight > 0),
+    });
+  } else if (matchingVideo) {
+    const ctx = extractVideoContext(matchingVideo);
+    addPlayerOverlay(matchingVideo, detail.mediaUrl, "video/mp4", {
+      width: matchingVideo.videoWidth,
+      height: matchingVideo.videoHeight,
+      mseGeneration: generation,
+      trackKind: "video-only",
+      boundShortcode: ctx.shortcode || "",
+      availableSources: [],
+      manifestStatus: "Instagram supplied a video-only DASH stream without audio; complete video download is unavailable.",
+    });
+  }
+  document.querySelectorAll("video").forEach(inspectVideo);
+  attachConfirmedVideoResources();
+});
+
+contentDiag("content-start", {
+  build: FLUXNET_CONTENT_BUILD_ID,
+  path: getCurrentPageKey(),
+  mseBridgeActive,
+});
+
+try {
+  if (typeof CustomEvent === "function" && typeof document.dispatchEvent === "function") {
+    document.dispatchEvent(new CustomEvent("fluxnet:mse-sync-request"));
+  }
+} catch {
+  // ignore in non-DOM test harnesses
+}
+
 void chrome.storage.local.get("settings").then(({ settings: saved }) => {
   settings = normalizeSettings(saved);
   scanResources();
+  void chrome.runtime.sendMessage({
+    type: "fluxnet:content-ready",
+    url: typeof location.href === "string" ? location.href : "",
+  }).catch(() => {});
 }).catch((error) => console.error("Could not load FluxNet detection settings:", error));

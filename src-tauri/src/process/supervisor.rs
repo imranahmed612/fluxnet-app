@@ -193,6 +193,10 @@ fn run_with_hooks(
                         terminal = Some(ProcessOutcomeTag::OutputLimitExceeded);
                         break;
                     }
+                    MonitoredOutputStatus::InspectionFailed => {
+                        terminal = Some(ProcessOutcomeTag::Failure);
+                        break;
+                    }
                     MonitoredOutputStatus::WithinLimit { staged_bytes } => {
                         if staged_bytes > max_staged_bytes {
                             max_staged_bytes = staged_bytes;
@@ -313,12 +317,18 @@ enum ProcessOutcomeTag {
 
 enum MonitoredOutputStatus {
     ExceedsLimit,
+    InspectionFailed,
     WithinLimit { staged_bytes: u64 },
 }
 
 fn record_activity(started_at: Instant, last_activity_ns: &AtomicU64) {
     let now_ns = started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     last_activity_ns.store(now_ns, Ordering::Release);
+}
+
+fn is_transient_cleanup_error(error: &io::Error, is_root: bool) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || (!is_root && error.kind() == io::ErrorKind::PermissionDenied)
 }
 
 fn output_exceeds_limit(output: &MonitoredOutput) -> MonitoredOutputStatus {
@@ -330,22 +340,33 @@ fn output_exceeds_limit(output: &MonitoredOutput) -> MonitoredOutputStatus {
     let mut pending_dirs = vec![(output.directory.clone(), true)];
 
     while let Some((dir, is_root)) = pending_dirs.pop() {
-        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
-            return MonitoredOutputStatus::ExceedsLimit;
+        let dir_meta = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(err) if !is_root && is_transient_cleanup_error(&err, is_root) => continue,
+            Err(_) => return MonitoredOutputStatus::InspectionFailed,
         };
-        if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return MonitoredOutputStatus::ExceedsLimit;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return MonitoredOutputStatus::ExceedsLimit;
+        if !dir_meta.is_dir() {
+            return MonitoredOutputStatus::InspectionFailed;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if !is_root && is_transient_cleanup_error(&err, is_root) => continue,
+            Err(_) => return MonitoredOutputStatus::InspectionFailed,
         };
         for entry in entries {
-            let Ok(entry) = entry else {
-                return MonitoredOutputStatus::ExceedsLimit;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if is_transient_cleanup_error(&err, is_root) => continue,
+                Err(_) => return MonitoredOutputStatus::InspectionFailed,
             };
             let entry_path = entry.path();
-            let Ok(metadata) = std::fs::symlink_metadata(&entry_path) else {
-                return MonitoredOutputStatus::ExceedsLimit;
+            let metadata = match std::fs::symlink_metadata(&entry_path) {
+                Ok(meta) => meta,
+                Err(err) if is_transient_cleanup_error(&err, is_root) => continue,
+                Err(_) => return MonitoredOutputStatus::InspectionFailed,
             };
             if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return MonitoredOutputStatus::ExceedsLimit;
@@ -413,7 +434,13 @@ fn drain<R: Read + Send + 'static>(
     thread::Builder::new()
         .name("fluxnet-process-output".into())
         .spawn(move || {
-            let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
+            let keep_tail = handler.is_some();
+            let mut ring = std::collections::VecDeque::with_capacity(if keep_tail {
+                limit.min(64 * 1024)
+            } else {
+                0
+            });
+            let mut bytes = Vec::with_capacity(if keep_tail { 0 } else { limit.min(64 * 1024) });
             let mut truncated = false;
             let mut chunk = [0u8; 8192];
             loop {
@@ -433,9 +460,30 @@ fn drain<R: Read + Send + 'static>(
                 if let Some(handler) = &handler {
                     handler(stream, &chunk[..n]);
                 }
-                let retain = limit.saturating_sub(bytes.len()).min(n);
-                bytes.extend_from_slice(&chunk[..retain]);
-                truncated |= retain < n;
+                if keep_tail {
+                    if limit == 0 {
+                        truncated |= n > 0;
+                    } else if n >= limit {
+                        let had_prior = !ring.is_empty();
+                        ring.clear();
+                        ring.extend(chunk[n - limit..n].iter().copied());
+                        truncated |= n > limit || had_prior;
+                    } else {
+                        let overflow = (ring.len() + n).saturating_sub(limit);
+                        if overflow > 0 {
+                            ring.drain(..overflow);
+                            truncated = true;
+                        }
+                        ring.extend(chunk[..n].iter().copied());
+                    }
+                } else {
+                    let retain = limit.saturating_sub(bytes.len()).min(n);
+                    bytes.extend_from_slice(&chunk[..retain]);
+                    truncated |= retain < n;
+                }
+            }
+            if keep_tail {
+                bytes = Vec::from(ring);
             }
             Ok(CapturedOutput { bytes, truncated })
         })

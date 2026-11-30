@@ -1,4 +1,4 @@
-const DIRECT_VIDEO_TYPES = new Set(["mp4", "webm"]);
+const DIRECT_VIDEO_TYPES = new Set(["mp4", "webm", "mov"]);
 const STREAM_TYPES = new Map([["m3u8", "hls"], ["mpd", "dash"]]);
 const MAX_HLS_MANIFEST_BYTES = 1_048_576;
 const MAX_HLS_SEGMENTS = 64;
@@ -17,6 +17,172 @@ function isInstagramCdnHostname(hostname) {
     || host === "fbcdn.net" || host.endsWith(".fbcdn.net");
 }
 
+function extractRawQueryParamCaseInsensitive(url, targetName) {
+  const target = targetName.toLowerCase();
+  const rawQuery = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  for (const segment of rawQuery.split("&")) {
+    if (!segment) continue;
+    const eqIndex = segment.indexOf("=");
+    const rawKey = eqIndex >= 0 ? segment.slice(0, eqIndex) : segment;
+    const rawVal = eqIndex >= 0 ? segment.slice(eqIndex + 1) : "";
+    let key = rawKey;
+    try {
+      key = decodeURIComponent(rawKey);
+    } catch {
+      // keep rawKey
+    }
+    if (key.toLowerCase() === target) {
+      return rawVal;
+    }
+  }
+  return null;
+}
+
+function decodeBase64Json(candidate) {
+  try {
+    // Restore '+' if application/x-www-form-urlencoded converted it to space.
+    const normalized = candidate.trim().replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+    if (!normalized || normalized.length % 4 === 1) return null;
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const decoded = new TextDecoder().decode(bytes);
+    const parsed = JSON.parse(decoded);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeInstagramEfg(url) {
+  const candidates = [];
+  const rawSegment = extractRawQueryParamCaseInsensitive(url, "efg");
+  if (rawSegment) {
+    try {
+      candidates.push(decodeURIComponent(rawSegment));
+    } catch {
+      // ignore malformed percent encoding
+    }
+    candidates.push(rawSegment);
+  }
+  for (const [key, value] of url.searchParams.entries()) {
+    if (key.toLowerCase() === "efg" && value) {
+      candidates.push(value);
+      try {
+        const unquoted = decodeURIComponent(value);
+        if (unquoted !== value) candidates.push(unquoted);
+      } catch {
+        // ignore malformed percent encoding
+      }
+      break;
+    }
+  }
+  for (const candidate of candidates) {
+    const parsed = decodeBase64Json(candidate);
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+export function isInstagramAudioOnlyUrl(rawUrl) {
+  let url;
+  try {
+    url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (!isInstagramCdnHostname(url.hostname)) return false;
+  const pathname = url.pathname.toLowerCase();
+  const isM78AudioPath = pathname.includes("/m78/");
+  const efg = decodeInstagramEfg(url);
+  const vencodeTag = typeof efg?.vencode_tag === "string" ? efg.vencode_tag.toLowerCase() : "";
+  if (vencodeTag) {
+    const hasVideoCodecOrRes = /(?:vp0?[89]|avc1|avc3|h264|hev1|hvc1|hevc|av01|progressive|(?:\b|_)(?:144|240|360|480|540|720|1080|1440|2160)p(?:\b|_)|_q[1-9]0\b)/i.test(vencodeTag);
+    const hasAudioMarker = vencodeTag === "audio"
+      || /(?:[._-]audio|audio[._-]|audio_?only|heaac|aac|opus|mp4a|vorbis)/i.test(vencodeTag);
+    if (hasAudioMarker && !hasVideoCodecOrRes) return true;
+    if (hasVideoCodecOrRes && !hasAudioMarker && !isM78AudioPath) return false;
+  }
+  return isM78AudioPath;
+}
+
+export function isInstagramVideoOnlyUrl(rawUrl) {
+  let url;
+  try {
+    url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (!isInstagramCdnHostname(url.hostname)) return false;
+  const efg = decodeInstagramEfg(url);
+  if (efg?.is_video_only === true) return true;
+  const vencodeTag = typeof efg?.vencode_tag === "string" ? efg.vencode_tag.toLowerCase() : "";
+  return Boolean(vencodeTag && /(?:video_?only|no_?audio|mute)/i.test(vencodeTag));
+}
+
+function parseNonNegativeIntParam(value) {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function validateInstagramByteRangeParams(url) {
+  const hasStart = url.searchParams.has("bytestart");
+  const hasEnd = url.searchParams.has("byteend");
+  if (!hasStart && !hasEnd) return { hasRange: false, valid: true, start: null, end: null };
+  const startValues = url.searchParams.getAll("bytestart");
+  const endValues = url.searchParams.getAll("byteend");
+  if (startValues.length > 1 || endValues.length > 1) {
+    return { hasRange: true, valid: false, start: null, end: null };
+  }
+  const start = hasStart ? parseNonNegativeIntParam(startValues[0]) : null;
+  const end = hasEnd ? parseNonNegativeIntParam(endValues[0]) : null;
+  if ((hasStart && start === null) || (hasEnd && end === null)) {
+    return { hasRange: true, valid: false, start: null, end: null };
+  }
+  if (start !== null && end !== null && start > end) {
+    return { hasRange: true, valid: false, start, end };
+  }
+  return { hasRange: true, valid: true, start, end };
+}
+
+function isInstagramByteRangeUrl(url) {
+  return isInstagramCdnHostname(url.hostname)
+    && (url.searchParams.has("bytestart") || url.searchParams.has("byteend"));
+}
+
+export function normalizeInstagramMediaUrl(rawUrl) {
+  let url;
+  try {
+    url = rawUrl instanceof URL ? new URL(rawUrl.href) : new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+  if (!isInstagramCdnHostname(url.hostname)) return url.href;
+  if (isInstagramAudioOnlyUrl(url)) return null;
+  const rangeCheck = validateInstagramByteRangeParams(url);
+  if (!rangeCheck.valid) return null;
+  if (!rangeCheck.hasRange) return url.href;
+  const rawQuery = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  const preservedSegments = rawQuery
+    .split("&")
+    .filter(Boolean)
+    .filter((segment) => {
+      const rawKey = segment.split("=", 1)[0];
+      let key = rawKey;
+      try {
+        key = decodeURIComponent(rawKey);
+      } catch {
+        // keep rawKey if percent decoding fails
+      }
+      const lower = key.toLowerCase();
+      return lower !== "bytestart" && lower !== "byteend";
+    });
+  url.search = preservedSegments.length ? `?${preservedSegments.join("&")}` : "";
+  return url.href;
+}
+
 export function isPartialMediaResponse(urlValue, statusCode, responseHeaders = []) {
   let url;
   try {
@@ -25,33 +191,47 @@ export function isPartialMediaResponse(urlValue, statusCode, responseHeaders = [
     return false;
   }
   if (!isInstagramCdnHostname(url.hostname)) return false;
+  if (isInstagramAudioOnlyUrl(url)) return false;
   const contentType = responseHeaders.find((header) => (
     String(header?.name || "").toLowerCase() === "content-type"
   ))?.value?.split(";", 1)[0]?.trim().toLowerCase() || "";
   const isVideoResource = /\.(?:mp4|webm)$/i.test(url.pathname)
     || contentType === "video/mp4" || contentType === "video/webm";
   if (!isVideoResource) return false;
+  const rangeParams = validateInstagramByteRangeParams(url);
+  if (rangeParams.hasRange && !rangeParams.valid) return true;
   const hasContentRange = responseHeaders.some((header) => (
     String(header?.name || "").toLowerCase() === "content-range"
   ));
-  const instagramByteRange = isInstagramCdnHostname(url.hostname)
-    && (url.searchParams.has("bytestart") || url.searchParams.has("byteend"));
-  if (instagramByteRange) return true;
   if (statusCode !== 206 && !hasContentRange) return false;
   const contentRange = responseHeaders.find((header) => (
     String(header?.name || "").toLowerCase() === "content-range"
   ))?.value;
-  const contentLength = Number(responseHeaders.find((header) => (
+  const contentLengthHeader = responseHeaders.find((header) => (
     String(header?.name || "").toLowerCase() === "content-length"
-  ))?.value);
+  ))?.value;
+  const hasContentLength = contentLengthHeader !== undefined && contentLengthHeader !== null
+    && String(contentLengthHeader).trim() !== "";
+  const contentLength = hasContentLength ? Number(contentLengthHeader) : null;
   const rangeMatch = typeof contentRange === "string"
-    ? /^bytes 0-(\d+)\/(\d+)$/i.exec(contentRange.trim())
+    ? /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(contentRange.trim())
     : null;
-  const end = Number(rangeMatch?.[1]);
-  const total = Number(rangeMatch?.[2]);
-  const completeRange = Number.isSafeInteger(end) && Number.isSafeInteger(total)
-    && end + 1 === total && contentLength === total;
-  return !completeRange;
+  if (!rangeMatch) return true;
+  const start = Number(rangeMatch[1]);
+  const end = Number(rangeMatch[2]);
+  const total = Number(rangeMatch[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(total)
+    || start < 0 || start > end || end >= total) {
+    return true;
+  }
+  const expectedChunkBytes = end - start + 1;
+  if (hasContentLength && (!Number.isSafeInteger(contentLength) || contentLength !== expectedChunkBytes)) {
+    return true;
+  }
+  if (statusCode !== 206) {
+    return !(start === 0 && end + 1 === total);
+  }
+  return false;
 }
 export const DEFAULT_FILE_TYPES = [
   "mp4", "webm", "mov", "m4v", "mkv", "avi", "ogv", "mpeg", "mpg", "3gp",
@@ -81,8 +261,16 @@ export function classifyMediaUrl(rawUrl, mimeType = "", playableVideo = false) {
     return null;
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
-  if (isInstagramCdnHostname(url.hostname)
-    && (url.searchParams.has("bytestart") || url.searchParams.has("byteend"))) return null;
+  if (isInstagramCdnHostname(url.hostname)) {
+    const normalized = normalizeInstagramMediaUrl(url);
+    if (!normalized) return null;
+    url = new URL(normalized);
+    if (isInstagramVideoOnlyUrl(url)) {
+      return playableVideo
+        ? { url: url.href, mediaType: "unsupported-video", downloadable: false, videoOnly: true }
+        : null;
+    }
+  }
   const extension = url.pathname.toLowerCase().split(".").pop();
   if (STREAM_TYPES.has(extension)) return { url: url.href, mediaType: STREAM_TYPES.get(extension), downloadable: false };
   if (NON_VIDEO_EXTENSIONS.has(extension)) return null;
@@ -461,7 +649,16 @@ export function browserMediaIdentity(resource) {
     const hostname = url.hostname.toLowerCase();
     const isInstagramCdn = hostname === "cdninstagram.com" || hostname.endsWith(".cdninstagram.com")
       || hostname === "fbcdn.net" || hostname.endsWith(".fbcdn.net");
-    if (isInstagramCdn) url.search = "";
+    if (isInstagramCdn) {
+      const efg = decodeInstagramEfg(url);
+      const assetId = efg?.xpv_asset_id !== undefined && efg?.xpv_asset_id !== null
+        ? String(efg.xpv_asset_id)
+        : "";
+      url.search = "";
+      return assetId
+        ? `${resource.mediaType}\n${url.href}\n${assetId}`
+        : `${resource.mediaType}\n${url.href}`;
+    }
     return `${resource.mediaType}\n${url.href}`;
   } catch {
     return null;
@@ -471,39 +668,46 @@ export function browserMediaIdentity(resource) {
 export function deduplicateResources(resources) {
   const unique = new Map();
   for (const resource of resources) {
-    const classified = classifyMediaUrl(
+    const explicitVideoOnly = resource.videoOnly === true || isInstagramVideoOnlyUrl(resource.url);
+    const rawClassified = classifyMediaUrl(
       resource.url,
       resource.mimeType,
-      resource.mediaType === "unsupported-video"
+      explicitVideoOnly || (resource.mediaType === "unsupported-video"
         && Number.isInteger(resource.width) && resource.width > 0
-        && Number.isInteger(resource.height) && resource.height > 0,
+        && Number.isInteger(resource.height) && resource.height > 0),
     );
-    const identity = classified && browserMediaIdentity({ ...resource, ...classified });
-    if (!classified || !identity) continue;
+    if (!rawClassified) continue;
+    const classified = explicitVideoOnly
+      ? { ...rawClassified, mediaType: "unsupported-video", downloadable: false, videoOnly: true }
+      : rawClassified;
+    const identityKeyType = explicitVideoOnly ? "mp4" : classified.mediaType;
+    const identity = browserMediaIdentity({ ...resource, ...classified, mediaType: identityKeyType });
+    if (!identity) continue;
     const previous = unique.get(identity);
     if (previous) {
+      const mergedVideoOnly = previous.videoOnly === true || explicitVideoOnly;
       const hlsPlaylist = previous.hlsPlaylist || resource.hlsPlaylist || null;
-      const hlsDownloadable = classified.mediaType === "hls"
+      const hlsDownloadable = !mergedVideoOnly && classified.mediaType === "hls"
         && validateHlsPlaylist(hlsPlaylist, previous.url);
       unique.set(identity, {
         ...resource,
         ...previous,
+        ...(mergedVideoOnly ? { mediaType: "unsupported-video", videoOnly: true } : {}),
         hlsPlaylist,
-        downloadable: previous.downloadable === true
-          || classified.downloadable
-          || hlsDownloadable,
+        downloadable: mergedVideoOnly
+          ? false
+          : (previous.downloadable === true || classified.downloadable || hlsDownloadable),
       });
       continue;
     }
     const hlsPlaylist = resource.hlsPlaylist || null;
-    const hlsDownloadable = classified.mediaType === "hls"
+    const hlsDownloadable = !explicitVideoOnly && classified.mediaType === "hls"
       && validateHlsPlaylist(hlsPlaylist, resource.url);
     unique.set(identity, {
-      ...previous,
       ...resource,
       ...classified,
       hlsPlaylist,
-      downloadable: classified.downloadable || hlsDownloadable,
+      downloadable: explicitVideoOnly ? false : (classified.downloadable || hlsDownloadable),
     });
   }
   return [...unique.values()];
@@ -586,6 +790,81 @@ export function createDownloadResource(item) {
   };
 }
 
+function shortMediaHash(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return "";
+  let canonical = rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = "";
+    if (isInstagramCdnHostname(parsed.hostname)) parsed.search = "";
+    canonical = parsed.href;
+  } catch {
+    // use rawUrl fallback
+  }
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < canonical.length; index += 1) {
+    hash ^= canonical.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+export function extractInstagramMetadata(pageUrl = "", pageTitle = "") {
+  let shortcode = "";
+  let creator = "";
+  if (typeof pageUrl === "string" && pageUrl) {
+    try {
+      const parsed = new URL(pageUrl);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      if (host === "instagram.com" || host.endsWith(".instagram.com")) {
+        const segments = parsed.pathname.split("/").filter(Boolean);
+        if (segments.length >= 2 && ["reel", "reels", "p", "tv"].includes(segments[0].toLowerCase())) {
+          if (/^[A-Za-z0-9_-]{5,64}$/.test(segments[1])) shortcode = segments[1];
+        } else if (segments.length >= 3 && ["reel", "reels", "p", "tv"].includes(segments[1].toLowerCase())) {
+          if (/^[A-Za-z0-9._]{1,40}$/.test(segments[0])) creator = segments[0];
+          if (/^[A-Za-z0-9_-]{5,64}$/.test(segments[2])) shortcode = segments[2];
+        } else if (segments.length >= 3 && segments[0].toLowerCase() === "stories") {
+          if (/^[A-Za-z0-9._]{1,40}$/.test(segments[1])) creator = segments[1];
+          if (/^[A-Za-z0-9_-]{5,64}$/.test(segments[2])) shortcode = segments[2];
+        }
+      }
+    } catch {
+      // ignore invalid page URL
+    }
+  }
+  if (!creator && typeof pageTitle === "string") {
+    const onInstagram = /^([^|:•\n]{1,40}?)\s+on\s+Instagram\b/i.exec(pageTitle.trim());
+    if (onInstagram?.[1]) creator = onInstagram[1].trim().replace(/^@+/, "");
+  }
+  return { shortcode, creator };
+}
+
+function sanitizeFilenameSegment(value, maxChars = 80) {
+  return [...String(value || "")]
+    .map((character) => /[<>:"/\\|?*\u0000-\u001f]/.test(character) ? "_" : character)
+    .join("")
+    .trim()
+    .replace(/[ .]+$/g, "")
+    .slice(0, maxChars)
+    .replace(/[ .]+$/g, "");
+}
+
+function isGenericPlatformTitle(pageTitle) {
+  const normalized = String(pageTitle || "")
+    .trim()
+    .replace(/^\(\d+\)\s*/, "")
+    .toLowerCase();
+  return [
+    "",
+    "instagram",
+    "instagram video",
+    "instagram reels",
+    "reels",
+    "facebook",
+    "facebook video",
+  ].includes(normalized);
+}
+
 export function createVideoDownloadFilename(resource) {
   const sourceType = String(resource?.mediaType || "").toLowerCase();
   if (!["mp4", "webm", "hls"].includes(sourceType)) return "";
@@ -593,23 +872,43 @@ export function createVideoDownloadFilename(resource) {
   const pageTitle = String(resource?.pageTitle || "").trim();
   const looksLikeUrl = /^(?:https?:\/\/|www\.)/i.test(pageTitle)
     || (!/\s/.test(pageTitle) && /\.(?:mp4|webm)(?:[?#].*)?$/i.test(pageTitle));
-  const genericTitle = ["", "instagram", "instagram video", "facebook", "facebook video"]
-    .includes(pageTitle.toLowerCase());
+  const genericTitle = isGenericPlatformTitle(pageTitle);
   const pageDomain = String(resource?.pageDomain || "").toLowerCase().replace(/^www\./, "");
-  const fallback = pageDomain === "instagram.com" || pageDomain.endsWith(".instagram.com")
+  const isInstagram = pageDomain === "instagram.com" || pageDomain.endsWith(".instagram.com");
+  const fallback = isInstagram
     ? "Instagram_Video"
     : pageDomain === "facebook.com" || pageDomain.endsWith(".facebook.com")
       || pageDomain === "fb.watch" || pageDomain.endsWith(".fb.watch")
       ? "Facebook_Video"
       : "Browser_Video";
-  const title = !genericTitle && !looksLikeUrl ? pageTitle : fallback;
-  const stem = [...title]
-    .map((character) => /[<>:"/\\|?*\u0000-\u001f]/.test(character) ? "_" : character)
-    .join("")
-    .trim()
-    .replace(/[ .]+$/g, "")
-    .slice(0, 80)
-    .replace(/[ .]+$/g, "") || fallback;
+
+  const extracted = extractInstagramMetadata(resource?.pageUrl || "", pageTitle);
+  const shortcode = sanitizeFilenameSegment(resource?.shortcode || extracted.shortcode, 32);
+  const creator = sanitizeFilenameSegment(resource?.creator || extracted.creator, 32);
+  const mediaHash = shortMediaHash(resource?.url || "");
+
+  let baseTitle = "";
+  if (!genericTitle && !looksLikeUrl) {
+    baseTitle = sanitizeFilenameSegment(pageTitle, 80);
+    if (isInstagram && shortcode && !baseTitle.includes(shortcode)) {
+      const suffix = `_${shortcode}`;
+      baseTitle = `${sanitizeFilenameSegment(baseTitle, Math.max(1, 80 - suffix.length))}${suffix}`;
+    }
+  } else if (creator && shortcode) {
+    baseTitle = sanitizeFilenameSegment(`${creator}_${shortcode}`, 80);
+  } else if (shortcode) {
+    baseTitle = sanitizeFilenameSegment(`${isInstagram ? "Instagram" : fallback}_${shortcode}`, 80);
+  } else if (creator && mediaHash) {
+    baseTitle = sanitizeFilenameSegment(`${creator}_${mediaHash}`, 80);
+  } else if (mediaHash && (isInstagram || fallback !== "Browser_Video")) {
+    baseTitle = sanitizeFilenameSegment(`${fallback}_${mediaHash}`, 80);
+  } else if (mediaHash) {
+    baseTitle = sanitizeFilenameSegment(`${fallback}_${mediaHash}`, 80);
+  } else {
+    baseTitle = fallback;
+  }
+
+  const stem = baseTitle && baseTitle !== "." && baseTitle !== ".." ? baseTitle : fallback;
   return `${stem}.${mediaType}`;
 }
 
@@ -662,7 +961,15 @@ export function downloadPromptDecision(decision, fileType, remember, settings) {
 
 export function validateMediaMessage(message) {
   if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+  if (message.videoOnly === true) return false;
   if (typeof message.url !== "string" || message.url.length > 8192) return false;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(message.url);
+  } catch {
+    return false;
+  }
+  if (isInstagramVideoOnlyUrl(parsedUrl)) return false;
   const classified = classifyMediaUrl(message.url, message.mimeType);
   if (message.mediaType === "hls") {
     return classified?.mediaType === "hls"
@@ -675,6 +982,7 @@ export function validateMediaMessage(message) {
   }
   return Boolean(
     classified?.downloadable
+    && classified.url === parsedUrl.href
     && classified.mediaType === message.mediaType
     && typeof message.pageTitle === "string"
     && message.pageTitle.length <= 512
@@ -685,12 +993,25 @@ export function validateMediaMessage(message) {
 
 export function validateDownloadMessage(message) {
   if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+  if (message.videoOnly === true && message.mediaType !== "video-only") return false;
   if (typeof message.url !== "string" || message.url.length > 8192) return false;
   let url;
   try {
     url = new URL(message.url);
   } catch {
     return false;
+  }
+  if (message.mediaType === "mp4" && (isInstagramByteRangeUrl(url) || isInstagramAudioOnlyUrl(url) || isInstagramVideoOnlyUrl(url))) {
+    return false;
+  }
+  if (message.fallbackUrl != null) {
+    if (typeof message.fallbackUrl !== "string" || message.fallbackUrl.length > 8192) return false;
+    try {
+      const fb = new URL(message.fallbackUrl);
+      if (!["http:", "https:"].includes(fb.protocol) || fb.username || fb.password) return false;
+    } catch {
+      return false;
+    }
   }
   const validHls = message.mediaType === "hls"
     && message.downloadable === true
@@ -722,10 +1043,14 @@ export function createNativeMessage(action, pairingCodeOrResource, legacyResourc
 export function validateUnsupportedMessage(message) {
   if (!message || typeof message !== "object" || Array.isArray(message)) return false;
   if (typeof message.url !== "string" || message.url.length > 8192) return false;
-  const playableVideo = message.mediaType === "unsupported-video"
+  const explicitVideoOnly = message.videoOnly === true || isInstagramVideoOnlyUrl(message.url);
+  const playableVideo = explicitVideoOnly || (message.mediaType === "unsupported-video"
     && Number.isInteger(message.width) && message.width > 0
-    && Number.isInteger(message.height) && message.height > 0;
-  const classified = classifyMediaUrl(message.url, message.mimeType, playableVideo);
+    && Number.isInteger(message.height) && message.height > 0);
+  const rawClassified = classifyMediaUrl(message.url, message.mimeType, playableVideo);
+  const classified = explicitVideoOnly && rawClassified
+    ? { ...rawClassified, mediaType: "unsupported-video", downloadable: false, videoOnly: true }
+    : rawClassified;
   return Boolean(
     classified
     && !classified.downloadable

@@ -1131,3 +1131,86 @@ fn spawn_fixture() -> FixtureProcess {
         .expect("local test fixture should start without a shell");
     FixtureProcess { child, ready_path }
 }
+
+#[test]
+fn supervisor_monitored_output_tolerates_transient_temp_teardown_and_flood_without_false_size_error() {
+    use super::supervisor::{MonitoredOutput, ProcessOutcome, run_with_output};
+    use crate::download_manager::DownloadTaskControl;
+    use std::sync::Arc;
+
+    let (mut spec, _) = process_fixture_spec();
+    spec.args.truncate(3);
+    spec.environment.retain(|(k, _)| {
+        k != CHILD_CHECK_ARGS_ENV
+            && k != CHILD_GRANDCHILD_PID_ENV
+            && k != CHILD_GRANDCHILD_READY_ENV
+    });
+    // "flood" writes 2 MiB to stdout and 2 MiB to stderr (> 64 KiB pipe limit) then exits 0.
+    spec.environment
+        .push((OsString::from(CHILD_MODE_ENV), OsString::from("flood")));
+    spec.stdout_limit = 64 * 1024;
+    spec.stderr_limit = 64 * 1024;
+
+    let stage_dir = std::env::temp_dir().join(format!(
+        "fluxnet-teardown-race-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let runtime_mei = stage_dir.join(".fluxnet-yt-dlp-runtime").join("_MEI_temp");
+    std::fs::create_dir_all(&runtime_mei).unwrap();
+    std::fs::write(stage_dir.join("fluxnet-media.mp4.part"), vec![b'V'; 4096]).unwrap();
+    for i in 0..32 {
+        std::fs::write(runtime_mei.join(format!("mod_{i}.pyd")), vec![b'P'; 512]).unwrap();
+    }
+
+    // Concurrently simulate yt-dlp renaming .part -> .mp4 and PyInstaller unlinking _MEI_temp
+    let stage_for_cleanup = stage_dir.clone();
+    let mei_for_cleanup = runtime_mei.clone();
+    let cleaner = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        let _ = std::fs::rename(
+            stage_for_cleanup.join("fluxnet-media.mp4.part"),
+            stage_for_cleanup.join("fluxnet-media.mp4"),
+        );
+        let _ = std::fs::remove_dir_all(&mei_for_cleanup);
+    });
+
+    let outcome = run_with_output(
+        &spec,
+        &DownloadTaskControl::default(),
+        Arc::new(|_, _| {}),
+        Some(MonitoredOutput {
+            directory: stage_dir.clone(),
+            filename_prefix: "fluxnet-media.".into(),
+            maximum_bytes: 1024 * 1024 * 1024,
+        }),
+    )
+    .unwrap();
+    cleaner.join().unwrap();
+
+    match outcome {
+        ProcessOutcome::Exited {
+            code: 0,
+            stdout,
+            stderr,
+        } => {
+            assert_eq!(stdout.bytes.len(), 64 * 1024);
+            assert!(stdout.truncated);
+            assert_eq!(stderr.bytes.len(), 64 * 1024);
+            assert!(stderr.truncated);
+        }
+        other => panic!("expected clean Exited(0) despite >64 KiB flood + _MEI teardown, got {other:?}"),
+    }
+    assert_eq!(
+        crate::media::yt_dlp::VideoDownloadError::ProcessOutputTooLarge.to_string(),
+        "The download process output exceeded the configured buffer limit."
+    );
+    assert_eq!(
+        crate::media::yt_dlp::VideoDownloadError::OutputTooLarge.to_string(),
+        "The video exceeded the configured size limit."
+    );
+    std::fs::remove_dir_all(stage_dir).unwrap();
+}

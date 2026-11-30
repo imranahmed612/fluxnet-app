@@ -169,6 +169,7 @@ async fn run_ytdlp_download_worker(
     executable: PathBuf,
     download_plan: crate::media::yt_dlp::DownloadPlan,
     control: &Arc<DownloadTaskControl>,
+    cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
 ) -> Result<(), String> {
     let Some(_slot) = concurrency.acquire(state, control).await? else {
         remove_website_partial_if_present(state, id);
@@ -274,12 +275,13 @@ async fn run_ytdlp_download_worker(
     let result = match download_plan {
         crate::media::yt_dlp::DownloadPlan::Muxed(selected_format) => {
             tauri::async_runtime::spawn_blocking(move || {
-                crate::media::yt_dlp::download_selected_video(
+                crate::media::yt_dlp::download_selected_video_with_cookies(
                     &executable,
                     &url,
                     &destination_for_worker,
                     &selected_format,
                     &process_control,
+                    cookies.as_deref(),
                     progress,
                 )
             })
@@ -294,7 +296,7 @@ async fn run_ytdlp_download_worker(
                 app_for_split.as_ref(),
             )?;
             tauri::async_runtime::spawn_blocking(move || {
-                crate::media::yt_dlp::download_split_video(
+                crate::media::yt_dlp::download_split_video_with_cookies(
                     &executable,
                     &ffmpeg_exe,
                     &ffprobe_exe,
@@ -302,6 +304,7 @@ async fn run_ytdlp_download_worker(
                     &destination_for_worker,
                     &split,
                     &process_control,
+                    cookies.as_deref(),
                     progress,
                 )
             })
@@ -430,6 +433,7 @@ fn verify_website_executable_for_resume(candidate: &Path, url: &str) -> Result<P
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_website_worker(
     app: Option<tauri::AppHandle>,
     state: Arc<Mutex<DownloadState>>,
@@ -439,6 +443,7 @@ fn spawn_website_worker(
     executable: PathBuf,
     download_plan: crate::media::yt_dlp::DownloadPlan,
     control: Arc<DownloadTaskControl>,
+    cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
 ) {
     worker_count.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
@@ -451,6 +456,7 @@ fn spawn_website_worker(
             executable,
             download_plan,
             &control,
+            cookies,
         )
         .await
         {
@@ -774,6 +780,7 @@ impl DownloadManager {
                     executable,
                     download_plan,
                     control,
+                    None,
                 );
             }
         }
@@ -874,6 +881,7 @@ impl DownloadManager {
             executable,
             download_plan,
             control,
+            None,
         )
         .await
     }
@@ -926,7 +934,28 @@ impl DownloadManager {
             .and_then(|app| app.path().app_cache_dir().ok())
             .filter(|dir| std::fs::create_dir_all(dir).is_ok())
             .unwrap_or_else(std::env::temp_dir);
-        self.run_website_discovery(executable, base_dir, normalized_url)
+        self.run_website_discovery_with_cookies(executable, base_dir, normalized_url, None)
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn discover_website_media_with_cookies(
+        &self,
+        app: Option<&tauri::AppHandle>,
+        url: String,
+        cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
+    ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
+        if url.len() > MAX_URL_LENGTH {
+            return Err("Download URL is too long.".into());
+        }
+        let normalized_url = crate::media::yt_dlp::validate_public_page_url(&url)
+            .map_err(|error| error.to_string())?;
+        let executable = self.resolve_verified_ytdlp_executable(app)?;
+        let base_dir = app
+            .and_then(|app| app.path().app_cache_dir().ok())
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        self.run_website_discovery_with_cookies(executable, base_dir, normalized_url, cookies)
             .await
     }
 
@@ -936,6 +965,18 @@ impl DownloadManager {
         executable: PathBuf,
         base_dir: PathBuf,
         normalized_url: String,
+    ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
+        self.run_website_discovery_with_cookies(executable, base_dir, normalized_url, None)
+            .await
+    }
+
+    #[cfg(windows)]
+    async fn run_website_discovery_with_cookies(
+        &self,
+        executable: PathBuf,
+        base_dir: PathBuf,
+        normalized_url: String,
+        cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
     ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
         struct DiscoveryControlGuard {
             state: Arc<Mutex<DownloadState>>,
@@ -969,11 +1010,12 @@ impl DownloadManager {
         };
 
         tauri::async_runtime::spawn_blocking(move || {
-            crate::media::yt_dlp::discover_in_workspace(
+            crate::media::yt_dlp::discover_in_workspace_with_cookies(
                 &executable,
                 &base_dir,
                 &normalized_url,
                 &control,
+                cookies.as_deref(),
             )
         })
         .await
@@ -989,6 +1031,26 @@ impl DownloadManager {
         catalog: crate::media::yt_dlp::VideoDiscovery,
         selection: crate::media::yt_dlp::FormatSelection,
     ) -> Result<DownloadEntry, String> {
+        self.start_website_download_verified_with_cookies(
+            app,
+            url,
+            destination,
+            catalog,
+            selection,
+            None,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_website_download_verified_with_cookies(
+        &self,
+        app: Option<&tauri::AppHandle>,
+        url: String,
+        destination: String,
+        catalog: crate::media::yt_dlp::VideoDiscovery,
+        selection: crate::media::yt_dlp::FormatSelection,
+        cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
+    ) -> Result<DownloadEntry, String> {
         if url.len() > MAX_URL_LENGTH {
             return Err("Download URL is too long.".into());
         }
@@ -997,13 +1059,14 @@ impl DownloadManager {
         let _ = crate::media::yt_dlp::select_download_plan(&catalog, &selection)
             .map_err(|error| error.to_string())?;
         let executable = self.resolve_verified_ytdlp_executable(app)?;
-        self.start_website_download(
+        self.start_website_download_with_cookies(
             app,
             normalized_url,
             destination,
             executable,
             catalog,
             selection,
+            cookies,
         )
     }
 
@@ -1016,6 +1079,29 @@ impl DownloadManager {
         executable: PathBuf,
         catalog: crate::media::yt_dlp::VideoDiscovery,
         selection: crate::media::yt_dlp::FormatSelection,
+    ) -> Result<DownloadEntry, String> {
+        self.start_website_download_with_cookies(
+            app,
+            url,
+            destination,
+            executable,
+            catalog,
+            selection,
+            None,
+        )
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_website_download_with_cookies(
+        &self,
+        app: Option<&tauri::AppHandle>,
+        url: String,
+        destination: String,
+        executable: PathBuf,
+        catalog: crate::media::yt_dlp::VideoDiscovery,
+        selection: crate::media::yt_dlp::FormatSelection,
+        cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
     ) -> Result<DownloadEntry, String> {
         if url.len() > MAX_URL_LENGTH {
             return Err("Download URL is too long.".into());
@@ -1140,6 +1226,7 @@ impl DownloadManager {
             executable,
             download_plan,
             control,
+            cookies,
         );
         Ok(entry)
     }
@@ -3274,9 +3361,23 @@ pub fn configure_download_notification_preferences(
 pub async fn discover_website_media(
     app: tauri::AppHandle,
     manager: tauri::State<'_, DownloadManager>,
+    bridge: tauri::State<'_, crate::browser_bridge::BrowserBridge>,
+    settings_state: tauri::State<'_, crate::app_settings::AppSettingsState>,
     url: String,
+    cookie_token: Option<String>,
 ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
-    manager.discover_website_media(Some(&app), url).await
+    let allow_cookies = settings_state
+        .get()
+        .ok()
+        .is_some_and(|s| s.use_browser_login_for_downloads);
+    let cookies = if allow_cookies {
+        cookie_token.as_deref().and_then(|t| bridge.peek_cookies(t))
+    } else {
+        None
+    };
+    manager
+        .discover_website_media_with_cookies(Some(&app), url, cookies)
+        .await
 }
 
 #[cfg(not(windows))]
@@ -3285,6 +3386,7 @@ pub async fn discover_website_media(
     _app: tauri::AppHandle,
     _manager: tauri::State<'_, DownloadManager>,
     _url: String,
+    _cookie_token: Option<String>,
 ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
     Err("Website video discovery is supported on Windows only.".into())
 }
@@ -3294,12 +3396,35 @@ pub async fn discover_website_media(
 pub fn start_website_download(
     app: tauri::AppHandle,
     manager: tauri::State<'_, DownloadManager>,
+    bridge: tauri::State<'_, crate::browser_bridge::BrowserBridge>,
+    settings_state: tauri::State<'_, crate::app_settings::AppSettingsState>,
     url: String,
     destination: String,
     catalog: crate::media::yt_dlp::VideoDiscovery,
     selection: crate::media::yt_dlp::FormatSelection,
+    cookie_token: Option<String>,
 ) -> Result<DownloadEntry, String> {
-    manager.start_website_download_verified(Some(&app), url, destination, catalog, selection)
+    let allow_cookies = settings_state
+        .get()
+        .ok()
+        .is_some_and(|s| s.use_browser_login_for_downloads);
+    let cookies = if allow_cookies {
+        cookie_token.as_deref().and_then(|t| bridge.take_cookies(t))
+    } else {
+        // Always discard any token if toggle is OFF
+        if let Some(t) = cookie_token.as_deref() {
+            let _ = bridge.take_cookies(t);
+        }
+        None
+    };
+    manager.start_website_download_verified_with_cookies(
+        Some(&app),
+        url,
+        destination,
+        catalog,
+        selection,
+        cookies,
+    )
 }
 
 #[cfg(not(windows))]
@@ -3311,6 +3436,7 @@ pub fn start_website_download(
     _destination: String,
     _catalog: crate::media::yt_dlp::VideoDiscovery,
     _selection: crate::media::yt_dlp::FormatSelection,
+    _cookie_token: Option<String>,
 ) -> Result<DownloadEntry, String> {
     Err("Website video downloads are supported on Windows only.".into())
 }

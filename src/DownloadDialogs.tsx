@@ -1,0 +1,607 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
+import type { VideoDiscovery, WebsiteMediaInfo } from "./websiteDownload.mjs";
+
+export type DownloadSegmentInfo = {
+  index: number;
+  start: number;
+  end: number;
+  downloaded: number;
+  completed: boolean;
+};
+
+export type DialogDownloadEntry = {
+  id: string;
+  url: string;
+  destination: string;
+  filename: string;
+  status: "queued" | "downloading" | "paused" | "completed" | "failed" | "cancelled";
+  totalBytes: number | null;
+  downloadedBytes: number;
+  speedBytesPerSecond: number;
+  elapsedMs: number;
+  remainingSeconds: number | null;
+  error: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  attempts: number;
+  websiteMedia?: WebsiteMediaInfo | null;
+  segments?: DownloadSegmentInfo[];
+  etag?: string | null;
+  lastModified?: string | null;
+};
+
+export type DownloadCategory =
+  | "Compressed"
+  | "Video"
+  | "Music"
+  | "Documents"
+  | "Programs"
+  | "General";
+
+export const DOWNLOAD_CATEGORIES: DownloadCategory[] = [
+  "Compressed",
+  "Video",
+  "Music",
+  "Documents",
+  "Programs",
+  "General",
+];
+
+export type PendingFileInfoRequest = {
+  kind: "direct" | "website";
+  url: string;
+  filename: string;
+  mimeType?: string | null;
+  fileSizeBytes?: number | null;
+  hlsPlaylist?: unknown;
+  websiteCatalog?: VideoDiscovery | null;
+  websiteFormatSelection?: string | null;
+  cookieToken?: string | null;
+  onQueued?: (entry: DialogDownloadEntry) => void;
+  onDismissed?: () => void;
+};
+
+export function detectDownloadCategory(filename: string, mimeType?: string | null): DownloadCategory {
+  const lowerName = (filename || "").toLowerCase();
+  const ext = lowerName.includes(".") ? lowerName.split(".").pop() ?? "" : "";
+  const mime = (mimeType || "").toLowerCase();
+
+  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "cab", "iso"].includes(ext)
+    || mime.includes("zip") || mime.includes("compressed") || mime.includes("tar")) {
+    return "Compressed";
+  }
+  if (["mp4", "webm", "mkv", "mov", "avi", "flv", "wmv", "m4v", "ts", "m3u8"].includes(ext)
+    || mime.startsWith("video/")) {
+    return "Video";
+  }
+  if (["mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "wma", "aiff"].includes(ext)
+    || mime.startsWith("audio/")) {
+    return "Music";
+  }
+  if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub", "rtf"].includes(ext)
+    || mime.includes("pdf") || mime.includes("document") || mime.startsWith("text/")) {
+    return "Documents";
+  }
+  if (["exe", "msi", "msix", "dmg", "pkg", "deb", "rpm", "appimage", "apk", "bat", "ps1"].includes(ext)
+    || mime.includes("x-msdownload") || mime.includes("executable")) {
+    return "Programs";
+  }
+  return "General";
+}
+
+export function extractParentDirectory(filePath: string): string | null {
+  const trimmed = filePath.trim();
+  const sepIndex = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  if (sepIndex <= 0) return null;
+  return trimmed.slice(0, sepIndex);
+}
+
+export function joinDirectoryAndFilename(dir: string | null | undefined, filename: string): string {
+  if (!dir || !dir.trim()) return filename;
+  return `${dir.trim().replace(/[\\/]+$/, "")}\\${filename}`;
+}
+
+export function resolveCategorySavePath(
+  filename: string,
+  category: DownloadCategory,
+  defaultDownloadDirectory: string | null | undefined,
+  categoryDirectories: Record<string, string> | undefined,
+): string {
+  const remembered = categoryDirectories?.[category];
+  if (remembered && remembered.trim()) {
+    return joinDirectoryAndFilename(remembered, filename);
+  }
+  if (defaultDownloadDirectory && defaultDownloadDirectory.trim()) {
+    const base = defaultDownloadDirectory.trim().replace(/[\\/]+$/, "");
+    return category === "General"
+      ? `${base}\\${filename}`
+      : `${base}\\${category}\\${filename}`;
+  }
+  return filename;
+}
+
+function formatBytesHuman(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    return "Unknown";
+  }
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function formatTransferRate(bytesPerSecond: number): string {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "0.00 KB/s";
+  if (bytesPerSecond >= 1_000_000) return `${(bytesPerSecond / 1_000_000).toFixed(2)} MB/s`;
+  return `${(bytesPerSecond / 1_000).toFixed(1)} KB/s`;
+}
+
+function formatTimeRemaining(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return "Unknown";
+  }
+  const rounded = Math.ceil(seconds);
+  const hrs = Math.floor(rounded / 3600);
+  const mins = Math.floor((rounded % 3600) / 60);
+  const secs = rounded % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+export function DownloadFileInfoDialog({
+  request,
+  defaultDownloadDirectory,
+  categoryDirectories,
+  onRememberCategoryPath,
+  onStartDownload,
+  onDownloadLater,
+  onCancel,
+}: {
+  request: PendingFileInfoRequest;
+  defaultDownloadDirectory: string | null;
+  categoryDirectories: Record<string, string>;
+  onRememberCategoryPath: (category: DownloadCategory, directory: string) => Promise<void>;
+  onStartDownload: (destination: string) => Promise<void>;
+  onDownloadLater: (destination: string) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const initialCategory = detectDownloadCategory(request.filename, request.mimeType);
+  const [category, setCategory] = useState<DownloadCategory>(initialCategory);
+  const [savePath, setSavePath] = useState<string>(() =>
+    resolveCategorySavePath(request.filename, initialCategory, defaultDownloadDirectory, categoryDirectories),
+  );
+  const [fileSize, setFileSize] = useState<number | null>(request.fileSizeBytes ?? null);
+  const [rememberPath, setRememberPath] = useState(false);
+  const [submitting, setSubmitting] = useState<"start" | "later" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (request.kind === "direct" && request.fileSizeBytes == null) {
+      void invoke<number | null>("probe_download_head_size", { url: request.url })
+        .then((size) => {
+          if (active && typeof size === "number" && size > 0) setFileSize(size);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [request.kind, request.url, request.fileSizeBytes]);
+
+  const handleCategoryChange = (nextCategory: DownloadCategory) => {
+    setCategory(nextCategory);
+    const currentFile = savePath.split(/[\\/]/).pop() || request.filename;
+    setSavePath(resolveCategorySavePath(currentFile, nextCategory, defaultDownloadDirectory, categoryDirectories));
+  };
+
+  const handleBrowse = async () => {
+    try {
+      const picked = await save({
+        title: "Save download as",
+        defaultPath: savePath || request.filename,
+      });
+      if (typeof picked === "string" && picked.trim()) {
+        setSavePath(picked);
+        setError(null);
+      }
+    } catch (browseError) {
+      setError(browseError instanceof Error ? browseError.message : String(browseError));
+    }
+  };
+
+  const handleSubmit = async (mode: "start" | "later") => {
+    const trimmed = savePath.trim();
+    if (!trimmed) {
+      setError("Choose a Save As destination path before starting.");
+      return;
+    }
+    setSubmitting(mode);
+    setError(null);
+    try {
+      if (rememberPath) {
+        const parentDir = extractParentDirectory(trimmed);
+        if (parentDir) {
+          await onRememberCategoryPath(category, parentDir);
+        }
+      }
+      if (mode === "start") {
+        await onStartDownload(trimmed);
+      } else {
+        await onDownloadLater(trimmed);
+      }
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : String(submitError));
+      setSubmitting(null);
+    }
+  };
+
+  return (
+    <div className="fn-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="fn-fileinfo-title">
+      <div className="panel fn-dialog-card">
+        <div className="fn-dialog-header">
+          <div>
+            <div className="eyebrow">NEW DOWNLOAD</div>
+            <h2 id="fn-fileinfo-title">Download File Info</h2>
+          </div>
+          <button type="button" className="fn-dialog-close" aria-label="Close" onClick={onCancel} disabled={submitting !== null}>
+            ×
+          </button>
+        </div>
+
+        <div className="fn-dialog-body">
+          <label className="settings-field">
+            <span>URL</span>
+            <input readOnly value={request.url} aria-label="Download URL" />
+          </label>
+
+          <div className="fn-dialog-row-2">
+            <label className="settings-field">
+              <span>Category</span>
+              <select
+                value={category}
+                aria-label="Download Category"
+                onChange={(event) => handleCategoryChange(event.currentTarget.value as DownloadCategory)}
+              >
+                {DOWNLOAD_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>{cat}</option>
+                ))}
+              </select>
+            </label>
+
+            <div className="settings-field">
+              <span>File size</span>
+              <div className="fn-dialog-static-value" data-testid="fileinfo-size">
+                {fileSize ? `${formatBytesHuman(fileSize)} (${fileSize.toLocaleString()} bytes)` : "Unknown"}
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-field settings-folder-field">
+            <span>Save As</span>
+            <div className="settings-folder-row">
+              <input
+                value={savePath}
+                aria-label="Save As path"
+                onChange={(event) => setSavePath(event.currentTarget.value)}
+                placeholder="Choose destination path"
+              />
+              <button className="secondary-button" type="button" onClick={() => void handleBrowse()} disabled={submitting !== null}>
+                Browse
+              </button>
+            </div>
+          </div>
+
+          <label className="fn-dialog-checkbox">
+            <input
+              type="checkbox"
+              checked={rememberPath}
+              onChange={(event) => setRememberPath(event.currentTarget.checked)}
+            />
+            <span>Remember this path for this category ({category})</span>
+          </label>
+
+          {error && <div className="download-entry-error" role="alert">{error}</div>}
+        </div>
+
+        <div className="fn-dialog-actions">
+          <button
+            className="test-connection-button"
+            type="button"
+            disabled={submitting !== null}
+            onClick={() => void handleSubmit("start")}
+          >
+            {submitting === "start" ? "Starting…" : "Start Download"}
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={submitting !== null}
+            onClick={() => void handleSubmit("later")}
+          >
+            {submitting === "later" ? "Queuing…" : "Download later"}
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={submitting !== null}
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function DownloadProgressDialog({
+  entry,
+  onPause,
+  onResume,
+  onCancelDownload,
+  onClose,
+}: {
+  entry: DialogDownloadEntry;
+  onPause: (id: string) => Promise<void>;
+  onResume: (id: string) => Promise<void>;
+  onCancelDownload: (id: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const percent = entry.totalBytes && entry.totalBytes > 0
+    ? Math.min(100, (entry.downloadedBytes / entry.totalBytes) * 100)
+    : null;
+
+  const statusText = (() => {
+    switch (entry.status) {
+      case "queued": return "Queued — waiting for transfer slot…";
+      case "downloading": return "Receiving data…";
+      case "paused": return "Paused";
+      case "completed": return "Download complete";
+      case "failed": return "Failed";
+      case "cancelled": return "Cancelled";
+    }
+  })();
+
+  const segments = Array.isArray(entry.segments) ? entry.segments : [];
+  const resumeCapability = segments.length > 0 || Boolean(entry.etag || entry.lastModified || entry.websiteMedia)
+    ? "Yes"
+    : entry.status === "queued" || (entry.status === "downloading" && entry.downloadedBytes === 0)
+      ? "Checking…"
+      : "No";
+
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fn-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="fn-progress-title">
+      <div className="panel fn-dialog-card fn-dialog-wide">
+        <div className="fn-dialog-header">
+          <div>
+            <div className="eyebrow">ACTIVE TRANSFER</div>
+            <h2 id="fn-progress-title" title={entry.destination}>
+              {percent !== null ? `${percent.toFixed(1)}% · ${entry.filename}` : entry.filename}
+            </h2>
+          </div>
+          <button
+            type="button"
+            className="fn-dialog-close"
+            aria-label="Hide progress dialog (download continues)"
+            title="Close dialog — download keeps running in the background"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="fn-dialog-body">
+          <div className="fn-progress-meta">
+            <div><span>URL</span><strong className="fn-mono-truncate" title={entry.url}>{entry.url}</strong></div>
+            <div><span>Status</span><strong className={`download-status status-${entry.status}`}>{statusText}</strong></div>
+            <div><span>File size</span><strong>{formatBytesHuman(entry.totalBytes)}</strong></div>
+            <div>
+              <span>Downloaded</span>
+              <strong>
+                {formatBytesHuman(entry.downloadedBytes)}
+                {percent !== null ? ` (${percent.toFixed(1)}%)` : ""}
+              </strong>
+            </div>
+            <div><span>Transfer rate</span><strong>{entry.status === "downloading" ? formatTransferRate(entry.speedBytesPerSecond) : "—"}</strong></div>
+            <div><span>Time left</span><strong>{entry.status === "downloading" ? formatTimeRemaining(entry.remainingSeconds) : "—"}</strong></div>
+            <div><span>Resume capability</span><strong>{resumeCapability}</strong></div>
+          </div>
+
+          <div className="download-progress-track fn-progress-main-bar" aria-label="Overall download progress">
+            <span style={{ width: `${percent ?? 0}%` }} />
+            {percent === null && entry.status === "downloading" && <i />}
+          </div>
+
+          <div className="fn-segments-section">
+            <div className="fn-segments-title">
+              <span>Connections ({segments.length > 1 ? `${segments.length} parallel` : "1 sequential"})</span>
+            </div>
+            {segments.length > 1 ? (
+              <>
+                <div className="fn-segment-combined-bar" aria-label="Per-connection segment overview">
+                  {segments.map((seg) => {
+                    const segTotal = Math.max(1, seg.end - seg.start + 1);
+                    const segPct = Math.min(100, (seg.downloaded / segTotal) * 100);
+                    return (
+                      <div className="fn-segment-slot" key={seg.index}>
+                        <span style={{ width: `${segPct}%` }} />
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="fn-segment-rows">
+                  {segments.map((seg) => {
+                    const segTotal = Math.max(1, seg.end - seg.start + 1);
+                    const segPct = Math.min(100, (seg.downloaded / segTotal) * 100);
+                    return (
+                      <div className="fn-segment-row" key={seg.index}>
+                        <span>#{seg.index + 1}</span>
+                        <span>{formatBytesHuman(seg.downloaded)} / {formatBytesHuman(segTotal)}</span>
+                        <span>{seg.completed ? "Done" : `${segPct.toFixed(0)}%`}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            ) : (
+              <div className="fn-segment-row">
+                <span>#1</span>
+                <span>{formatBytesHuman(entry.downloadedBytes)} / {formatBytesHuman(entry.totalBytes)}</span>
+                <span>{statusText}</span>
+              </div>
+            )}
+          </div>
+
+          {(entry.error || actionError) && (
+            <div className="download-entry-error" role="alert">{actionError ?? entry.error}</div>
+          )}
+        </div>
+
+        <div className="fn-dialog-actions">
+          {entry.status === "downloading" && (
+            <button className="secondary-button" type="button" disabled={busy} onClick={() => void run(() => onPause(entry.id))}>
+              Pause
+            </button>
+          )}
+          {entry.status === "paused" && (
+            <button className="test-connection-button" type="button" disabled={busy} onClick={() => void run(() => onResume(entry.id))}>
+              Resume
+            </button>
+          )}
+          {["queued", "downloading", "paused"].includes(entry.status) && (
+            <button className="secondary-button" type="button" disabled={busy} onClick={() => void run(() => onCancelDownload(entry.id))}>
+              Cancel
+            </button>
+          )}
+          <button className="secondary-button" type="button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function DownloadCompleteDialog({
+  entry,
+  onDontShowAgainChange,
+  onClose,
+}: {
+  entry: DialogDownloadEntry;
+  onDontShowAgainChange: (dontShowAgain: boolean) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [dontShowAgain, setDontShowAgain] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const bytes = entry.totalBytes ?? entry.downloadedBytes;
+  const mb = (bytes / (1024 * 1024)).toFixed(2);
+
+  const runOpen = async (action: () => Promise<unknown>) => {
+    setActionError(null);
+    try {
+      await action();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleDontShow = async (checked: boolean) => {
+    setDontShowAgain(checked);
+    try {
+      await onDontShowAgainChange(checked);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div className="fn-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="fn-complete-title">
+      <div className="panel fn-dialog-card">
+        <div className="fn-dialog-header">
+          <div>
+            <div className="eyebrow">TRANSFER FINISHED</div>
+            <h2 id="fn-complete-title">Download Complete</h2>
+          </div>
+          <button type="button" className="fn-dialog-close" aria-label="Close" onClick={onClose}>
+            ×
+          </button>
+        </div>
+
+        <div className="fn-dialog-body">
+          <div className="fn-progress-meta">
+            <div>
+              <span>Downloaded</span>
+              <strong>{mb} MB ({bytes.toLocaleString()} bytes)</strong>
+            </div>
+            <div>
+              <span>Address</span>
+              <strong className="fn-mono-truncate" title={entry.url}>{entry.url}</strong>
+            </div>
+            <div>
+              <span>The file saved as</span>
+              <strong className="fn-mono-truncate" title={entry.destination}>{entry.destination}</strong>
+            </div>
+          </div>
+
+          <label className="fn-dialog-checkbox">
+            <input
+              type="checkbox"
+              checked={dontShowAgain}
+              onChange={(event) => void handleToggleDontShow(event.currentTarget.checked)}
+            />
+            <span>Don’t show this dialog again</span>
+          </label>
+
+          {actionError && <div className="download-entry-error" role="alert">{actionError}</div>}
+        </div>
+
+        <div className="fn-dialog-actions">
+          <button
+            className="test-connection-button"
+            type="button"
+            onClick={() => void runOpen(() => invoke("open_downloaded_file", { path: entry.destination }))}
+          >
+            Open
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => void runOpen(() => invoke("open_downloaded_file_with", { path: entry.destination }))}
+          >
+            Open with…
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => void runOpen(() => invoke("open_download_containing_folder", { id: entry.id }))}
+          >
+            Open folder
+          </button>
+          <button className="secondary-button" type="button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

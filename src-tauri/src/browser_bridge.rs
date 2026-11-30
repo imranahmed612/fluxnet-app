@@ -63,6 +63,18 @@ pub struct BrowserMediaResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_token: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
@@ -91,6 +103,8 @@ struct NativeMessage {
 struct NativeResponse {
     ok: bool,
     message: String,
+    #[serde(default)]
+    use_browser_login: bool,
 }
 
 pub struct BrowserBridge {
@@ -99,6 +113,7 @@ pub struct BrowserBridge {
     connection_attempted: AtomicBool,
     last_handshake_at_ms: AtomicU64,
     resources: Mutex<Vec<BrowserMediaResource>>,
+    ephemeral_cookies: Mutex<std::collections::HashMap<String, (u64, Vec<crate::media::yt_dlp::BrowserCookie>)>>,
 }
 
 impl Default for BrowserBridge {
@@ -111,6 +126,7 @@ impl Default for BrowserBridge {
             connection_attempted: AtomicBool::new(false),
             last_handshake_at_ms: AtomicU64::new(0),
             resources: Mutex::new(Vec::new()),
+            ephemeral_cookies: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -143,6 +159,15 @@ impl BrowserBridge {
             .map_err(|error| {
                 format!("Could not write the browser bridge configuration: {error}")
             })?;
+            eprintln!(
+                "[FluxNet][startup] pid={} profile={} exe={} pipe={}",
+                std::process::id(),
+                if cfg!(debug_assertions) { "dev" } else { "release" },
+                std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "<unknown>".into()),
+                pipe_name
+            );
             let app_for_thread = app.clone();
             std::thread::Builder::new()
                 .name("fluxnet-browser-bridge".into())
@@ -357,6 +382,55 @@ impl BrowserBridge {
             .lock()
             .map(|mut resources| resources.clear())
             .map_err(|_| "Browser media history state lock was poisoned.".to_owned())
+    }
+
+    fn store_ephemeral_cookies(
+        &self,
+        cookies: Vec<crate::media::yt_dlp::BrowserCookie>,
+    ) -> Option<String> {
+        if cookies.is_empty() {
+            return None;
+        }
+        let now = current_timestamp_ms();
+        let mut bytes = [0_u8; 16];
+        rand::rng().fill_bytes(&mut bytes);
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        if let Ok(mut map) = self.ephemeral_cookies.lock() {
+            map.retain(|_, (ts, _)| now.saturating_sub(*ts) < 300_000);
+            if map.len() >= 16 {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+            map.insert(token.clone(), (now, cookies));
+            Some(token)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn peek_cookies(
+        &self,
+        token: &str,
+    ) -> Option<Vec<crate::media::yt_dlp::BrowserCookie>> {
+        let now = current_timestamp_ms();
+        let mut map = self.ephemeral_cookies.lock().ok()?;
+        map.retain(|_, (ts, _)| now.saturating_sub(*ts) < 300_000);
+        map.get(token).map(|(_, cookies)| cookies.clone())
+    }
+
+    pub(crate) fn take_cookies(
+        &self,
+        token: &str,
+    ) -> Option<Vec<crate::media::yt_dlp::BrowserCookie>> {
+        let now = current_timestamp_ms();
+        let mut map = self.ephemeral_cookies.lock().ok()?;
+        map.retain(|_, (ts, _)| now.saturating_sub(*ts) < 300_000);
+        map.remove(token).map(|(_, cookies)| cookies)
     }
 }
 
@@ -682,6 +756,20 @@ fn validate_download_resource(
     {
         return Err("The browser download metadata is too long.".into());
     }
+    if let Some(fallback_url) = resource.fallback_url.as_deref() {
+        if fallback_url.len() > MAX_URL_LENGTH {
+            return Err("The fallback media URL is too long.".into());
+        }
+        let parsed_fb = reqwest::Url::parse(fallback_url)
+            .map_err(|_| "The fallback media URL is invalid.")?;
+        if !matches!(parsed_fb.scheme(), "http" | "https")
+            || parsed_fb.host_str().is_none()
+            || !parsed_fb.username().is_empty()
+            || parsed_fb.password().is_some()
+        {
+            return Err("Only credential-free HTTP or HTTPS fallback URLs are accepted.".into());
+        }
+    }
     if resource.media_type == "hls" {
         let playlist = resource
             .hls_playlist
@@ -705,11 +793,11 @@ fn validate_resource_metadata(
     resource: BrowserMediaResource,
     url: reqwest::Url,
 ) -> Result<BrowserMediaResource, String> {
-    if resource.media_type == "mp4" && is_instagram_byte_range_url(&url) {
-        return Err(
-            "Instagram supplied a byte-range MP4 response, not a complete video source.".into(),
-        );
-    }
+    let url = if resource.media_type == "mp4" {
+        crate::download_manager::normalize_instagram_media_url(&url)?
+    } else {
+        url
+    };
     if resource.page_title.len() > MAX_TEXT_LENGTH || resource.page_domain.len() > MAX_TEXT_LENGTH {
         return Err("The source page information is too long.".into());
     }
@@ -730,6 +818,18 @@ fn validate_resource_metadata(
     if resource.width.is_some_and(|width| width > 16_384)
         || resource.height.is_some_and(|height| height > 16_384)
         || resource.tab_id.is_some_and(|tab_id| tab_id < 0)
+        || resource
+            .video_id
+            .as_ref()
+            .is_some_and(|value| value.len() > 128)
+        || resource
+            .source_id
+            .as_ref()
+            .is_some_and(|value| value.len() > MAX_URL_LENGTH + 32)
+        || resource
+            .page_url
+            .as_ref()
+            .is_some_and(|value| value.len() > MAX_URL_LENGTH)
     {
         return Err("The browser resource metadata is outside the accepted range.".into());
     }
@@ -742,6 +842,7 @@ fn validate_resource_metadata(
     })
 }
 
+#[allow(dead_code)]
 fn is_instagram_byte_range_url(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
         return false;
@@ -768,13 +869,18 @@ fn handle_native_message(
             return Err(error);
         }
     };
+    let use_browser_login = app
+        .try_state::<crate::app_settings::AppSettingsState>()
+        .and_then(|state| state.get().ok())
+        .is_some_and(|s| s.use_browser_login_for_downloads);
     let response = if message.action == "ping" {
         Ok(NativeResponse {
             ok: true,
             message: "FluxNet is connected.".into(),
+            use_browser_login,
         })
     } else {
-        handle_resource_message(message, bridge, app)
+        handle_resource_message(message, bridge, app, use_browser_login)
     };
     match response {
         Ok(response) => {
@@ -808,9 +914,10 @@ fn handle_resource_message(
     message: NativeMessage,
     bridge: &BrowserBridge,
     app: &AppHandle,
+    use_browser_login: bool,
 ) -> Result<NativeResponse, String> {
     let is_download = message.action == "sendDownload";
-    let resource =
+    let mut resource =
         if message.action == "sendMedia" {
             validate_resource(message.resource.ok_or_else(|| {
                 "The browser message did not include a media resource.".to_owned()
@@ -826,6 +933,34 @@ fn handle_resource_message(
         } else {
             return Err("The browser action is not supported.".into());
         };
+    // Ephemeral per-site cookie handling: ONLY when opt-in toggle is ON and user clicked Download.
+    // Raw cookie values are stripped immediately and never stored in resources, history, or emitted events.
+    let incoming_cookies = resource.cookies.take();
+    resource.cookie_token = None;
+    if is_download && use_browser_login {
+        if let Some(raw_cookies) = incoming_cookies {
+            let scoped =
+                crate::media::yt_dlp::filter_cookies_for_url(raw_cookies, &resource.url);
+            if !scoped.is_empty() {
+                resource.cookie_token = bridge.store_ephemeral_cookies(scoped);
+            }
+        }
+    }
+    if is_download {
+        eprintln!(
+            "[FluxNet][handoff] ts={} pid={} url={} format={} login_toggle={} cookie_token={}",
+            current_timestamp_ms(),
+            std::process::id(),
+            resource.url,
+            resource.media_type,
+            if use_browser_login { "ON" } else { "OFF" },
+            if resource.cookie_token.is_some() {
+                "present"
+            } else {
+                "absent"
+            },
+        );
+    }
     bridge.add_resource(resource.clone())?;
     app.emit("browser-media-detected", &resource)
         .map_err(|error| format!("Could not send media to FluxNet: {error}"))?;
@@ -842,6 +977,7 @@ fn handle_resource_message(
         } else {
             "Media resource sent to FluxNet for review.".into()
         },
+        use_browser_login,
     })
 }
 
@@ -992,7 +1128,11 @@ fn process_pipe_message(
         .map_err(|error| error.to_string())?;
     let response = match handle_native_message(&payload, bridge, app) {
         Ok(response) => response,
-        Err(message) => NativeResponse { ok: false, message },
+        Err(message) => NativeResponse {
+            ok: false,
+            message,
+            use_browser_login: false,
+        },
     };
     let response = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
     stream
@@ -1027,6 +1167,12 @@ mod tests {
             page_title: "Example".into(),
             page_domain: "example.com".into(),
             tab_id: None,
+            video_id: None,
+            source_id: None,
+            page_url: None,
+            fallback_url: None,
+            cookie_token: None,
+            cookies: None,
             filename: None,
             mime_type: None,
             total_bytes: None,
@@ -1094,13 +1240,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_instagram_reel_and_story_byte_range_mp4_handoffs() {
-        for url in [
+    fn normalizes_instagram_byte_range_video_handoffs_and_rejects_audio_only_tracks() {
+        let reel = validate_resource(resource(
             "https://scontent.cdninstagram.com/v/t51/reel.mp4?bytestart=0&byteend=10399&token=private",
-            "https://instagram.fdac5-1.fna.fbcdn.net/v/t51/story.mp4?signature=private&bytestart=0&byteend=10399",
-        ] {
-            assert!(validate_resource(resource(url, "mp4")).is_err());
-        }
+            "mp4",
+        ))
+        .unwrap();
+        assert_eq!(
+            reel.url,
+            "https://scontent.cdninstagram.com/v/t51/reel.mp4?token=private"
+        );
+
+        let story = validate_download_resource(resource(
+            "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/story.mp4?signature=private&efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLnN0b3J5Lmlnd3d3LUMzLmRhc2hfdnA5LWJhc2ljLWdlbjJfMTA4MHAifQ%3D%3D&bytestart=12446925&byteend=13553649",
+            "mp4",
+        ))
+        .unwrap();
+        assert_eq!(
+            story.url,
+            "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/story.mp4?signature=private&efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLnN0b3J5Lmlnd3d3LUMzLmRhc2hfdnA5LWJhc2ljLWdlbjJfMTA4MHAifQ%3D%3D"
+        );
+
+        let audio_track = resource(
+            "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmMyLUMzLmRhc2hfbG5faGVhYWNfdmJyM19hdWRpbyJ9&oh=sig&oe=6AF1109C&bytestart=1012&byteend=20367",
+            "mp4",
+        );
+        assert!(validate_resource(audio_track.clone()).is_err());
+        assert!(validate_download_resource(audio_track).is_err());
+
+        let malformed_range = resource(
+            "https://scontent.cdninstagram.com/v/t51/reel.mp4?bytestart=500&byteend=100&token=private",
+            "mp4",
+        );
+        assert!(validate_resource(malformed_range).is_err());
+
         assert!(
             validate_resource(resource(
                 "https://scontent.cdninstagram.com/v/t51/reel.mp4?signature=private",
@@ -1439,5 +1612,110 @@ mod tests {
             Some(value),
             "the Windows clipboard should contain the copied text"
         );
+    }
+
+    #[test]
+    fn preserves_selected_video_identity_and_unique_filename_end_to_end() {
+        let mut res_a = resource(
+            "https://scontent.cdninstagram.com/v/t50.2886-16/video_a.mp4?efg=video_a&bytestart=0&byteend=1023&oe=1",
+            "mp4",
+        );
+        res_a.page_title = "Instagram".into();
+        res_a.page_domain = "www.instagram.com".into();
+        res_a.tab_id = Some(42);
+        res_a.video_id = Some("vid-1".into());
+        res_a.source_id = Some("mp4:https://scontent.cdninstagram.com/v/t50.2886-16/video_a.mp4?efg=video_a&oe=1".into());
+        res_a.page_url = Some("https://www.instagram.com/alice/reel/C8reelAAA11/".into());
+        res_a.filename = Some("alice_C8reelAAA11.mp4".into());
+        res_a.width = Some(720);
+        res_a.height = Some(1280);
+
+        let mut res_b = resource(
+            "https://scontent.cdninstagram.com/v/t50.2886-16/video_b.mp4?efg=video_b&oe=2",
+            "mp4",
+        );
+        res_b.page_title = "Instagram".into();
+        res_b.page_domain = "www.instagram.com".into();
+        res_b.tab_id = Some(42);
+        res_b.video_id = Some("vid-2".into());
+        res_b.source_id = Some("mp4:https://scontent.cdninstagram.com/v/t50.2886-16/video_b.mp4?efg=video_b&oe=2".into());
+        res_b.page_url = Some("https://www.instagram.com/bob/reel/C8reelBBB22/".into());
+        res_b.filename = Some("bob_C8reelBBB22.mp4".into());
+        res_b.width = Some(720);
+        res_b.height = Some(1280);
+
+        let validated_a = validate_download_resource(res_a).unwrap();
+        let validated_b = validate_download_resource(res_b).unwrap();
+
+        assert_eq!(
+            validated_a.url,
+            "https://scontent.cdninstagram.com/v/t50.2886-16/video_a.mp4?efg=video_a&oe=1"
+        );
+        assert_eq!(
+            validated_b.url,
+            "https://scontent.cdninstagram.com/v/t50.2886-16/video_b.mp4?efg=video_b&oe=2"
+        );
+        assert_eq!(validated_a.video_id.as_deref(), Some("vid-1"));
+        assert_eq!(validated_b.video_id.as_deref(), Some("vid-2"));
+        assert_ne!(validated_a.source_id, validated_b.source_id);
+        assert_eq!(validated_a.width, Some(720));
+        assert_eq!(validated_a.height, Some(1280));
+
+        let name_a = crate::download_manager::suggested_filename_with_metadata(
+            &validated_a.url,
+            Some(&validated_a.page_title),
+            Some(&validated_a.page_domain),
+            Some(&validated_a.media_type),
+            validated_a.filename.as_deref(),
+        )
+        .unwrap();
+        let name_b = crate::download_manager::suggested_filename_with_metadata(
+            &validated_b.url,
+            Some(&validated_b.page_title),
+            Some(&validated_b.page_domain),
+            Some(&validated_b.media_type),
+            validated_b.filename.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(name_a, "alice_C8reelAAA11.mp4");
+        assert_eq!(name_b, "bob_C8reelBBB22.mp4");
+        assert_ne!(name_a, name_b);
+    }
+
+    #[test]
+    fn ephemeral_cookies_are_never_serialized_and_consumed_once() {
+        let secret_val = "fb_super_secret_session_987654321";
+        let mut res = resource("https://www.facebook.com/watch/?v=12345", "website-video");
+        res.cookies = Some(vec![crate::media::yt_dlp::BrowserCookie {
+            domain: ".facebook.com".into(),
+            include_subdomains: true,
+            path: "/".into(),
+            secure: true,
+            expiration_date: 1_900_000_000,
+            name: "c_user".into(),
+            value: secret_val.into(),
+        }]);
+
+        // BrowserMediaResource serialization MUST omit raw cookies (skip_serializing)
+        let serialized = serde_json::to_string(&res).unwrap();
+        assert!(!serialized.contains(secret_val));
+        assert!(!serialized.contains("\"cookies\""));
+
+        // Debug representation MUST redact cookie values
+        let debug_str = format!("{res:?}");
+        assert!(!debug_str.contains(secret_val));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Ephemeral bridge store peeks, takes once, and clears from memory
+        let bridge = BrowserBridge::default();
+        let token = bridge
+            .store_ephemeral_cookies(res.cookies.clone().unwrap())
+            .expect("should store cookies");
+        assert!(bridge.peek_cookies(&token).is_some());
+        let taken = bridge.take_cookies(&token).expect("first take succeeds");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].name, "c_user");
+        assert!(bridge.peek_cookies(&token).is_none());
+        assert!(bridge.take_cookies(&token).is_none());
     }
 }

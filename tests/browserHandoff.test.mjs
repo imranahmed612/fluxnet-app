@@ -120,3 +120,46 @@ test("duplicate simultaneous handoffs for one URL run only once", async () => {
   finishHandoff(true);
   assert.equal(await first, true);
 });
+
+test("duplicate handoffId delivery is rejected even after completion", async () => {
+  const runHandoff = createBrowserHandoffRunner();
+  let attempts = 0;
+
+  const first = await runHandoff(
+    { url: "https://scontent.cdninstagram.com/v/t50/reel_a.mp4?oh=sig1", handoffId: "handoff-click-1" },
+    async () => {
+      attempts += 1;
+      return true;
+    },
+  );
+  const replaySameHandoff = await runHandoff(
+    { url: "https://scontent.cdninstagram.com/v/t50/reel_a.mp4?oh=sig1", handoffId: "handoff-click-1" },
+    async () => {
+      attempts += 1;
+      return true;
+    },
+  );
+
+  assert.equal(first, true);
+  assert.equal(replaySameHandoff, undefined);
+  assert.equal(attempts, 1);
+});
+
+test("different handoffId allows intentional re-download of a previously completed URL", async () => {
+  const runHandoff = createBrowserHandoffRunner();
+  let attempts = 0;
+  const targetUrl = "https://scontent.cdninstagram.com/v/t50/reel_a.mp4?oh=sig1";
+
+  const first = await runHandoff({ url: targetUrl, handoffId: "handoff-click-1" }, async () => {
+    attempts += 1;
+    return true;
+  });
+  const secondIntentional = await runHandoff({ url: targetUrl, handoffId: "handoff-click-2" }, async () => {
+    attempts += 1;
+    return true;
+  });
+
+  assert.equal(first, true);
+  assert.equal(secondIntentional, true);
+  assert.equal(attempts, 2);
+});

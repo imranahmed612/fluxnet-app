@@ -260,6 +260,8 @@ pub(crate) enum VideoDownloadError {
     Cancelled,
     Paused { downloaded_bytes: u64 },
     OutputTooLarge,
+    #[allow(dead_code)]
+    ProcessOutputTooLarge,
     InvalidMedia,
     DestinationExists,
     Filesystem,
@@ -283,6 +285,9 @@ impl std::fmt::Display for VideoDownloadError {
             Self::Cancelled => "The video download was cancelled.",
             Self::Paused { .. } => "The video download was paused.",
             Self::OutputTooLarge => "The video exceeded the configured size limit.",
+            Self::ProcessOutputTooLarge => {
+                "The download process output exceeded the configured buffer limit."
+            }
             Self::InvalidMedia => "The downloaded MP4 is incomplete or invalid.",
             Self::DestinationExists => "The destination appeared before the file could be committed.",
             Self::Filesystem => "A filesystem operation for the video download failed.",
@@ -316,6 +321,7 @@ impl VideoDiscovery {
 pub(crate) enum DiscoveryError {
     InvalidUrl,
     ProcessFailed,
+    ProcessFailedWithDetail { code: u32, stderr_tail: String },
     TimedOut,
     IdleTimedOut,
     Cancelled,
@@ -329,25 +335,44 @@ pub(crate) enum DiscoveryError {
 
 impl std::fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::InvalidUrl => "Enter a public HTTP or HTTPS video page URL.",
-            Self::ProcessFailed => "Video information could not be retrieved from this page.",
-            Self::TimedOut => "Video information retrieval timed out.",
-            Self::IdleTimedOut => {
-                "Video information retrieval stalled without progress and timed out."
+        match self {
+            Self::InvalidUrl => f.write_str("Enter a public HTTP or HTTPS video page URL."),
+            Self::ProcessFailed => {
+                f.write_str("Video information could not be retrieved from this page.")
             }
-            Self::Cancelled => "Video information retrieval was cancelled.",
-            Self::OutputTooLarge => "The video information response exceeded the safe size limit.",
-            Self::InvalidJson => "The video information response was invalid.",
-            Self::PlaylistNotSupported => "Playlist discovery is disabled; provide one video page.",
-            Self::NoFormats => "No available media formats were returned for this page.",
+            Self::ProcessFailedWithDetail { code, stderr_tail } => {
+                if stderr_tail.is_empty() {
+                    write!(
+                        f,
+                        "Video information could not be retrieved (yt-dlp exit code {code})."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Video information could not be retrieved (yt-dlp exit code {code}): {stderr_tail}"
+                    )
+                }
+            }
+            Self::TimedOut => f.write_str("Video information retrieval timed out."),
+            Self::IdleTimedOut => {
+                f.write_str("Video information retrieval stalled without progress and timed out.")
+            }
+            Self::Cancelled => f.write_str("Video information retrieval was cancelled."),
+            Self::OutputTooLarge => {
+                f.write_str("The video information response exceeded the safe size limit.")
+            }
+            Self::InvalidJson => f.write_str("The video information response was invalid."),
+            Self::PlaylistNotSupported => {
+                f.write_str("Playlist discovery is disabled; provide one video page.")
+            }
+            Self::NoFormats => f.write_str("No available media formats were returned for this page."),
             Self::TemporaryWorkspaceUnavailable => {
-                "A private temporary workspace could not be prepared for video information."
+                f.write_str("A private temporary workspace could not be prepared for video information.")
             }
             Self::TemporaryCleanupFailed => {
-                "Video information could not be safely cleaned up after processing."
+                f.write_str("Video information could not be safely cleaned up after processing.")
             }
-        })
+        }
     }
 }
 
@@ -409,6 +434,170 @@ pub(crate) fn retain_downloadable_formats(
     Err(VideoDownloadError::NoMuxedMp4)
 }
 
+/// A single browser session cookie exported strictly for one user-approved download.
+/// Custom Debug redacts `value` so cookie secrets never appear in logs or errors.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BrowserCookie {
+    pub domain: String,
+    #[serde(default)]
+    pub include_subdomains: bool,
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub expiration_date: u64,
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for BrowserCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserCookie")
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn cookie_field_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\t' | 0))
+}
+
+fn cookie_domain_matches_host(cookie_domain: &str, target_host: &str) -> bool {
+    let cd = cookie_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let th = target_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if cd.is_empty() || th.is_empty() || !cd.contains('.') {
+        return false;
+    }
+    th == cd || th.ends_with(&format!(".{cd}"))
+}
+
+/// Filters incoming browser cookies strictly to the target URL's host/domain and
+/// rejects malformed or control-character-bearing entries.
+pub(crate) fn filter_cookies_for_url(
+    cookies: Vec<BrowserCookie>,
+    target_url: &str,
+) -> Vec<BrowserCookie> {
+    let Ok(parsed) = reqwest::Url::parse(target_url) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    cookies
+        .into_iter()
+        .filter(|c| {
+            cookie_field_safe(&c.domain)
+                && cookie_field_safe(&c.path)
+                && cookie_field_safe(&c.name)
+                && !c.value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\t' | 0))
+                && c.value.len() <= 8192
+                && cookie_domain_matches_host(&c.domain, host)
+        })
+        .take(256)
+        .collect()
+}
+
+/// RAII guard for a per-job Netscape cookies file written inside the job's private
+/// staging/runtime directory. Always overwrites and deletes the file on cleanup and
+/// verifies deletion (`!path.exists()`).
+#[cfg(windows)]
+pub(crate) struct ScopedCookiesFile {
+    path: PathBuf,
+    cleaned: bool,
+}
+
+#[cfg(windows)]
+impl ScopedCookiesFile {
+    pub(crate) fn create_in_dir(
+        dir: &Path,
+        cookies: &[BrowserCookie],
+    ) -> Result<Self, std::io::Error> {
+        use std::io::Write;
+        let path = dir.join("fluxnet-cookies.txt");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        writeln!(file, "# Netscape HTTP Cookie File")?;
+        for cookie in cookies {
+            if !cookie_field_safe(&cookie.domain)
+                || !cookie_field_safe(&cookie.path)
+                || !cookie_field_safe(&cookie.name)
+                || cookie
+                    .value
+                    .bytes()
+                    .any(|b| matches!(b, b'\r' | b'\n' | b'\t' | 0))
+            {
+                continue;
+            }
+            let include_sub = if cookie.include_subdomains || cookie.domain.starts_with('.') {
+                "TRUE"
+            } else {
+                "FALSE"
+            };
+            let secure = if cookie.secure { "TRUE" } else { "FALSE" };
+            writeln!(
+                file,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                cookie.domain,
+                include_sub,
+                cookie.path,
+                secure,
+                cookie.expiration_date,
+                cookie.name,
+                cookie.value
+            )?;
+        }
+        file.flush()?;
+        Ok(Self {
+            path,
+            cleaned: false,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Overwrites, deletes, and verifies removal (`!path.exists()`) of the temp cookies file.
+    pub(crate) fn cleanup(mut self) -> Result<(), std::io::Error> {
+        self.cleaned = true;
+        if self.path.exists() {
+            if let Ok(meta) = std::fs::metadata(&self.path) {
+                let len = meta.len().min(65_536) as usize;
+                let _ = std::fs::write(&self.path, vec![0_u8; len]);
+            }
+            std::fs::remove_file(&self.path)?;
+            if self.path.exists() {
+                return Err(std::io::Error::other(
+                    "Temporary cookies file still exists after deletion.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ScopedCookiesFile {
+    fn drop(&mut self) {
+        if !self.cleaned && self.path.exists() {
+            if let Ok(meta) = std::fs::metadata(&self.path) {
+                let len = meta.len().min(65_536) as usize;
+                let _ = std::fs::write(&self.path, vec![0_u8; len]);
+            }
+            let _ = std::fs::remove_file(&self.path);
+            self.cleaned = true;
+        }
+    }
+}
+
 /// Runs metadata-only discovery inside an exclusively created per-call task
 /// workspace and returns downloadable formats (muxed preferred, split fallback).
 #[cfg(windows)]
@@ -418,9 +607,20 @@ pub(crate) fn discover_in_workspace(
     page_url: &str,
     control: &DownloadTaskControl,
 ) -> Result<VideoDiscovery, String> {
+    discover_in_workspace_with_cookies(executable, base_directory, page_url, control, None)
+}
+
+#[cfg(windows)]
+pub(crate) fn discover_in_workspace_with_cookies(
+    executable: &Path,
+    base_directory: &Path,
+    page_url: &str,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+) -> Result<VideoDiscovery, String> {
     let mut task_workspace = RuntimeTempDir::create(base_directory)
         .map_err(|_| DiscoveryError::TemporaryWorkspaceUnavailable.to_string())?;
-    let discovery = discover_with_limits(
+    let discovery = discover_with_limits_and_cookies(
         executable,
         task_workspace.path(),
         page_url,
@@ -429,6 +629,7 @@ pub(crate) fn discover_in_workspace(
         MAX_METADATA_BYTES,
         Vec::new(),
         None,
+        cookies,
     );
     if matches!(discovery, Err(DiscoveryError::TemporaryCleanupFailed)) {
         task_workspace.preserve_with_evidence("discovery_task_cleanup_failed");
@@ -498,6 +699,7 @@ pub(crate) fn discover_muxed_in_workspace_with_test_hooks(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn discover_with_limits(
     executable: &Path,
     working_directory: &Path,
@@ -508,6 +710,32 @@ fn discover_with_limits(
     test_prefix: Vec<std::ffi::OsString>,
     test_mode: Option<&str>,
 ) -> Result<VideoDiscovery, DiscoveryError> {
+    discover_with_limits_and_cookies(
+        executable,
+        working_directory,
+        page_url,
+        control,
+        timeout,
+        output_limit,
+        test_prefix,
+        test_mode,
+        None,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn discover_with_limits_and_cookies(
+    executable: &Path,
+    working_directory: &Path,
+    page_url: &str,
+    control: &DownloadTaskControl,
+    timeout: Duration,
+    output_limit: usize,
+    test_prefix: Vec<std::ffi::OsString>,
+    test_mode: Option<&str>,
+    cookies: Option<&[BrowserCookie]>,
+) -> Result<VideoDiscovery, DiscoveryError> {
     use crate::process::{ProcessOutcome, ProcessSpec, run_supervised};
     use std::ffi::OsString;
 
@@ -517,9 +745,19 @@ fn discover_with_limits(
     }
     let mut runtime_temp = RuntimeTempDir::create(working_directory)
         .map_err(|_| DiscoveryError::TemporaryWorkspaceUnavailable)?;
+    let cookies_guard = match cookies.filter(|list| !list.is_empty()) {
+        Some(list) => Some(
+            ScopedCookiesFile::create_in_dir(runtime_temp.path(), list)
+                .map_err(|_| DiscoveryError::TemporaryWorkspaceUnavailable)?,
+        ),
+        None => None,
+    };
     let mut args = test_prefix;
     if test_mode.is_none() {
-        args.extend(yt_dlp_metadata_args(&normalized_url));
+        args.extend(yt_dlp_metadata_args_with_cookies(
+            &normalized_url,
+            cookies_guard.as_ref().map(ScopedCookiesFile::path),
+        ));
     }
     #[cfg(not(test))]
     let _ = test_mode;
@@ -566,8 +804,18 @@ fn discover_with_limits(
         stderr_limit: 16 * 1024,
     };
     let outcome = match run_supervised(&spec, control) {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            if let Some(guard) = cookies_guard {
+                guard
+                    .cleanup()
+                    .map_err(|_| DiscoveryError::TemporaryCleanupFailed)?;
+            }
+            outcome
+        }
         Err(_) => {
+            if let Some(guard) = cookies_guard {
+                let _ = guard.cleanup();
+            }
             runtime_temp.preserve_with_evidence("process_tree_shutdown_unconfirmed");
             return Err(DiscoveryError::TemporaryCleanupFailed);
         }
@@ -580,18 +828,27 @@ fn discover_with_limits(
             code: 0, stdout, ..
         } => stdout,
         ProcessOutcome::Exited { code, stderr, .. } => {
-            #[cfg(test)]
-            if std::env::var_os("FLUXNET_YTDLP_TEST_DIAGNOSTICS").is_some() {
-                let excerpt = String::from_utf8_lossy(&stderr.bytes);
-                eprintln!(
-                    "yt-dlp test diagnostic: exit_code={code}, stderr_truncated={}, stderr={}",
-                    stderr.truncated,
-                    redact_metadata_text(&excerpt, 1024),
-                );
-            }
-            let _ = code;
-            let _ = stderr;
-            return Err(DiscoveryError::ProcessFailed);
+            let raw_stderr = String::from_utf8_lossy(&stderr.bytes);
+            let last_lines: Vec<&str> = raw_stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let tail_joined = last_lines
+                .iter()
+                .rev()
+                .take(4)
+                .rev()
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let stderr_tail = redact_metadata_text(&tail_joined, 400);
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[FluxNet][yt-dlp-discover-failed] exit_code={code} stderr_truncated={} stderr={stderr_tail}",
+                stderr.truncated,
+            );
+            return Err(DiscoveryError::ProcessFailedWithDetail { code, stderr_tail });
         }
         ProcessOutcome::Cancelled { .. } | ProcessOutcome::Paused { .. } => {
             return Err(DiscoveryError::Cancelled);
@@ -622,12 +879,26 @@ fn discover_with_limits(
 }
 
 fn yt_dlp_metadata_args(url: &str) -> Vec<std::ffi::OsString> {
+    yt_dlp_metadata_args_with_cookies(url, None)
+}
+
+fn yt_dlp_metadata_args_with_cookies(
+    url: &str,
+    cookies_file: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
-    [
+    let mut args = vec![
         OsString::from("--ignore-config"),
         OsString::from("--no-update"),
         OsString::from("--no-cache-dir"),
-        OsString::from("--no-cookies"),
+    ];
+    if let Some(path) = cookies_file {
+        args.push(OsString::from("--cookies"));
+        args.push(path.as_os_str().to_owned());
+    } else {
+        args.push(OsString::from("--no-cookies"));
+    }
+    args.extend([
         OsString::from("--no-cookies-from-browser"),
         OsString::from("--no-playlist"),
         OsString::from("--socket-timeout"),
@@ -648,9 +919,8 @@ fn yt_dlp_metadata_args(url: &str) -> Vec<std::ffi::OsString> {
         OsString::from("--no-warnings"),
         OsString::from("--"),
         OsString::from(url),
-    ]
-    .into_iter()
-    .collect()
+    ]);
+    args
 }
 
 #[cfg(windows)]
@@ -758,6 +1028,32 @@ fn download_video_with_test_hooks(
 
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn download_selected_video_with_cookies(
+    executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    selected_format: &SelectedFormat,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_selected_video_with_test_hooks_and_cookies(
+        executable,
+        page_url,
+        destination,
+        selected_format,
+        control,
+        MAX_VIDEO_DOWNLOAD_BYTES,
+        VIDEO_DOWNLOAD_TIMEOUT,
+        Vec::new(),
+        None,
+        cookies,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn download_selected_video_with_test_hooks(
     executable: &Path,
     page_url: &str,
@@ -768,6 +1064,36 @@ pub(crate) fn download_selected_video_with_test_hooks(
     timeout: Duration,
     test_prefix: Vec<std::ffi::OsString>,
     test_mode: Option<&str>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_selected_video_with_test_hooks_and_cookies(
+        executable,
+        page_url,
+        destination,
+        selected_format,
+        control,
+        maximum_bytes,
+        timeout,
+        test_prefix,
+        test_mode,
+        None,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn download_selected_video_with_test_hooks_and_cookies(
+    executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    selected_format: &SelectedFormat,
+    control: &DownloadTaskControl,
+    maximum_bytes: u64,
+    timeout: Duration,
+    test_prefix: Vec<std::ffi::OsString>,
+    test_mode: Option<&str>,
+    cookies: Option<&[BrowserCookie]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
     use crate::process::{
@@ -831,6 +1157,16 @@ pub(crate) fn download_selected_video_with_test_hooks(
             return Err(VideoDownloadError::TemporaryCleanupFailed);
         }
     };
+    let cookies_guard = match cookies.filter(|list| !list.is_empty()) {
+        Some(list) => match ScopedCookiesFile::create_in_dir(runtime.path(), list) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let _ = runtime.cleanup();
+                return cleanup_stage_with_error(stage, VideoDownloadError::TemporaryCleanupFailed);
+            }
+        },
+        None => None,
+    };
     let mut args = test_prefix;
     #[cfg(test)]
     let url_fixture_mode = if test_mode.is_none() && args.is_empty() {
@@ -849,10 +1185,11 @@ pub(crate) fn download_selected_video_with_test_hooks(
             OsString::from("--nocapture"),
         ]);
     } else if test_mode.is_none() {
-        args.extend(yt_dlp_download_args(
+        args.extend(yt_dlp_download_args_with_cookies(
             &normalized_url,
             &selected_format.selector,
             maximum_bytes,
+            cookies_guard.as_ref().map(ScopedCookiesFile::path),
         ));
     }
     #[cfg(not(test))]
@@ -935,8 +1272,22 @@ pub(crate) fn download_selected_video_with_test_hooks(
     };
     let process_outcome = match run_supervised_with_output(&spec, control, handler, Some(monitored))
     {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            if let Some(guard) = cookies_guard {
+                if guard.cleanup().is_err() {
+                    let _ = runtime.cleanup();
+                    return cleanup_stage_with_error(
+                        stage,
+                        VideoDownloadError::TemporaryCleanupFailed,
+                    );
+                }
+            }
+            outcome
+        }
         Err(_) => {
+            if let Some(guard) = cookies_guard {
+                let _ = guard.cleanup();
+            }
             runtime.preserve_with_evidence("process_tree_shutdown_unconfirmed");
             stage.preserve_with_evidence("process_tree_shutdown_unconfirmed");
             return Err(VideoDownloadError::TemporaryCleanupFailed);
@@ -1338,6 +1689,32 @@ pub(crate) fn download_split_video(
     control: &DownloadTaskControl,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_split_video_with_cookies(
+        ytdlp_executable,
+        ffmpeg_executable,
+        ffprobe_executable,
+        page_url,
+        destination,
+        split,
+        control,
+        None,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_split_video_with_cookies(
+    ytdlp_executable: &Path,
+    ffmpeg_executable: &Path,
+    ffprobe_executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    split: &SplitFormatSelection,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
     use crate::media::ffmpeg::{
         EngineError, FfmpegAdapter, MediaProcessor, OutputContainer, StagedInput,
     };
@@ -1390,6 +1767,7 @@ pub(crate) fn download_split_video(
         video_stage.path(),
         MAX_VIDEO_DOWNLOAD_BYTES,
         control,
+        cookies,
         std::sync::Arc::clone(&on_progress),
     ) {
         Ok(res) => res,
@@ -1424,6 +1802,7 @@ pub(crate) fn download_split_video(
         audio_stage.path(),
         remaining_budget,
         control,
+        cookies,
         std::sync::Arc::clone(&on_progress),
     ) {
         Ok(res) => res,
@@ -1527,6 +1906,7 @@ fn run_ytdlp_stream_into_dir(
     stream_stage: &Path,
     maximum_bytes: u64,
     control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<(PathBuf, u64), VideoDownloadError> {
     use crate::process::{
@@ -1537,6 +1917,16 @@ fn run_ytdlp_stream_into_dir(
 
     let mut runtime = RuntimeTempDir::create(stream_stage)
         .map_err(|_| VideoDownloadError::TemporaryCleanupFailed)?;
+    let cookies_guard = match cookies.filter(|list| !list.is_empty()) {
+        Some(list) => match ScopedCookiesFile::create_in_dir(runtime.path(), list) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let _ = runtime.cleanup();
+                return Err(VideoDownloadError::TemporaryCleanupFailed);
+            }
+        },
+        None => None,
+    };
 
     #[cfg(test)]
     let url_fixture_mode = normalized_url
@@ -1552,7 +1942,12 @@ fn run_ytdlp_stream_into_dir(
             OsString::from("--nocapture"),
         ]
     } else {
-        yt_dlp_download_args(normalized_url, format_id, maximum_bytes)
+        yt_dlp_download_args_with_cookies(
+            normalized_url,
+            format_id,
+            maximum_bytes,
+            cookies_guard.as_ref().map(ScopedCookiesFile::path),
+        )
     };
 
     let mut environment = Vec::new();
@@ -1613,8 +2008,19 @@ fn run_ytdlp_stream_into_dir(
         maximum_bytes,
     };
     let outcome = match run_supervised_with_output(&spec, control, handler, Some(monitored)) {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            if let Some(guard) = cookies_guard {
+                if guard.cleanup().is_err() {
+                    let _ = runtime.cleanup();
+                    return Err(VideoDownloadError::TemporaryCleanupFailed);
+                }
+            }
+            outcome
+        }
         Err(_) => {
+            if let Some(guard) = cookies_guard {
+                let _ = guard.cleanup();
+            }
             runtime.preserve_with_evidence("process_tree_shutdown_unconfirmed");
             return Err(VideoDownloadError::TemporaryCleanupFailed);
         }
@@ -1764,12 +2170,29 @@ fn yt_dlp_download_args(
     format_selector: &str,
     maximum_bytes: u64,
 ) -> Vec<std::ffi::OsString> {
+    yt_dlp_download_args_with_cookies(url, format_selector, maximum_bytes, None)
+}
+
+#[cfg(windows)]
+fn yt_dlp_download_args_with_cookies(
+    url: &str,
+    format_selector: &str,
+    maximum_bytes: u64,
+    cookies_file: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
-    [
+    let mut args = vec![
         OsString::from("--ignore-config"),
         OsString::from("--no-update"),
         OsString::from("--no-cache-dir"),
-        OsString::from("--no-cookies"),
+    ];
+    if let Some(path) = cookies_file {
+        args.push(OsString::from("--cookies"));
+        args.push(path.as_os_str().to_owned());
+    } else {
+        args.push(OsString::from("--no-cookies"));
+    }
+    args.extend([
         OsString::from("--no-cookies-from-browser"),
         OsString::from("--no-playlist"),
         OsString::from("--socket-timeout"),
@@ -1786,8 +2209,11 @@ fn yt_dlp_download_args(
         OsString::from("--no-write-auto-subs"),
         OsString::from("--no-write-description"),
         OsString::from("--no-write-playlist-metafiles"),
+        OsString::from("--quiet"),
         OsString::from("--newline"),
         OsString::from("--progress"),
+        OsString::from("--progress-delta"),
+        OsString::from("0.25"),
         OsString::from("--progress-template"),
         OsString::from(format!(
             "download:{PROGRESS_PREFIX}\t%(progress.status)s\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t%(progress.eta)s"
@@ -1800,9 +2226,8 @@ fn yt_dlp_download_args(
         OsString::from("fluxnet-media.%(ext)s"),
         OsString::from("--"),
         OsString::from(url),
-    ]
-    .into_iter()
-    .collect()
+    ]);
+    args
 }
 
 fn parse_download_progress_line(line: &str) -> Option<VideoDownloadProgress> {
@@ -1918,7 +2343,10 @@ fn prepare_download_file(
             return Err(VideoDownloadError::InvalidMedia);
         }
     }
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > maximum_bytes {
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(VideoDownloadError::InvalidMedia);
+    }
+    if metadata.len() > maximum_bytes {
         return Err(VideoDownloadError::OutputTooLarge);
     }
     if file
@@ -3872,5 +4300,141 @@ mod tests {
         );
         assert_no_media_outputs(&workspace);
         std::fs::remove_dir(workspace).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_cookies_file_deleted_on_success_failure_and_cancel_and_never_logged() {
+        let workspace = unique_workspace("cookies-lifecycle");
+        let secret = "SUPER_SECRET_SESSION_COOKIE_VALUE_XYZ";
+        let cookies = vec![
+            BrowserCookie {
+                domain: ".facebook.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expiration_date: 1_900_000_000,
+                name: "xs".into(),
+                value: secret.into(),
+            },
+            BrowserCookie {
+                domain: ".other-site.example".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expiration_date: 1_900_000_000,
+                name: "leaked".into(),
+                value: "SHOULD_BE_FILTERED_OUT".into(),
+            },
+        ];
+
+        // 1. Cookie Debug redaction: value must never appear in Debug output
+        let debug_str = format!("{cookies:?}");
+        assert!(!debug_str.contains(secret));
+        assert!(!debug_str.contains("SHOULD_BE_FILTERED_OUT"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // 2. Per-site domain filtering: only matching domain survives
+        let filtered =
+            filter_cookies_for_url(cookies.clone(), "https://www.facebook.com/watch/?v=123456");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "xs");
+        assert_eq!(filtered[0].domain, ".facebook.com");
+
+        // 3. Success path: ScopedCookiesFile creates inside job dir, cleanup() deletes and verifies !exists()
+        let guard = ScopedCookiesFile::create_in_dir(&workspace, &filtered).unwrap();
+        let path_success = guard.path().to_path_buf();
+        assert!(path_success.starts_with(&workspace));
+        assert!(path_success.exists());
+        let content = std::fs::read_to_string(&path_success).unwrap();
+        assert!(content.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(content.contains("\txs\t"));
+        guard.cleanup().unwrap();
+        assert!(!path_success.exists());
+
+        // 4. Failure / cancel / early-return path: Drop deletes the file even if cleanup() wasn't called
+        let path_drop = {
+            let guard = ScopedCookiesFile::create_in_dir(&workspace, &filtered).unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.exists());
+            p
+        };
+        assert!(!path_drop.exists());
+
+        // 5. Discover error strings never leak cookie values and zero cookie files remain
+        let fail_err = discover_with_limits_and_cookies(
+            &workspace.join("nonexistent-yt-dlp.exe"),
+            &workspace,
+            "https://www.facebook.com/watch/?v=123456",
+            &DownloadTaskControl::default(),
+            Duration::from_secs(5),
+            MAX_METADATA_BYTES,
+            Vec::new(),
+            None,
+            Some(&cookies),
+        )
+        .unwrap_err();
+        let err_text = format!("{fail_err} | {fail_err:?}");
+        assert!(!err_text.contains(secret));
+        fn assert_no_cookie_files(dir: &std::path::Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    assert_no_cookie_files(&path);
+                } else {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    assert!(
+                        !name.contains("cookie"),
+                        "cookie file was not cleaned up: {path:?}"
+                    );
+                }
+            }
+        }
+        assert_no_cookie_files(&workspace);
+
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cookies_toggle_off_passes_no_cookies_and_never_uses_cookies_from_browser() {
+        let meta_off = yt_dlp_metadata_args_with_cookies("https://example.com/watch?v=1", None);
+        assert!(meta_off.iter().any(|a| a == "--no-cookies"));
+        assert!(meta_off.iter().any(|a| a == "--no-cookies-from-browser"));
+        assert!(!meta_off.iter().any(|a| a == "--cookies"));
+        assert!(!meta_off.iter().any(|a| a == "--cookies-from-browser"));
+
+        let cookie_path = std::path::PathBuf::from(r"C:\temp\job\cookies.txt");
+        let meta_on = yt_dlp_metadata_args_with_cookies(
+            "https://www.facebook.com/watch/?v=1",
+            Some(&cookie_path),
+        );
+        assert!(meta_on.iter().any(|a| a == "--cookies"));
+        assert!(meta_on.iter().any(|a| a == "--no-cookies-from-browser"));
+        assert!(!meta_on.iter().any(|a| a == "--no-cookies"));
+        assert!(!meta_on.iter().any(|a| a == "--cookies-from-browser"));
+
+        let dl_off = yt_dlp_download_args_with_cookies(
+            "https://example.com/watch?v=1",
+            "18",
+            1024 * 1024,
+            None,
+        );
+        assert!(dl_off.iter().any(|a| a == "--no-cookies"));
+        assert!(dl_off.iter().any(|a| a == "--no-cookies-from-browser"));
+        assert!(!dl_off.iter().any(|a| a == "--cookies"));
+        assert!(!dl_off.iter().any(|a| a == "--cookies-from-browser"));
+
+        let dl_on = yt_dlp_download_args_with_cookies(
+            "https://www.facebook.com/watch/?v=1",
+            "18",
+            1024 * 1024,
+            Some(&cookie_path),
+        );
+        assert!(dl_on.iter().any(|a| a == "--cookies"));
+        assert!(dl_on.iter().any(|a| a == "--no-cookies-from-browser"));
+        assert!(!dl_on.iter().any(|a| a == "--no-cookies"));
+        assert!(!dl_on.iter().any(|a| a == "--cookies-from-browser"));
     }
 }

@@ -89,6 +89,7 @@ function renderResources(resources) {
     details.push(resource.mediaType === "hls" && resource.downloadable
       ? "Finite HLS fMP4 playlist"
       : resource.downloadable ? "Direct file candidate"
+      : resource.videoOnly ? "Video-only DASH stream without audio; not downloadable"
       : resource.mediaType === "unsupported-video" ? "Playable video; format not supported for download"
         : "Manifest only; not downloadable");
     meta.textContent = details.join(" · ");
@@ -113,6 +114,7 @@ function renderResources(resources) {
         filename: resource.filename ?? null,
         totalBytes: resource.totalBytes ?? null,
         downloadable: resource.downloadable === true,
+        videoOnly: resource.videoOnly === true,
         hlsPlaylist: resource.hlsPlaylist ?? null,
       };
       const valid = resource.downloadable

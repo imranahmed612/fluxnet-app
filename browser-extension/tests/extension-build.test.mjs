@@ -23,7 +23,15 @@ test("reproducible extension package includes every manifest resource and gestur
 
     assert.ok(manifest.content_scripts.some(({ js }) => js.includes("download-gesture.js")));
     const builtContent = await readFile(path.join(outputDirectory, "content.js"), "utf8");
+    const builtBridge = await readFile(path.join(outputDirectory, "instagram-mse-bridge.js"), "utf8");
+    const builtBackground = await readFile(path.join(outputDirectory, "background.js"), "utf8");
     assert.doesNotMatch(builtContent, /DEV_DIAGNOSTICS|FluxNet overlay diagnostic|__FLUXNET_OVERLAY_DIAGNOSTICS__/);
+    const bridgeBuildId = /BRIDGE_BUILD_ID\s*=\s*"([^"]+)"/.exec(builtBridge)?.[1];
+    const contentBuildId = /FLUXNET_CONTENT_BUILD_ID\s*=\s*"([^"]+)"/.exec(builtContent)?.[1];
+    const bgBuildId = /FLUXNET_BG_BUILD_ID\s*=\s*"([^"]+)"/.exec(builtBackground)?.[1];
+    assert.ok(bridgeBuildId, "instagram-mse-bridge.js must declare BRIDGE_BUILD_ID");
+    assert.equal(contentBuildId, bridgeBuildId, "content.js build ID must match instagram-mse-bridge.js");
+    assert.equal(bgBuildId, bridgeBuildId, "background.js build ID must match instagram-mse-bridge.js");
     for (const file of manifestFiles) {
       await readFile(path.join(outputDirectory, file));
     }

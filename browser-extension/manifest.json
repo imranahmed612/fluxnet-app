@@ -18,7 +18,8 @@
     "alarms",
     "tabs",
     "webRequest",
-    "downloads"
+    "downloads",
+    "cookies"
   ],
   "host_permissions": [
     "http://*/*",
@@ -29,6 +30,12 @@
     "type": "module"
   },
   "content_scripts": [
+    {
+      "matches": ["https://www.instagram.com/*", "https://instagram.com/*"],
+      "js": ["instagram-mse-bridge.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": ["video-sources.js", "download-gesture.js", "content.js"],

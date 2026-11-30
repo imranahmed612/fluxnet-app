@@ -4,6 +4,10 @@ use tauri::Manager;
 
 const SETTINGS_FILE: &str = "settings.json";
 
+fn default_show_download_complete_dialog() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
@@ -24,6 +28,12 @@ pub struct AppSettings {
     pub ffmpeg_tool_status: Option<String>,
     pub ffprobe_tool_path: Option<String>,
     pub ffprobe_tool_status: Option<String>,
+    #[serde(default)]
+    pub category_download_directories: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_show_download_complete_dialog")]
+    pub show_download_complete_dialog: bool,
+    #[serde(default)]
+    pub use_browser_login_for_downloads: bool,
 }
 
 impl Default for AppSettings {
@@ -46,6 +56,9 @@ impl Default for AppSettings {
             ffmpeg_tool_status: None,
             ffprobe_tool_path: None,
             ffprobe_tool_status: None,
+            category_download_directories: std::collections::BTreeMap::new(),
+            show_download_complete_dialog: true,
+            use_browser_login_for_downloads: false,
         }
     }
 }
@@ -811,4 +824,62 @@ pub async fn verify_media_tool(
     _path: String,
 ) -> Result<MediaToolInfo, String> {
     Err(format!("Media tool verification for {tool} is supported on Windows only."))
+}
+
+#[tauri::command]
+pub fn open_downloaded_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let target = std::path::Path::new(&path);
+    if !target.is_absolute() || !target.is_file() {
+        return Err("The downloaded file could not be found on disk.".into());
+    }
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|err| format!("Could not open the downloaded file: {err}"))
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub fn open_downloaded_file_with(path: String) -> Result<(), String> {
+    let target = std::path::Path::new(&path);
+    if !target.is_absolute() || !target.is_file() {
+        return Err("The downloaded file could not be found on disk.".into());
+    }
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let rundll32 = system_root.join("System32").join("rundll32.exe");
+    std::process::Command::new(rundll32)
+        .args(["shell32.dll,OpenAs_RunDLL"])
+        .arg(target)
+        .spawn()
+        .map_err(|err| format!("Could not open the Windows 'Open with' dialog: {err}"))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn open_downloaded_file_with(_path: String) -> Result<(), String> {
+    Err("The 'Open with' chooser is supported on Windows only.".into())
+}
+
+#[tauri::command]
+pub async fn probe_download_head_size(url: String) -> Option<u64> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let resp = client.head(parsed).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.content_length().filter(|len| *len > 0)
 }

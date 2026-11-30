@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,8 +36,12 @@ export async function buildExtension(outputDirectory = defaultOutputDirectory) {
     throw new Error("The extension build output must be the configured artifact folder or a temporary test folder.");
   }
 
-  await rm(output, { recursive: true, force: true });
-  await mkdir(path.dirname(output), { recursive: true });
+  // Preserve the output directory inode/handle on Windows so Chrome's unpacked
+  // extension directory watcher stays valid across rebuilds; clean child entries only.
+  await mkdir(output, { recursive: true });
+  const existingEntries = await readdir(output);
+  await Promise.all(existingEntries.map((entry) => rm(path.join(output, entry), { recursive: true, force: true })));
+
   await cp(sourceDirectory, output, {
     recursive: true,
     filter(source) {
@@ -56,9 +60,29 @@ export async function buildExtension(outputDirectory = defaultOutputDirectory) {
   );
   await writeFile(contentScriptPath, productionContentScript);
 
-  const manifest = JSON.parse(await readFile(path.join(output, "manifest.json"), "utf8"));
+  const bridgePath = path.join(output, "instagram-mse-bridge.js");
+  const backgroundPath = path.join(output, "background.js");
+  const [bridgeOut, backgroundOut] = await Promise.all([
+    readFile(bridgePath, "utf8"),
+    readFile(backgroundPath, "utf8"),
+  ]);
+  const bridgeBuild = /BRIDGE_BUILD_ID\s*=\s*"([^"]+)"/.exec(bridgeOut)?.[1] || "";
+  const contentBuild = /FLUXNET_CONTENT_BUILD_ID\s*=\s*"([^"]+)"/.exec(productionContentScript)?.[1] || "";
+  const bgBuild = /FLUXNET_BG_BUILD_ID\s*=\s*"([^"]+)"/.exec(backgroundOut)?.[1] || "";
+  if (!bridgeBuild || bridgeBuild !== contentBuild || bridgeBuild !== bgBuild) {
+    throw new Error(
+      `Extension build ID mismatch: bridge="${bridgeBuild}", content="${contentBuild}", background="${bgBuild}".`,
+    );
+  }
+
+  const manifestPath = path.join(output, "manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const now = new Date();
+  await utimes(manifestPath, now, now);
   for (const file of manifestFiles(manifest)) {
-    await readFile(path.join(output, file));
+    const filePath = path.join(output, file);
+    await readFile(filePath);
+    await utimes(filePath, now, now);
   }
   return output;
 }

@@ -16,7 +16,10 @@ import {
   hasPendingDownloadPrompt,
   isEligibleDownload,
   isExcludedDomain,
+  isInstagramAudioOnlyUrl,
+  isInstagramVideoOnlyUrl,
   isPartialMediaResponse,
+  normalizeInstagramMediaUrl,
   normalizeSettings,
   parseDashManifest,
   parseHlsManifest,
@@ -26,6 +29,11 @@ import {
   validateMediaMessage,
   validateUnsupportedMessage,
 } from "../media.js";
+import {
+  createTabMessageBroker,
+  isMessageableTabUrl,
+  shouldCollectOnTabUpdate,
+} from "../tab-messaging.js";
 import "../video-sources.js";
 import "../download-gesture.js";
 
@@ -33,7 +41,8 @@ const { videoSourceLabel, canDownloadVideoSource } = globalThis.FluxNetVideoSour
 const { createDownloadGestureTracker } = globalThis.FluxNetDownloadGesture;
 const { selectVideoOverlayPlayer } = globalThis.FluxNetVideoMedia;
 
-function createContentScriptHarness(initialVideos = []) {
+function createContentScriptHarness(initialVideos = [], options = {}) {
+  let sendMessageHandler = typeof options.onSendMessage === "function" ? options.onSendMessage : null;
   const animationFrames = [];
   const mutationObservers = [];
   const hosts = [];
@@ -78,7 +87,7 @@ function createContentScriptHarness(initialVideos = []) {
 
     attachShadow() {
       const elements = new Map();
-      return {
+      const shadow = {
         set innerHTML(_html) {},
         querySelector(selector) {
           if (!elements.has(selector)) elements.set(selector, new MockElement());
@@ -88,6 +97,8 @@ function createContentScriptHarness(initialVideos = []) {
           return [];
         },
       };
+      this._shadow = shadow;
+      return shadow;
     }
 
     closest(selector) {
@@ -138,11 +149,21 @@ function createContentScriptHarness(initialVideos = []) {
   }
 
   const clickListeners = [];
+  const docListeners = new Map();
   const document = {
     title: "Instagram video",
     documentElement: { append: (host) => hosts.push(host) },
     addEventListener(type, listener) {
       if (type === "click") clickListeners.push(listener);
+      const list = docListeners.get(type) || [];
+      list.push(listener);
+      docListeners.set(type, list);
+    },
+    dispatchEvent(event) {
+      for (const listener of docListeners.get(event.type) || []) {
+        listener(event);
+      }
+      return true;
     },
     createElement: () => new MockElement(),
     querySelectorAll: (selector) => selector === "video" ? videos : [],
@@ -160,6 +181,8 @@ function createContentScriptHarness(initialVideos = []) {
     window: { addEventListener() {} },
     location: { hostname: "www.instagram.com" },
     URL,
+    atob,
+    TextDecoder,
     innerHeight: 1_000,
     innerWidth: 1_200,
     performance: {
@@ -174,6 +197,9 @@ function createContentScriptHarness(initialVideos = []) {
         onMessage: { addListener: (listener) => runtimeListeners.push(listener) },
         sendMessage: (message) => {
           sentMessages.push(message);
+          if (sendMessageHandler) {
+            return Promise.resolve().then(() => sendMessageHandler(message));
+          }
           return Promise.resolve({ ok: true });
         },
       },
@@ -198,10 +224,14 @@ function createContentScriptHarness(initialVideos = []) {
         hosts,
         sentMessages,
         clickListeners,
+        document,
         mutationObservers,
         runtimeListeners,
         animationFrames,
         MockVideo,
+        setSendMessageHandler(handler) {
+          sendMessageHandler = handler;
+        },
       }));
     });
 }
@@ -256,32 +286,87 @@ test("classifies supported direct media and unsupported manifests", () => {
   assert.equal(classifyMediaUrl("https://cdn.example/a.mp4", "audio/mpeg"), null);
 });
 
-test("rejects Instagram CDN byte-range MP4 responses as standalone downloads", () => {
+test("normalizes Instagram CDN byte-range MP4 video URLs while preserving signed query parameters", () => {
+  const videoEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig-xpvds.clips.c2-C3.dash_vp9-basic-gen2-hfr_1080p",
+    xpv_asset_id: 1817297752803357,
+  })).toString("base64").replace(/=+$/, "") + "%3D%3D";
+  const signedVideoUrl = `https://instagram.fdac5-2.fna.fbcdn.net/o1/v/t2/f2/m367/clip.mp4?_nc_cat=110&efg=${videoEfg}&ccb=17-1&oh=00_AQR_signed&oe=6AF5453F&bytestart=5248832&byteend=8727821`;
+  const expectedNormalized = `https://instagram.fdac5-2.fna.fbcdn.net/o1/v/t2/f2/m367/clip.mp4?_nc_cat=110&efg=${videoEfg}&ccb=17-1&oh=00_AQR_signed&oe=6AF5453F`;
+
+  assert.equal(normalizeInstagramMediaUrl(signedVideoUrl), expectedNormalized);
+  assert.deepEqual(classifyMediaUrl(signedVideoUrl), {
+    url: expectedNormalized,
+    mediaType: "mp4",
+    downloadable: true,
+  });
+  assert.deepEqual(
+    classifyMediaUrl("https://scontent.cdninstagram.com/v/t51/clip.mp4?bytestart=0&byteend=823&oh=sig&oe=123"),
+    {
+      url: "https://scontent.cdninstagram.com/v/t51/clip.mp4?oh=sig&oe=123",
+      mediaType: "mp4",
+      downloadable: true,
+    },
+  );
   assert.equal(
-    classifyMediaUrl("https://scontent.cdninstagram.com/v/t51/clip.mp4?bytestart=0&byteend=823"),
+    classifyMediaUrl("https://scontent.cdninstagram.com/v/t51/clip.mp4?bytestart=500&byteend=100&oh=sig"),
     null,
   );
-
   assert.equal(
-    classifyMediaUrl("https://instagram.fdac5-1.fna.fbcdn.net/video.mp4?bytestart=3276076&byteend=6055858"),
+    classifyMediaUrl("https://scontent.cdninstagram.com/v/t51/clip.mp4?bytestart=invalid&byteend=100"),
     null,
   );
-
   assert.equal(
     classifyMediaUrl("https://scontent.cdninstagram.com/v/t51/clip.mp4?signature=abc").downloadable,
     true,
   );
-
   assert.equal(
     classifyMediaUrl("https://cdn.example/video.mp4?bytestart=0&byteend=823").downloadable,
     true,
   );
 });
 
-test("does not validate byte-range Reel or Story URLs for the MP4 download handoff", () => {
+test("distinguishes Instagram DASH video and audio-only tracks and prevents audio/video collision", () => {
+  const videoEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig-xpvds.clips.c1-C3.dash_r2evevp9-r1gen2vp9_q90",
+    xpv_asset_id: 2428283994246079,
+  })).toString("base64");
+  const audioEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig-xpvds.clips.c1-C3.dash_ln_heaac_vbr3_audio",
+    xpv_asset_id: 2428283994246079,
+  })).toString("base64");
+
+  const videoUrl = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/video_track.mp4?_nc_cat=1&efg=${encodeURIComponent(videoEfg)}&oh=sig_v&oe=6AF53D88&bytestart=1927935&byteend=2606410`;
+  const audioUrl = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio_track.mp4?_nc_cat=1&efg=${encodeURIComponent(audioEfg)}&oh=sig_a&oe=6AF1457A&bytestart=179584&byteend=198777`;
+  const pathOnlyAudioUrl = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio_only.mp4?oh=sig_a2&oe=6AF1457A&bytestart=0&byteend=1024";
+
+  assert.equal(isInstagramAudioOnlyUrl(videoUrl), false);
+  assert.equal(isInstagramAudioOnlyUrl(audioUrl), true);
+  assert.equal(isInstagramAudioOnlyUrl(pathOnlyAudioUrl), true);
+  assert.equal(classifyMediaUrl(audioUrl), null);
+  assert.equal(classifyMediaUrl(pathOnlyAudioUrl), null);
+
+  const deduplicated = deduplicateResources([
+    { url: audioUrl, mediaType: "mp4", pageTitle: "Audio Track" },
+    { url: videoUrl, mediaType: "mp4", pageTitle: "Instagram Reel" },
+    { url: pathOnlyAudioUrl, mediaType: "mp4", pageTitle: "Fallback Audio Track" },
+  ]);
+  assert.equal(deduplicated.length, 1);
+  assert.equal(
+    deduplicated[0].url,
+    `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/video_track.mp4?_nc_cat=1&efg=${encodeURIComponent(videoEfg)}&oh=sig_v&oe=6AF53D88`,
+  );
+  assert.equal(deduplicated[0].downloadable, true);
+});
+
+test("does not validate un-normalized byte-range or audio-only URLs for the MP4 download handoff", () => {
+  const audioEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig-xpvds.clips.c2-C3.dash_ln_heaac_vbr3_audio",
+  })).toString("base64");
   for (const url of [
     "https://scontent.cdninstagram.com/v/t51/reel.mp4?bytestart=0&byteend=10399&token=private",
     "https://instagram.fdac5-1.fna.fbcdn.net/v/t51/story.mp4?signature=private&bytestart=0&byteend=10399",
+    `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio.mp4?efg=${encodeURIComponent(audioEfg)}&oh=sig`,
   ]) {
     assert.equal(validateMediaMessage({
       url,
@@ -291,13 +376,25 @@ test("does not validate byte-range Reel or Story URLs for the MP4 download hando
       pageDomain: "www.instagram.com",
     }), false);
   }
+  assert.equal(validateMediaMessage({
+    url: "https://scontent.cdninstagram.com/v/t51/reel.mp4?token=private",
+    mediaType: "mp4",
+    downloadable: true,
+    pageTitle: "Instagram",
+    pageDomain: "www.instagram.com",
+  }), true);
 });
 
-test("identifies Instagram partial video responses without blocking other or complete responses", () => {
+test("identifies unrecoverable Instagram partial video responses while allowing valid range-capable sources", () => {
   assert.equal(isPartialMediaResponse(
     "https://scontent.cdninstagram.com/v/t51/reel.mp4?bytestart=0&byteend=10399&token=private",
     200,
-    [],
+    [{ name: "Content-Type", value: "video/mp4" }],
+  ), false);
+  assert.equal(isPartialMediaResponse(
+    "https://scontent.cdninstagram.com/v/t51/reel.mp4?bytestart=500&byteend=100&token=private",
+    200,
+    [{ name: "Content-Type", value: "video/mp4" }],
   ), true);
   assert.equal(isPartialMediaResponse(
     "https://instagram.fdac5-1.fna.fbcdn.net/v/t51/story.mp4?signature=private",
@@ -308,6 +405,24 @@ test("identifies Instagram partial video responses without blocking other or com
     "https://scontent.cdninstagram.com/v/t51/reel.mp4?signature=private",
     200,
     [{ name: "cOnTeNt-RaNgE", value: "bytes 0-10399/847392" }],
+  ), true);
+  assert.equal(isPartialMediaResponse(
+    "https://scontent.cdninstagram.com/v/t51/reel.mp4?signature=private",
+    206,
+    [
+      { name: "Content-Type", value: "video/mp4" },
+      { name: "Content-Range", value: "bytes 0-10399/847392" },
+      { name: "Content-Length", value: "10400" },
+    ],
+  ), false);
+  assert.equal(isPartialMediaResponse(
+    "https://scontent.cdninstagram.com/v/t51/reel.mp4?signature=private",
+    206,
+    [
+      { name: "Content-Type", value: "video/mp4" },
+      { name: "Content-Range", value: "bytes 0-10399/847392" },
+      { name: "Content-Length", value: "9999" },
+    ],
   ), true);
   assert.equal(isPartialMediaResponse(
     "https://scontent.cdninstagram.com/v/t51/complete.mp4?signature=private",
@@ -672,13 +787,17 @@ test("the first video click retries a confirmed Instagram blob-to-MP4 associatio
   const video = new harness.MockVideo({ paused: true });
   harness.videos.push(video);
   const mp4Url = "https://scontent.cdninstagram.com/reel.mp4?signature=first-click";
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: video.currentSrc, mediaUrl: mp4Url },
+  });
   harness.runtimeListeners[0]({
     type: "fluxnet:resource-confirmed",
     url: mp4Url,
     mediaType: "mp4",
     mimeType: "video/mp4",
   });
-  assert.equal(harness.hosts.length, 0);
+  assert.equal(harness.hosts.length, 1);
 
   harness.clickListeners[0]({
     button: 0,
@@ -711,6 +830,10 @@ test("a confirmed MP4 is associated when an Instagram blob video is discovered l
   const video = new harness.MockVideo();
   harness.videos.push(video);
   harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: video.currentSrc, mediaUrl: mp4Url },
+  });
   video.listeners.get("playing")[0]();
 
   assert.equal(harness.hosts.length, 1);
@@ -777,12 +900,15 @@ test("builds sanitized browser download metadata without referrer or headers", (
 
 test("video handoff filenames prefer titles and never derive names from CDN URLs", () => {
   const cdnFilename = "a".repeat(180) + ".mp4";
-  assert.equal(createVideoDownloadFilename({
+  const genericIg = createVideoDownloadFilename({
     mediaType: "mp4",
     pageTitle: "Instagram",
     pageDomain: "www.instagram.com",
     url: `https://scontent.cdninstagram.com/${cdnFilename}?token=private#clip`,
-  }), "Instagram_Video.mp4");
+  });
+  assert.match(genericIg, /^Instagram_Video_[0-9a-f]{8}\.mp4$/);
+  assert.equal(genericIg.includes("aaaa"), false);
+  assert.equal(genericIg.includes("private"), false);
   assert.equal(createVideoDownloadFilename({
     mediaType: "webm",
     pageTitle: "夏の旅: Final/Clip?",
@@ -973,3 +1099,2697 @@ test("validates manifests only as explicitly unsupported reports", () => {
   assert.equal(validateUnsupportedMessage({ ...message, mediaType: "mp4" }), false);
   assert.equal(validateUnsupportedMessage({ ...message, url: "https://cdn.example/video.mp4" }), false);
 });
+
+function createFakeTimerHarness() {
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimer(callback, delay) {
+      const id = nextId++;
+      timers.set(id, { callback, delay });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    pendingCount() {
+      return timers.size;
+    },
+    async flushAll() {
+      const batch = [...timers.entries()];
+      timers.clear();
+      for (const [, entry] of batch) {
+        entry.callback();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    },
+  };
+}
+
+test("skips restricted pages and defers collect while a tab is still navigating", async () => {
+  assert.equal(isMessageableTabUrl("https://www.instagram.com/reel/ABC123/"), true);
+  assert.equal(isMessageableTabUrl("http://localhost:8080/video.html"), true);
+  assert.equal(isMessageableTabUrl("chrome://extensions/"), false);
+  assert.equal(isMessageableTabUrl("chrome-extension://clgiddogjgpjllmjgpffopnmighkmhae/popup.html"), false);
+  assert.equal(isMessageableTabUrl("https://chromewebstore.google.com/detail/example"), false);
+  assert.equal(isMessageableTabUrl("about:blank"), false);
+
+  assert.equal(shouldCollectOnTabUpdate({ url: "https://www.instagram.com/reel/1/", status: "loading" }, {
+    url: "https://www.instagram.com/reel/1/",
+    status: "loading",
+  }), false);
+  assert.equal(shouldCollectOnTabUpdate({ status: "complete" }, {
+    url: "https://www.instagram.com/reel/1/",
+    status: "complete",
+  }), true);
+
+  const sent = [];
+  const tabsApi = {
+    async get(tabId) {
+      return tabId === 7
+        ? { id: 7, url: "chrome://extensions/", status: "complete" }
+        : { id: tabId, url: "https://www.instagram.com/reel/1/", status: "loading" };
+    },
+    async sendMessage(tabId, message, options) {
+      sent.push({ tabId, message, options });
+      return { ok: true };
+    },
+  };
+  const broker = createTabMessageBroker({ tabsApi });
+
+  const restrictedResult = await broker.handleTabUpdated(7, { status: "complete" }, {
+    id: 7,
+    url: "chrome://extensions/",
+    status: "complete",
+  });
+  assert.equal(restrictedResult.delivered, false);
+  assert.equal(sent.length, 0);
+
+  const loadingResult = await broker.handleTabUpdated(12, { url: "https://www.instagram.com/reel/1/", status: "loading" }, {
+    id: 12,
+    url: "https://www.instagram.com/reel/1/",
+    status: "loading",
+  });
+  assert.equal(loadingResult.delivered, false);
+  assert.equal(loadingResult.reason, "deferred-until-ready");
+  assert.equal(sent.length, 0);
+});
+
+test("recovers missed resource-confirmed messages after page reload when content script becomes ready", async () => {
+  const timers = createFakeTimerHarness();
+  let receiverReady = false;
+  const delivered = [];
+  const reelUrl = "https://www.instagram.com/reel/RELOAD1/";
+  const mediaUrl = "https://scontent.cdninstagram.com/v/t50.2886-16/reel.mp4?efg=video";
+  const tabsApi = {
+    async get(tabId) {
+      return { id: tabId, url: reelUrl, status: "complete" };
+    },
+    async sendMessage(tabId, message, options) {
+      if (!receiverReady) {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      }
+      delivered.push({ tabId, message, options });
+      return { ok: true };
+    },
+  };
+  const broker = createTabMessageBroker({
+    tabsApi,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  // Page reload begins; webRequest detects MP4 before document_idle injects content.js.
+  await broker.handleTabUpdated(21, { status: "loading" }, { id: 21, url: reelUrl, status: "loading" });
+  const initial = await broker.sendToTab(21, {
+    type: "fluxnet:resource-confirmed",
+    url: mediaUrl,
+    mediaType: "mp4",
+    downloadable: true,
+  }, {
+    tabUrl: reelUrl,
+    expectedUrl: reelUrl,
+    queueOnUnavailable: true,
+    retryOnMissingReceiver: true,
+  });
+  assert.equal(initial.delivered, false);
+  assert.equal(initial.reason, "receiving-end-missing");
+  assert.equal(initial.queued, true);
+  assert.equal(broker.pendingCount(21), 1);
+
+  // Content script finishes loading and announces readiness.
+  receiverReady = true;
+  const ready = await broker.handleContentReady(21, reelUrl);
+  assert.equal(ready.replayed, 1);
+  assert.equal(broker.pendingCount(21), 0);
+  assert.equal(timers.pendingCount(), 0);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0].options, { frameId: 0 });
+  assert.equal(delivered[0].message.type, "fluxnet:resource-confirmed");
+  assert.equal(delivered[0].message.url, mediaUrl);
+});
+
+test("handles Instagram SPA navigation by collecting on url change and dropping stale Reel confirmations", async () => {
+  const timers = createFakeTimerHarness();
+  let receiverReady = false;
+  let currentUrl = "https://www.instagram.com/reel/FIRST/";
+  const delivered = [];
+  const tabsApi = {
+    async get(tabId) {
+      return { id: tabId, url: currentUrl, status: "complete" };
+    },
+    async sendMessage(tabId, message, options) {
+      if (!receiverReady) {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      }
+      delivered.push({ tabId, message, options });
+      return { ok: true };
+    },
+  };
+  const broker = createTabMessageBroker({
+    tabsApi,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  // Queue a confirmation for the first Reel while content script was unavailable.
+  await broker.sendToTab(30, {
+    type: "fluxnet:resource-confirmed",
+    url: "https://scontent.cdninstagram.com/v/first.mp4",
+    mediaType: "mp4",
+    downloadable: true,
+  }, {
+    tabUrl: currentUrl,
+    expectedUrl: currentUrl,
+    queueOnUnavailable: true,
+  });
+  assert.equal(broker.pendingCount(30), 1);
+
+  // User navigates via Instagram SPA pushState to a second Reel (status stays "complete").
+  receiverReady = true;
+  currentUrl = "https://www.instagram.com/reel/SECOND/";
+  const spaResult = await broker.handleTabUpdated(30, { url: currentUrl }, {
+    id: 30,
+    url: currentUrl,
+    status: "complete",
+  });
+  assert.equal(spaResult.delivered, true);
+  assert.equal(broker.pendingCount(30), 0);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0], {
+    tabId: 30,
+    message: { type: "fluxnet:collect" },
+    options: { frameId: 0 },
+  });
+});
+
+test("cleans up stale tab IDs on removal or replacement and targets top frame only", async () => {
+  const timers = createFakeTimerHarness();
+  const activeTabs = new Map([
+    [41, { id: 41, url: "https://www.instagram.com/reel/OLD/", status: "complete" }],
+  ]);
+  const calls = [];
+  const tabsApi = {
+    async get(tabId) {
+      const tab = activeTabs.get(tabId);
+      if (!tab) throw new Error(`No tab with id: ${tabId}`);
+      return tab;
+    },
+    async sendMessage(tabId, message, options) {
+      calls.push({ tabId, message, options });
+      if (!activeTabs.has(tabId)) throw new Error(`No tab with id: ${tabId}`);
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    },
+  };
+  const broker = createTabMessageBroker({
+    tabsApi,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  await broker.handleTabUpdated(41, { status: "complete" }, activeTabs.get(41));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].options, { frameId: 0 });
+  assert.equal(timers.pendingCount(), 1);
+
+  // Tab is replaced/closed before retry fires; retry timer must be cancelled and old tab never messaged again.
+  activeTabs.delete(41);
+  broker.handleTabReplaced(42, 41);
+  assert.equal(timers.pendingCount(), 0);
+  await timers.flushAll();
+  assert.equal(calls.length, 1);
+
+  // Removing a tab with queued messages clears its queue completely.
+  activeTabs.set(43, { id: 43, url: "https://www.instagram.com/reel/GONE/", status: "complete" });
+  await broker.sendToTab(43, { type: "fluxnet:resource-confirmed", url: "https://cdn.example/a.mp4" }, {
+    tabUrl: "https://www.instagram.com/reel/GONE/",
+    queueOnUnavailable: true,
+  });
+  assert.equal(broker.pendingCount(43), 1);
+  broker.handleTabRemoved(43);
+  assert.equal(broker.pendingCount(43), 0);
+});
+
+test("retries collect when content script becomes available shortly after navigation complete", async () => {
+  const timers = createFakeTimerHarness();
+  let attempts = 0;
+  const delivered = [];
+  const tabUrl = "https://www.instagram.com/reel/RETRY/";
+  const tabsApi = {
+    async get(tabId) {
+      return { id: tabId, url: tabUrl, status: "complete" };
+    },
+    async sendMessage(tabId, message, options) {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      }
+      delivered.push({ tabId, message, options });
+      return { ok: true };
+    },
+  };
+  const broker = createTabMessageBroker({
+    tabsApi,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  const first = await broker.handleTabUpdated(55, { status: "complete" }, {
+    id: 55,
+    url: tabUrl,
+    status: "complete",
+  });
+  assert.equal(first.delivered, false);
+  assert.equal(first.reason, "receiving-end-missing");
+  assert.equal(timers.pendingCount(), 1);
+
+  await timers.flushAll();
+  assert.equal(attempts, 2);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0], {
+    tabId: 55,
+    message: { type: "fluxnet:collect" },
+    options: { frameId: 0 },
+  });
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test("multi-video Instagram tab preserves exact per-video selection without hijacking already-bound overlays", async () => {
+  const harness = await createContentScriptHarness();
+  const videoA = new harness.MockVideo({ paused: false });
+  videoA.currentSrc = "blob:https://www.instagram.com/reel-video-a";
+  videoA.src = videoA.currentSrc;
+  videoA.videoWidth = 720;
+  videoA.videoHeight = 1280;
+
+  const videoB = new harness.MockVideo({ paused: true });
+  videoB.currentSrc = "blob:https://www.instagram.com/reel-video-b";
+  videoB.src = videoB.currentSrc;
+  videoB.videoWidth = 720;
+  videoB.videoHeight = 1280;
+
+  harness.videos.push(videoA, videoB);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [videoA, videoB] }]);
+
+  const urlA = "https://scontent.cdninstagram.com/v/t50.2886-16/video_a.mp4?efg=video_a&oe=111";
+  const urlB = "https://scontent.cdninstagram.com/v/t50.2886-16/video_b.mp4?efg=video_b&oe=222";
+
+  // Video A is playing and its MP4 is confirmed via exact MSE mapping -> binds to Video A.
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: videoA.currentSrc, mediaUrl: urlA },
+  });
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: urlA,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  const hostA = harness.hosts[0];
+
+  // Instagram preloads Video B while Video A is STILL playing -> MUST NOT hijack Video A!
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: urlB,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  assert.equal(hostA._shadow.querySelector(".quality").value, urlA);
+
+  // User scrolls to Video B: Video A pauses, Video B starts playing & MSE maps urlB -> Video B binds to urlB.
+  videoA.paused = true;
+  videoB.paused = false;
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: videoB.currentSrc, mediaUrl: urlB },
+  });
+  videoB.listeners.get("playing")[0]();
+  assert.equal(harness.hosts.length, 2);
+  const hostB = harness.hosts[1];
+  assert.equal(hostA._shadow.querySelector(".quality").value, urlA);
+  assert.equal(hostB._shadow.querySelector(".quality").value, urlB);
+
+  // User selects Video A AFTER Video B was detected and clicks Download.
+  const startA = hostA._shadow.querySelector(".start");
+  assert.equal(startA.disabled, false);
+  await startA.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  const downloadA = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").at(-1);
+  assert.equal(downloadA.url, urlA);
+  assert.equal(downloadA.sourceId, `mp4:${urlA}`);
+  assert.equal(downloadA.width, 720);
+  assert.equal(downloadA.height, 1280);
+
+  // User selects Video B AFTER Video A and clicks Download.
+  const startB = hostB._shadow.querySelector(".start");
+  assert.equal(startB.disabled, false);
+  await startB.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  const downloadB = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").at(-1);
+  assert.equal(downloadB.url, urlB);
+  assert.equal(downloadB.sourceId, `mp4:${urlB}`);
+  assert.notEqual(downloadA.videoId, downloadB.videoId);
+  assert.notEqual(downloadA.sourceId, downloadB.sourceId);
+});
+
+test("refuses ambiguous auto-binding when two competing unattached CDN videos arrive out of order", async () => {
+  const harness = await createContentScriptHarness();
+  const video = new harness.MockVideo({ paused: true });
+  video.currentSrc = "blob:https://www.instagram.com/ambiguous-reel";
+  video.src = video.currentSrc;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  // Two different unattached CDN MP4s arrive while the video is paused (out-of-order preloads).
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: "https://scontent.cdninstagram.com/v/t50/preload_one.mp4?oe=1",
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: "https://scontent.cdninstagram.com/v/t50/preload_two.mp4?oe=2",
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+
+  // When playback starts, do NOT guess between the two distinct unattached CDN videos.
+  video.paused = false;
+  video.listeners.get("playing")[0]();
+  assert.equal(harness.hosts.length, 0);
+});
+
+test("Instagram recycled video element clears stale overlay binding on blob source change", async () => {
+  const harness = await createContentScriptHarness();
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = "blob:https://www.instagram.com/spa-reel-1";
+  video.src = video.currentSrc;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  const url1 = "https://scontent.cdninstagram.com/v/t50/spa_reel_1.mp4?oe=1";
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: video.currentSrc, mediaUrl: url1 },
+  });
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: url1,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  let removedFirstHost = false;
+  harness.hosts[0].remove = () => { removedFirstHost = true; };
+
+  // SPA navigation recycles the same <video> element with a new blob URL and confirms Reel 2.
+  video.currentSrc = "blob:https://www.instagram.com/spa-reel-2";
+  video.src = video.currentSrc;
+  const url2 = "https://scontent.cdninstagram.com/v/t50/spa_reel_2.mp4?oe=2";
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: video.currentSrc, mediaUrl: url2 },
+  });
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: url2,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(removedFirstHost, true);
+  assert.equal(harness.hosts.length, 2);
+  assert.equal(harness.hosts[1]._shadow.querySelector(".quality").value, url2);
+});
+
+test("generates distinct, sanitized, extension-preserving filenames for different Instagram videos", () => {
+  const reelA = createVideoDownloadFilename({
+    mediaType: "mp4",
+    pageTitle: "Instagram",
+    pageDomain: "www.instagram.com",
+    pageUrl: "https://www.instagram.com/alice.dev/reel/C8reelAAA11/",
+    url: "https://scontent.cdninstagram.com/v/t50/video_a.mp4?oe=1",
+  });
+  const reelB = createVideoDownloadFilename({
+    mediaType: "mp4",
+    pageTitle: "Instagram",
+    pageDomain: "www.instagram.com",
+    pageUrl: "https://www.instagram.com/bob.dev/reel/C8reelBBB22/",
+    url: "https://scontent.cdninstagram.com/v/t50/video_b.mp4?oe=2",
+  });
+  assert.equal(reelA, "alice.dev_C8reelAAA11.mp4");
+  assert.equal(reelB, "bob.dev_C8reelBBB22.mp4");
+  assert.notEqual(reelA, reelB);
+
+  const shortcodeOnly = createVideoDownloadFilename({
+    mediaType: "mp4",
+    pageTitle: "(2) Instagram",
+    pageDomain: "www.instagram.com",
+    pageUrl: "https://www.instagram.com/reel/C8onlyCode99/",
+    url: "https://scontent.cdninstagram.com/v/t50/video_c.mp4?oe=3",
+  });
+  assert.equal(shortcodeOnly, "Instagram_C8onlyCode99.mp4");
+
+  const feedA = createVideoDownloadFilename({
+    mediaType: "mp4",
+    pageTitle: "Instagram",
+    pageDomain: "www.instagram.com",
+    url: "https://scontent.cdninstagram.com/v/t50/feed_clip_1.mp4?oe=1",
+  });
+  const feedB = createVideoDownloadFilename({
+    mediaType: "mp4",
+    pageTitle: "Instagram",
+    pageDomain: "www.instagram.com",
+    url: "https://scontent.cdninstagram.com/v/t50/feed_clip_2.mp4?oe=2",
+  });
+  assert.notEqual(feedA, feedB);
+  assert.match(feedA, /^Instagram_Video_[0-9a-f]{8}\.mp4$/);
+  assert.match(feedB, /^Instagram_Video_[0-9a-f]{8}\.mp4$/);
+
+  const traversalSafe = createVideoDownloadFilename({
+    mediaType: "mp4",
+    pageTitle: "..\\..\\bad:name*?.mp4",
+    pageDomain: "www.instagram.com",
+    shortcode: "C8safe777",
+    url: "https://scontent.cdninstagram.com/v/t50/clip.mp4?oe=4",
+  });
+  assert.equal(traversalSafe.includes("/"), false);
+  assert.equal(traversalSafe.includes("\\"), false);
+  assert.equal(traversalSafe.endsWith(".mp4"), true);
+});
+
+test("recognizes Instagram /m367/ video and rejects /m78/ and audio-only efg/vencode_tag tracks", () => {
+  const m367VideoEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "xpv_progressive.instagram.c1.1080p_vp9",
+  })).toString("base64");
+  const m367Url = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/video.mp4?efg=${encodeURIComponent(m367VideoEfg)}&oh=sig&oe=6AF1457A`;
+  assert.equal(isInstagramAudioOnlyUrl(m367Url), false);
+  assert.equal(classifyMediaUrl(m367Url, "video/mp4")?.downloadable, true);
+
+  // /m78/ audio track without efg and /m78/ with generic "video" word in vencode_tag
+  const m78NoEfg = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio.mp4?oh=sig&oe=6AF1457A";
+  const m78VideoWordEfg = Buffer.from(JSON.stringify({ vencode_tag: "ig_video_dash_m78" })).toString("base64");
+  const m78VideoWord = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio.mp4?efg=${encodeURIComponent(m78VideoWordEfg)}&oh=sig`;
+  assert.equal(isInstagramAudioOnlyUrl(m78NoEfg), true);
+  assert.equal(classifyMediaUrl(m78NoEfg, "video/mp4"), null);
+  assert.equal(isInstagramAudioOnlyUrl(m78VideoWord), true);
+  assert.equal(classifyMediaUrl(m78VideoWord, "video/mp4"), null);
+
+  // Audio-only efg tags that previously bypassed strict delimiter regex (_audio1, audio_only, space-corrupted '+')
+  const audio1Efg = Buffer.from(JSON.stringify({ vencode_tag: "ig_dash_audio1_vbr" })).toString("base64");
+  const audioOnlyEfg = Buffer.from(JSON.stringify({ vencode_tag: "dash_audio_only_track" })).toString("base64");
+  const audio1Url = `https://scontent.cdninstagram.com/o1/v/t2/f2/m69/track.mp4?EFG=${audio1Efg.replace(/\+/g, " ")}&oh=sig`;
+  const audioOnlyUrl = `https://scontent.cdninstagram.com/o1/v/t2/f2/m69/track2.mp4?efg=${encodeURIComponent(audioOnlyEfg)}&oh=sig`;
+  assert.equal(isInstagramAudioOnlyUrl(audio1Url), true);
+  assert.equal(classifyMediaUrl(audio1Url, "video/mp4"), null);
+  assert.equal(isInstagramAudioOnlyUrl(audioOnlyUrl), true);
+  assert.equal(classifyMediaUrl(audioOnlyUrl, "video/mp4"), null);
+
+  // Valid progressive MP4 remains downloadable
+  const progressiveUrl = "https://scontent.cdninstagram.com/v/t50.2886-16/progressive_clip.mp4?oh=sig&oe=6AF1457A";
+  assert.equal(isInstagramAudioOnlyUrl(progressiveUrl), false);
+  assert.equal(classifyMediaUrl(progressiveUrl, "video/mp4")?.downloadable, true);
+});
+
+test("overlay never presents audio-only DASH track as MP4 and resists out-of-order audio/video arrivals", async () => {
+  const harness = await createContentScriptHarness();
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = "blob:https://www.instagram.com/reel-1920p";
+  video.src = video.currentSrc;
+  video.videoWidth = 1080;
+  video.videoHeight = 1920;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  const audioEfg = Buffer.from(JSON.stringify({ vencode_tag: "ig_dash_audio1_vbr" })).toString("base64");
+  const audioM78Url = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio.mp4?efg=${encodeURIComponent(audioEfg)}&oh=sig`;
+  const videoM367Efg = Buffer.from(JSON.stringify({ vencode_tag: "xpv_progressive.1080p_avc1" })).toString("base64");
+  const videoM367Url = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/video.mp4?efg=${encodeURIComponent(videoM367Efg)}&oh=sig`;
+
+  // Audio-only track arrives FIRST -> overlay must NOT be created for it.
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: audioM78Url,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 0);
+
+  // Valid /m367/ video track arrives SECOND -> attaches cleanly with video URL.
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: video.currentSrc, mediaUrl: videoM367Url },
+  });
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: videoM367Url,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".quality").value, videoM367Url);
+
+  // Another video's audio-only track arrives AFTER valid video -> MUST NOT replace valid video!
+  const otherAudioUrl = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/other_audio.mp4?oh=sig2";
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: otherAudioUrl,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".quality").value, videoM367Url);
+
+  // Clicking Download sends the exact /m367/ video URL, never an audio track.
+  const startButton = harness.hosts[0]._shadow.querySelector(".start");
+  await startButton.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  const downloadMsg = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").at(-1);
+  assert.equal(downloadMsg.url, videoM367Url);
+  assert.equal(downloadMsg.sourceId, `mp4:${videoM367Url}`);
+});
+
+test("Instagram MSE bridge correlates exact blob URLs to fetched MP4s and blocks preloaded wrong-video hijacks", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  // Build a minimal MAIN-world MSE + fetch environment wired to the same document event bus.
+  let nextBlobId = 1;
+  class MockSourceBuffer {
+    appendBuffer() {}
+  }
+  class MockMediaSource {
+    addSourceBuffer() {
+      return new MockSourceBuffer();
+    }
+  }
+  const makeMp4Chunk = (marker) => {
+    // 24-byte identical ftyp box + 64-byte unique moov box (realistic Instagram fMP4 init segment)
+    const buf = new Uint8Array(88);
+    buf.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x35], 0); // identical ftyp
+    buf.set([0, 0, 0, 64, 0x6d, 0x6f, 0x6f, 0x76], 24); // moov box
+    buf.fill(marker, 32, 88);
+    return buf;
+  };
+  const chunkA = makeMp4Chunk(0xAA);
+  const chunkB = makeMp4Chunk(0xBB);
+  const audioChunk = makeMp4Chunk(0xCC);
+  const urlA = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/reel_a.mp4?bytestart=0&byteend=63&oh=sigA";
+  const urlB = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/reel_b.mp4?bytestart=0&byteend=63&oh=sigB";
+  const audioUrl = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m78/audio_a.mp4?oh=sigAud";
+  const normalizedUrlA = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/reel_a.mp4?oh=sigA";
+  const normalizedUrlB = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/reel_b.mp4?oh=sigB";
+
+  const makeMockResponse = (url, bytes, contentType = "video/mp4") => {
+    const resp = {
+      ok: true,
+      url,
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? contentType : null) },
+      clone: () => makeMockResponse(url, bytes, contentType),
+      arrayBuffer: async () => bytes.slice().buffer,
+    };
+    return resp;
+  };
+
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+  const mainContext = {
+    location: { href: "https://www.instagram.com/reels/" },
+    URL: Object.assign(URL, {
+      createObjectURL: () => `blob:https://www.instagram.com/mse-blob-${nextBlobId++}`,
+    }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => {
+      if (url === urlA) return makeMockResponse(urlA, chunkA);
+      if (url === urlB) return makeMockResponse(urlB, chunkB);
+      return makeMockResponse(audioUrl, audioChunk, "audio/mp4");
+    },
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  // Two <video> elements: Video A is playing, Video B is paused/preloading.
+  const msA = new mainContext.MediaSource();
+  const blobA = mainContext.URL.createObjectURL(msA);
+  const sbVideoA = msA.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+  const sbAudioA = msA.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+
+  const msB = new mainContext.MediaSource();
+  const blobB = mainContext.URL.createObjectURL(msB);
+  const sbVideoB = msB.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+
+  const videoA = new harness.MockVideo({ paused: false });
+  videoA.currentSrc = blobA;
+  videoA.src = blobA;
+  const videoB = new harness.MockVideo({ paused: true });
+  videoB.currentSrc = blobB;
+  videoB.src = blobB;
+  harness.videos.push(videoA, videoB);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [videoA, videoB] }]);
+
+  // Instagram preloads Video B BEFORE Video A's bytes are appended, and webRequest confirms Video B first!
+  await mainContext.fetch(urlB);
+  await Promise.resolve();
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: normalizedUrlB,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  // CRITICAL: Because MSE bridge is active and blobA is NOT mapped to urlB, Video B MUST NOT hijack playing Video A!
+  assert.equal(harness.hosts.length, 0);
+
+  // Audio chunk appended to Video A's audio SourceBuffer must be ignored.
+  await mainContext.fetch(audioUrl);
+  await Promise.resolve();
+  sbAudioA.appendBuffer(audioChunk.slice());
+  assert.equal(harness.hosts.length, 0);
+
+  // Now Video A fetches and appends its own video chunk -> exact blobA -> urlA mapping!
+  await mainContext.fetch(urlA);
+  await Promise.resolve();
+  sbVideoA.appendBuffer(chunkA.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: normalizedUrlA,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".quality").value, normalizedUrlA);
+
+  // Now Video B appends its own video chunk -> exact blobB -> urlB mapping!
+  sbVideoB.appendBuffer(chunkB.slice());
+  assert.equal(harness.hosts.length, 2);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".quality").value, normalizedUrlA);
+  assert.equal(harness.hosts[1]._shadow.querySelector(".quality").value, normalizedUrlB);
+});
+
+test("6-video synthetic Instagram feed with identical ftyp headers and out-of-order preloads downloads exact Video 1, 3, and 5", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  let nextBlobId = 1;
+  class MockSourceBuffer {
+    appendBuffer() {}
+  }
+  class MockMediaSource {
+    addSourceBuffer() {
+      return new MockSourceBuffer();
+    }
+  }
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  // All 6 Instagram videos share the EXACT SAME 24-byte ftyp header ('iso5'/'dash'),
+  // differing only inside their moov/mdat content (realistic Instagram fMP4 behavior).
+  const sharedFtyp = [
+    0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70,
+    0x69, 0x73, 0x6f, 0x35, 0, 0, 0, 1,
+    0x69, 0x73, 0x6f, 0x35, 0x64, 0x61, 0x73, 0x68,
+  ];
+  const makeInitForVideo = (id) => {
+    const buf = new Uint8Array(96);
+    buf.set(sharedFtyp, 0);
+    buf.set([0, 0, 0, 72, 0x6d, 0x6f, 0x6f, 0x76], 24); // moov box (72 bytes)
+    buf.fill(id * 17, 32, 96);
+    return buf;
+  };
+  const makeCollidingInit = () => {
+    const buf = new Uint8Array(96);
+    buf.set(sharedFtyp, 0);
+    buf.set([0, 0, 0, 72, 0x6d, 0x6f, 0x6f, 0x76], 24);
+    buf.fill(0x55, 32, 96);
+    return buf;
+  };
+
+  const feedItems = [1, 2, 3, 4, 5, 6].map((n) => ({
+    n,
+    rawUrl: `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/feed_video_${n}.mp4?bytestart=0&byteend=95&oh=sig${n}`,
+    normalizedUrl: `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/feed_video_${n}.mp4?oh=sig${n}`,
+    initBytes: makeInitForVideo(n),
+  }));
+  const collidingA = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/collide_a.mp4?oh=c1";
+  const collidingB = "https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/collide_b.mp4?oh=c2";
+
+  const makeMockResponse = (url, bytes) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "video/mp4" : null) },
+    clone: () => makeMockResponse(url, bytes),
+    arrayBuffer: async () => bytes.slice().buffer,
+  });
+
+  const mainContext = {
+    location: { href: "https://www.instagram.com/" },
+    URL: Object.assign(URL, {
+      createObjectURL: () => `blob:https://www.instagram.com/feed-blob-${nextBlobId++}`,
+    }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => {
+      const found = feedItems.find((item) => item.rawUrl === url);
+      if (found) return makeMockResponse(url, found.initBytes);
+      return makeMockResponse(url, makeCollidingInit());
+    },
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  // Create 6 DOM <video> elements in feed order, with scrambled preload order [3, 5, 6, 1, 4, 2].
+  const players = feedItems.map((item) => {
+    const ms = new mainContext.MediaSource();
+    const blobUrl = mainContext.URL.createObjectURL(ms);
+    const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+    const video = new harness.MockVideo({ paused: item.n !== 1 });
+    video.currentSrc = blobUrl;
+    video.src = blobUrl;
+    harness.videos.push(video);
+    return { ...item, ms, blobUrl, sb, video };
+  });
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: players.map((p) => p.video) }]);
+
+  // Scrambled fetch + webRequest confirmation order (Video 3, 5, 6 preload BEFORE Video 1!).
+  const arrivalOrder = [2, 4, 5, 0, 3, 1]; // indices -> videos 3, 5, 6, 1, 4, 2
+  for (const idx of arrivalOrder) {
+    const p = players[idx];
+    await mainContext.fetch(p.rawUrl);
+    await Promise.resolve();
+    harness.runtimeListeners[0]({
+      type: "fluxnet:resource-confirmed",
+      url: p.normalizedUrl,
+      mediaType: "mp4",
+      mimeType: "video/mp4",
+      downloadable: true,
+    });
+  }
+  // Before any appendBuffer runs, ZERO overlays may be guessed!
+  assert.equal(harness.hosts.length, 0);
+
+  // Append each video's init bytes to its own SourceBuffer in out-of-order sequence.
+  const appendOrder = [0, 2, 4, 1, 3, 5]; // videos 1, 3, 5, 2, 4, 6
+  const hostByVideoNum = new Map();
+  for (const idx of appendOrder) {
+    const p = players[idx];
+    const before = harness.hosts.length;
+    p.sb.appendBuffer(p.initBytes.slice());
+    assert.equal(harness.hosts.length, before + 1);
+    hostByVideoNum.set(p.n, harness.hosts[harness.hosts.length - 1]);
+  }
+
+  // Click Download on Video 1, Video 3, and Video 5 -> each MUST send its own exact URL!
+  for (const targetNum of [1, 3, 5]) {
+    const host = hostByVideoNum.get(targetNum);
+    const expectedUrl = players[targetNum - 1].normalizedUrl;
+    const startBtn = host._shadow.querySelector(".start");
+    assert.equal(startBtn.disabled, false);
+    await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+    const msg = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").at(-1);
+    assert.equal(msg.url, expectedUrl);
+    assert.equal(msg.sourceId, `mp4:${expectedUrl}`);
+  }
+
+  // Collision poisoning fail-closed check: two different URLs with identical moov bytes must poison the key.
+  await mainContext.fetch(collidingA);
+  await mainContext.fetch(collidingB);
+  await Promise.resolve();
+  const msCollide = new mainContext.MediaSource();
+  const blobCollide = mainContext.URL.createObjectURL(msCollide);
+  const sbCollide = msCollide.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+  const videoCollide = new harness.MockVideo({ paused: false });
+  videoCollide.currentSrc = blobCollide;
+  videoCollide.src = blobCollide;
+  harness.videos.push(videoCollide);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [videoCollide] }]);
+  const hostsBeforeCollide = harness.hosts.length;
+  sbCollide.appendBuffer(makeCollidingInit());
+  assert.equal(harness.hosts.length, hostsBeforeCollide);
+});
+
+test("MediaSource reuse across posts invalidates stale mapping on SourceBuffer reset and updates overlay on newer generation", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  class MockSourceBuffer {
+    appendBuffer() {}
+    abort() {}
+    remove() {}
+  }
+  class MockMediaSource {
+    addSourceBuffer() {
+      return new MockSourceBuffer();
+    }
+  }
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+  const makeInit = (seed) => {
+    const buf = new Uint8Array(96);
+    buf.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x35], 0);
+    buf.set([0, 0, 0, 72, 0x6d, 0x6f, 0x6f, 0x76], 24);
+    buf.fill(seed, 32, 96);
+    return buf;
+  };
+  const init1 = makeInit(0x21);
+  const init2 = makeInit(0x42);
+  const url1 = "https://scontent.cdninstagram.com/v/t50.2886-16/post_one.mp4?oh=sig1";
+  const url2 = "https://scontent.cdninstagram.com/v/t50.2886-16/post_two.mp4?oh=sig2";
+
+  const makeMockResponse = (url, bytes) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "video/mp4" : null) },
+    clone: () => makeMockResponse(url, bytes),
+    arrayBuffer: async () => bytes.slice().buffer,
+  });
+
+  const mainContext = {
+    location: { href: "https://www.instagram.com/" },
+    URL: Object.assign(URL, {
+      createObjectURL: () => "blob:https://www.instagram.com/reused-ms-blob",
+      revokeObjectURL: () => {},
+    }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    TextDecoder,
+    atob,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => makeMockResponse(url, url === url1 ? init1 : init2),
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  const ms = new mainContext.MediaSource();
+  const sameBlobUrl = mainContext.URL.createObjectURL(ms);
+  const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = sameBlobUrl;
+  video.src = sameBlobUrl;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  // Post 1 loads into MediaSource.
+  await mainContext.fetch(url1);
+  await Promise.resolve();
+  sb.appendBuffer(init1.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: url1,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  const host = harness.hosts[0];
+  assert.equal(host._shadow.querySelector(".quality").value, url1);
+
+  // SourceBuffer.remove(0, Infinity) resets the MediaSource -> stale url1 MUST be invalidated immediately!
+  sb.remove(0, 60);
+  const startBtn = host._shadow.querySelector(".start");
+  assert.equal(startBtn.disabled, true);
+  const handoffsBeforeResetClick = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").length;
+  await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").length, handoffsBeforeResetClick);
+
+  // Post 2 loads into the SAME MediaSource & SAME blob URL (newer generation) -> overlay updates to url2!
+  await mainContext.fetch(url2);
+  await Promise.resolve();
+  sb.appendBuffer(init2.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: url2,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(host._shadow.querySelector(".quality").value, url2);
+  assert.equal(startBtn.disabled, false);
+
+  // Two clicks on Post 2 generate distinct handoffIds while downloading exact url2.
+  await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  const downloads = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download");
+  assert.equal(downloads.length, 2);
+  assert.equal(downloads[0].url, url2);
+  assert.equal(downloads[1].url, url2);
+  assert.ok(downloads[0].handoffId);
+  assert.ok(downloads[1].handoffId);
+  assert.notEqual(downloads[0].handoffId, downloads[1].handoffId);
+});
+
+test("rejects download when post shortcode drifts before clicking or when MSE mapping becomes ambiguous", async () => {
+  const harness = await createContentScriptHarness();
+  let currentShortcode = "C8PostAlpha";
+  const article = {
+    querySelectorAll: () => [{
+      href: `https://www.instagram.com/alice/reel/${currentShortcode}/`,
+      getAttribute: () => `/alice/reel/${currentShortcode}/`,
+    }],
+    querySelector: () => null,
+  };
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = "blob:https://www.instagram.com/shortcode-check-blob";
+  video.src = video.currentSrc;
+  video.closest = (selector) => (selector === "article" ? article : null);
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  const urlAlpha = "https://scontent.cdninstagram.com/v/t50.2886-16/alpha.mp4?oh=sigA";
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: video.currentSrc, mediaUrl: urlAlpha, generation: 1, trackKind: "muxed" },
+  });
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: urlAlpha,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  const host = harness.hosts[0];
+  const startBtn = host._shadow.querySelector(".start");
+  assert.equal(startBtn.disabled, false);
+
+  // Virtualized feed swaps the enclosing article's shortcode to PostBeta before click!
+  currentShortcode = "C8PostBeta";
+  await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").length, 0);
+  assert.equal(startBtn.disabled, true);
+  assert.match(host._shadow.querySelector(".status").textContent, /Instagram post changed/i);
+});
+
+test("rejects confirmed video-only DASH tracks without audio while keeping muxed MP4 downloadable", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  class MockSourceBuffer {
+    appendBuffer() {}
+  }
+  class MockMediaSource {
+    addSourceBuffer() {
+      return new MockSourceBuffer();
+    }
+  }
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  const dashVp9Efg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig-xpvds.clips.c2-C3.dash_vp9-basic-gen2-hfr_1080p",
+    xpv_asset_id: 999111222,
+  })).toString("base64");
+  const dashVideoOnlyUrl = `https://instagram.fdac5-2.fna.fbcdn.net/o1/v/t2/f2/m367/vp9_video.mp4?efg=${encodeURIComponent(dashVp9Efg)}&oh=sigV`;
+  const initBuf = new Uint8Array(96);
+  initBuf.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x35], 0);
+  initBuf.set([0, 0, 0, 72, 0x6d, 0x6f, 0x6f, 0x76], 24);
+  initBuf.fill(0x77, 32, 96);
+
+  const makeMockResponse = (url, bytes) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "video/mp4" : null) },
+    clone: () => makeMockResponse(url, bytes),
+    arrayBuffer: async () => bytes.slice().buffer,
+  });
+
+  let blobSeq = 0;
+  let nextFetchBytes = initBuf;
+  const mainContext = {
+    location: { href: "https://www.instagram.com/reels/" },
+    URL: Object.assign(URL, {
+      createObjectURL: () => `blob:https://www.instagram.com/split-or-muxed-${++blobSeq}`,
+    }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    TextDecoder,
+    atob,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => makeMockResponse(url, nextFetchBytes),
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  // MediaSource has BOTH video/mp4 (vp09) AND separate audio/mp4 SourceBuffers -> split DASH!
+  const ms = new mainContext.MediaSource();
+  const blobUrl = mainContext.URL.createObjectURL(ms);
+  const sbVideo = ms.addSourceBuffer('video/mp4; codecs="vp09.00.31.08"');
+  ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = blobUrl;
+  video.src = blobUrl;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  await mainContext.fetch(dashVideoOnlyUrl);
+  await Promise.resolve();
+  sbVideo.appendBuffer(initBuf.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: dashVideoOnlyUrl,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+
+  // Part 13: Video-only DASH overlay populates website-video (yt-dlp + FFmpeg merge) AND video-only fallback
+  // (never empty dropdowns) and enables Download with a clear video-only DASH status message.
+  assert.equal(harness.hosts.length, 1);
+  const host = harness.hosts[0];
+  const startBtn = host._shadow.querySelector(".start");
+  const formatSelect = host._shadow.querySelector(".format");
+  const qualitySelect = host._shadow.querySelector(".quality");
+  assert.equal(startBtn.disabled, false);
+  assert.ok(formatSelect.children.length >= 1, "format dropdown must never be empty");
+  assert.ok(qualitySelect.children.length >= 1, "available source dropdown must never be empty");
+  assert.ok(
+    formatSelect.value === "website-video" || formatSelect.value === "video-only",
+    `expected website-video or video-only format, got ${formatSelect.value}`,
+  );
+  assert.match(host._shadow.querySelector(".status").textContent, /Video-only DASH detected in browser/i);
+
+  // Meanwhile, a progressive muxed MP4 on a second MediaSource (single muxed video+audio SourceBuffer) stays downloadable.
+  const muxedEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "xpv_progressive.instagram.c1.1080p_avc1",
+    xpv_asset_id: 999333444,
+  })).toString("base64");
+  const muxedMp4Url = `https://instagram.fdac5-2.fna.fbcdn.net/o1/v/t2/f2/m367/muxed_video.mp4?efg=${encodeURIComponent(muxedEfg)}&oh=sigM`;
+  const muxedBuf = new Uint8Array(96);
+  muxedBuf.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d], 0);
+  muxedBuf.set([0, 0, 0, 72, 0x6d, 0x6f, 0x6f, 0x76], 24);
+  muxedBuf.fill(0x88, 32, 96);
+  nextFetchBytes = muxedBuf;
+  const msMuxed = new mainContext.MediaSource();
+  const muxedBlobUrl = mainContext.URL.createObjectURL(msMuxed);
+  const sbMuxed = msMuxed.addSourceBuffer('video/mp4; codecs="avc1.64001f, mp4a.40.2"');
+  const muxedVideo = new harness.MockVideo({ paused: false });
+  muxedVideo.currentSrc = muxedBlobUrl;
+  muxedVideo.src = muxedBlobUrl;
+  harness.videos.push(muxedVideo);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [muxedVideo] }]);
+  await mainContext.fetch(muxedMp4Url);
+  await Promise.resolve();
+  sbMuxed.appendBuffer(muxedBuf.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: muxedMp4Url,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 2);
+  assert.equal(harness.hosts[1]._shadow.querySelector(".start").disabled, false);
+});
+
+test("playback methods pass through safely even when MSE instrumentation encounters internal errors", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const nativeCalls = [];
+
+  class MockSourceBuffer {
+    appendBuffer(data) {
+      nativeCalls.push(["appendBuffer", data.byteLength]);
+      return "append-ok";
+    }
+    abort() {
+      nativeCalls.push(["abort"]);
+      return "abort-ok";
+    }
+    remove(start, end) {
+      nativeCalls.push(["remove", start, end]);
+      return "remove-ok";
+    }
+  }
+  class MockMediaSource {
+    addSourceBuffer(mime) {
+      nativeCalls.push(["addSourceBuffer", mime]);
+      return new MockSourceBuffer();
+    }
+  }
+
+  // Hostile document whose dispatchEvent always throws to simulate instrumentation failure.
+  const throwingDocument = {
+    documentElement: null,
+    addEventListener() {},
+    dispatchEvent() {
+      throw new Error("Simulated DOM event failure");
+    },
+  };
+  const brokenContext = {
+    location: { href: "https://www.instagram.com/" },
+    URL: Object.assign(function BrokenURL() { throw new Error("Simulated URL parser failure"); }, {
+      createObjectURL: () => {
+        nativeCalls.push(["createObjectURL"]);
+        return "blob:https://www.instagram.com/safe-passthrough";
+      },
+      revokeObjectURL: (u) => {
+        nativeCalls.push(["revokeObjectURL", u]);
+      },
+    }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: class { constructor() { throw new Error("CustomEvent failure"); } },
+    document: throwingDocument,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => {
+      nativeCalls.push(["fetch", url]);
+      return { ok: true, status: 200 };
+    },
+  };
+
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(brokenContext));
+
+  const ms = new brokenContext.MediaSource();
+  const blobUrl = brokenContext.URL.createObjectURL(ms);
+  assert.equal(blobUrl, "blob:https://www.instagram.com/safe-passthrough");
+  const sb = ms.addSourceBuffer('video/mp4; codecs="avc1"');
+  assert.equal(sb.appendBuffer(new Uint8Array(64)), "append-ok");
+  assert.equal(sb.abort(), "abort-ok");
+  assert.equal(sb.remove(0, 10), "remove-ok");
+  brokenContext.URL.revokeObjectURL(blobUrl);
+  const resp = await brokenContext.fetch("https://scontent.cdninstagram.com/v/t50/clip.mp4");
+  assert.equal(resp.ok, true);
+  assert.equal(nativeCalls.length, 7);
+});
+
+function buildMp4Atom(type, payloadBytes) {
+  const payload = payloadBytes instanceof Uint8Array ? payloadBytes : new Uint8Array(payloadBytes);
+  const total = 8 + payload.byteLength;
+  const out = new Uint8Array(total);
+  out[0] = (total >>> 24) & 0xff;
+  out[1] = (total >>> 16) & 0xff;
+  out[2] = (total >>> 8) & 0xff;
+  out[3] = total & 0xff;
+  for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+  out.set(payload, 8);
+  return out;
+}
+
+function concatBytes(...arrays) {
+  const total = arrays.reduce((sum, a) => sum + a.byteLength, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const a of arrays) {
+    out.set(a, pos);
+    pos += a.byteLength;
+  }
+  return out;
+}
+
+// Builds a spec-compliant ISO BMFF initialization segment (ftyp + moov/trak/mdia/hdlr)
+// with exact handler_type boxes ('vide' and/or 'soun') and a unique content seed.
+function buildIsoBmffInitSegment(handlerTypes, seedByte = 0x11) {
+  const ftyp = buildMp4Atom("ftyp", [
+    0x69, 0x73, 0x6f, 0x35, 0, 0, 0, 1,
+    0x69, 0x73, 0x6f, 0x35, 0x64, 0x61, 0x73, 0x68,
+  ]);
+  const traks = handlerTypes.map((handler, idx) => {
+    // FullBox hdlr: version/flags (4B) + pre_defined (4B) + handler_type (4B) + reserved/name (16B)
+    const hdlrBody = new Uint8Array(28);
+    for (let i = 0; i < 4; i += 1) {
+      hdlrBody[8 + i] = handler.charCodeAt(i);
+    }
+    hdlrBody.fill((seedByte + idx * 13) & 0xff, 12, 28);
+    const hdlr = buildMp4Atom("hdlr", hdlrBody);
+    const mdhdBody = new Uint8Array(24).fill((seedByte + idx * 7) & 0xff);
+    const mdia = buildMp4Atom("mdia", concatBytes(buildMp4Atom("mdhd", mdhdBody), hdlr));
+    return buildMp4Atom("trak", mdia);
+  });
+  const mvhd = buildMp4Atom("mvhd", new Uint8Array(32).fill(seedByte));
+  const moov = buildMp4Atom("moov", concatBytes(mvhd, ...traks));
+  return concatBytes(ftyp, moov);
+}
+
+test("MP4 moov/trak/mdia/hdlr ground-truth distinguishes muxed, video-only, and audio-only streams", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  class MockSourceBuffer {
+    appendBuffer() {}
+  }
+  class MockMediaSource {
+    constructor() {
+      this.sourceBuffers = [];
+    }
+    addSourceBuffer() {
+      const sb = new MockSourceBuffer();
+      this.sourceBuffers.push(sb);
+      return sb;
+    }
+  }
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  // 1. Muxed init ('vide' + 'soun') with a misleading dash_vp9 efg AND separate audio SourceBuffer -> hdlr proves MUXED!
+  const misleadingDashEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig-xpvds.clips.c2-C3.dash_vp9-basic-gen2-hfr_1080p",
+    xpv_asset_id: 700001,
+  })).toString("base64");
+  const muxedUrl = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/hdlr_muxed.mp4?efg=${encodeURIComponent(misleadingDashEfg)}&oh=s1`;
+  const muxedInit = buildIsoBmffInitSegment(["vide", "soun"], 0x31);
+
+  // 2. Video-only init ('vide' only) WITHOUT any efg or audio SourceBuffer -> hdlr proves VIDEO-ONLY!
+  const bareVideoOnlyUrl = "https://scontent.cdninstagram.com/v/t50.2886-16/hdlr_vide_only.mp4?oh=s2";
+  const videoOnlyInit = buildIsoBmffInitSegment(["vide"], 0x52);
+
+  // 3. Audio-only init ('soun' only) on a /m69/ .mp4 path WITHOUT /m78/ or audio efg -> hdlr proves AUDIO-ONLY!
+  const disguisedAudioUrl = "https://scontent.cdninstagram.com/o1/v/t2/f2/m69/hdlr_soun_only.mp4?oh=s3";
+  const audioOnlyInit = buildIsoBmffInitSegment(["soun"], 0x73);
+
+  const bytesByUrl = new Map([
+    [muxedUrl, muxedInit],
+    [bareVideoOnlyUrl, videoOnlyInit],
+    [disguisedAudioUrl, audioOnlyInit],
+  ]);
+  const makeMockResponse = (url, bytes) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "video/mp4" : null) },
+    clone: () => makeMockResponse(url, bytes),
+    arrayBuffer: async () => bytes.slice().buffer,
+  });
+
+  let blobCounter = 0;
+  const mainContext = {
+    location: { href: "https://www.instagram.com/reels/" },
+    URL: Object.assign(URL, {
+      createObjectURL: () => `blob:https://www.instagram.com/hdlr-blob-${++blobCounter}`,
+    }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    TextDecoder,
+    atob,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => makeMockResponse(url, bytesByUrl.get(url)),
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  // Case 1: Disguised audio-only ('soun') must NEVER create an overlay or mapping even if appended to a video SourceBuffer.
+  const msAudio = new mainContext.MediaSource();
+  const blobAudio = mainContext.URL.createObjectURL(msAudio);
+  const sbDisguised = msAudio.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+  const vidAudio = new harness.MockVideo({ paused: false });
+  vidAudio.currentSrc = blobAudio;
+  vidAudio.src = blobAudio;
+  harness.videos.push(vidAudio);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [vidAudio] }]);
+  await mainContext.fetch(disguisedAudioUrl);
+  await Promise.resolve();
+  sbDisguised.appendBuffer(audioOnlyInit.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: disguisedAudioUrl,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 0);
+
+  // Case 2: Ground-truth muxed ('vide' + 'soun') stays downloadable despite dash_vp9 tag + audio SourceBuffer!
+  const msMuxed = new mainContext.MediaSource();
+  const blobMuxed = mainContext.URL.createObjectURL(msMuxed);
+  const sbMuxed = msMuxed.addSourceBuffer('video/mp4; codecs="vp09.00.31.08"');
+  msMuxed.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  const vidMuxed = new harness.MockVideo({ paused: false });
+  vidMuxed.currentSrc = blobMuxed;
+  vidMuxed.src = blobMuxed;
+  harness.videos.push(vidMuxed);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [vidMuxed] }]);
+  await mainContext.fetch(muxedUrl);
+  await Promise.resolve();
+  sbMuxed.appendBuffer(muxedInit.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: muxedUrl,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".start").disabled, false);
+
+  // Case 3: Ground-truth video-only ('vide' without 'soun') is rejected even without efg or separate audio buffer!
+  const msVidOnly = new mainContext.MediaSource();
+  const blobVidOnly = mainContext.URL.createObjectURL(msVidOnly);
+  const sbVidOnly = msVidOnly.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+  const vidOnlyEl = new harness.MockVideo({ paused: false });
+  vidOnlyEl.currentSrc = blobVidOnly;
+  vidOnlyEl.src = blobVidOnly;
+  harness.videos.push(vidOnlyEl);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [vidOnlyEl] }]);
+  await mainContext.fetch(bareVideoOnlyUrl);
+  await Promise.resolve();
+  sbVidOnly.appendBuffer(videoOnlyInit.slice());
+  assert.equal(harness.hosts.length, 2);
+  assert.equal(harness.hosts[1]._shadow.querySelector(".start").disabled, true);
+  assert.match(harness.hosts[1]._shadow.querySelector(".status").textContent, /video-only DASH stream without audio/i);
+  assert.equal(
+    harness.sentMessages.some((m) => m.type === "fluxnet:media-video-only" && m.url === bareVideoOnlyUrl),
+    true,
+  );
+});
+
+test("MediaSource audio-buffer state resets cleanly on removeSourceBuffer and generation reuse", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  class MockSourceBuffer {
+    appendBuffer() {}
+    remove() {}
+  }
+  class MockMediaSource {
+    constructor() {
+      this.sourceBuffers = [];
+    }
+    addSourceBuffer() {
+      const sb = new MockSourceBuffer();
+      this.sourceBuffers.push(sb);
+      return sb;
+    }
+    removeSourceBuffer(sb) {
+      const idx = this.sourceBuffers.indexOf(sb);
+      if (idx >= 0) this.sourceBuffers.splice(idx, 1);
+    }
+  }
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  // Synthetic non-hdlr fragments to test fallback audio-buffer state specifically.
+  const makeFragment = (seed) => {
+    const moof = buildMp4Atom("moof", new Uint8Array(32).fill(seed));
+    const mdat = buildMp4Atom("mdat", new Uint8Array(32).fill(seed ^ 0x5a));
+    return concatBytes(moof, mdat);
+  };
+  const dashEfg1 = Buffer.from(JSON.stringify({ vencode_tag: "ig.dash_vp9_1080p", xpv_asset_id: 81001 })).toString("base64");
+  const dashEfg2 = Buffer.from(JSON.stringify({ vencode_tag: "ig.dash_avc1_720p", xpv_asset_id: 81002 })).toString("base64");
+  const url1 = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/p1.mp4?efg=${encodeURIComponent(dashEfg1)}&oh=1`;
+  const url2 = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/p2.mp4?efg=${encodeURIComponent(dashEfg2)}&oh=2`;
+  const frag1 = makeFragment(0x14);
+  const frag2 = makeFragment(0x28);
+
+  const makeMockResponse = (url, bytes) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "video/mp4" : null) },
+    clone: () => makeMockResponse(url, bytes),
+    arrayBuffer: async () => bytes.slice().buffer,
+  });
+
+  const mainContext = {
+    location: { href: "https://www.instagram.com/reels/" },
+    URL: Object.assign(URL, { createObjectURL: () => "blob:https://www.instagram.com/pooled-audio-reset" }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    TextDecoder,
+    atob,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => makeMockResponse(url, url === url1 ? frag1 : frag2),
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  const ms = new mainContext.MediaSource();
+  const blobUrl = mainContext.URL.createObjectURL(ms);
+  const sbVideo = ms.addSourceBuffer('video/mp4; codecs="vp09.00.31.08"');
+  const sbAudio = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = blobUrl;
+  video.src = blobUrl;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  // Post 1 has active separate audio buffer -> classified video-only.
+  await mainContext.fetch(url1);
+  await Promise.resolve();
+  sbVideo.appendBuffer(frag1.slice());
+  assert.equal(harness.hosts.length, 1);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".start").disabled, true);
+
+  // Remove audio SourceBuffer and reset video SourceBuffer for Post 2 -> hasAudioBuffer MUST reset to false!
+  ms.removeSourceBuffer(sbAudio);
+  sbVideo.remove(0, 30);
+  await mainContext.fetch(url2);
+  await Promise.resolve();
+  sbVideo.appendBuffer(frag2.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: url2,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts[0]._shadow.querySelector(".start").disabled, false);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".quality").value, url2);
+});
+
+test("same-Reel loop and ABR quality switch recover cleanly after SourceBuffer reset while keeping ambiguous appends fail-closed", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  class MockSourceBuffer {
+    appendBuffer() {}
+    abort() {}
+    remove() {}
+  }
+  class MockMediaSource {
+    addSourceBuffer() {
+      return new MockSourceBuffer();
+    }
+  }
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  const efg540 = Buffer.from(JSON.stringify({ vencode_tag: "xpv_progressive.540p", xpv_asset_id: 555777 })).toString("base64");
+  const efg1080 = Buffer.from(JSON.stringify({ vencode_tag: "xpv_progressive.1080p", xpv_asset_id: 555777 })).toString("base64");
+  const url540 = `https://scontent.cdninstagram.com/v/t50.2886-16/reel_540.mp4?efg=${encodeURIComponent(efg540)}&oh=s540`;
+  const url1080 = `https://scontent.cdninstagram.com/v/t50.2886-16/reel_1080.mp4?efg=${encodeURIComponent(efg1080)}&oh=s1080`;
+  const init540 = buildIsoBmffInitSegment(["vide", "soun"], 0x41);
+  const init1080 = buildIsoBmffInitSegment(["vide", "soun"], 0x62);
+  const unindexedSeg = concatBytes(buildMp4Atom("moof", new Uint8Array(32).fill(0x99)), buildMp4Atom("mdat", new Uint8Array(32).fill(0x88)));
+
+  const makeMockResponse = (url, bytes) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "video/mp4" : null) },
+    clone: () => makeMockResponse(url, bytes),
+    arrayBuffer: async () => bytes.slice().buffer,
+  });
+
+  const mainContext = {
+    location: { href: "https://www.instagram.com/reels/" },
+    URL: Object.assign(URL, { createObjectURL: () => "blob:https://www.instagram.com/loop-abr-blob" }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    TextDecoder,
+    atob,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => makeMockResponse(url, url === url540 ? init540 : init1080),
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  const ms = new mainContext.MediaSource();
+  const blobUrl = mainContext.URL.createObjectURL(ms);
+  const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f, mp4a.40.2"');
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = blobUrl;
+  video.src = blobUrl;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  // Initial 540p playback attaches cleanly.
+  await mainContext.fetch(url540);
+  await Promise.resolve();
+  sb.appendBuffer(init540.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: url540,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  const host = harness.hosts[0];
+  const startBtn = host._shadow.querySelector(".start");
+  assert.equal(startBtn.disabled, false);
+
+  // Reel loops: SourceBuffer.remove(0, 5) resets mapping -> immediately disabled until reverified.
+  sb.remove(0, 5);
+  assert.equal(startBtn.disabled, true);
+  assert.match(host._shadow.querySelector(".status").textContent, /Video stream reset/i);
+
+  // Unindexed segment append MUST stay fail-closed (never guess stale url540).
+  sb.appendBuffer(unindexedSeg);
+  assert.equal(startBtn.disabled, true);
+
+  // Same Reel re-appends verified 540p segment on loop -> recovers cleanly and clears reset message!
+  sb.appendBuffer(init540.slice());
+  assert.equal(startBtn.disabled, false);
+  assert.doesNotMatch(host._shadow.querySelector(".status").textContent, /Video stream reset/i);
+
+  // ABR switch on the same Reel (540p -> 1080p, same xpv_asset_id) after abort() -> updates to url1080!
+  sb.abort();
+  assert.equal(startBtn.disabled, true);
+  await mainContext.fetch(url1080);
+  await Promise.resolve();
+  sb.appendBuffer(init1080.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: url1080,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(startBtn.disabled, false);
+  assert.equal(host._shadow.querySelector(".quality").value, url1080);
+});
+
+test("passive progressive video_versions discovery resolves exact Reel assets, recovers delayed overlays, and never falls back across Reels", async () => {
+  const bridgeSource = await readFile(new URL("../instagram-mse-bridge.js", import.meta.url), "utf8");
+  const harness = await createContentScriptHarness();
+
+  class MockSourceBuffer {
+    appendBuffer() {}
+  }
+  class MockMediaSource {
+    addSourceBuffer() {
+      return new MockSourceBuffer();
+    }
+  }
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  const makeDashUrl = (name, assetId) => {
+    const efg = Buffer.from(JSON.stringify({
+      vencode_tag: "ig-xpvds.clips.c2-C3.dash_vp9-basic-gen2-hfr_1080p",
+      xpv_asset_id: assetId,
+    })).toString("base64");
+    return `https://instagram.fdac5-2.fna.fbcdn.net/o1/v/t2/f2/m367/${name}_dash.mp4?efg=${encodeURIComponent(efg)}&oh=d_${assetId}`;
+  };
+  const makeProgUrl = (name, assetId) => {
+    const efg = Buffer.from(JSON.stringify({
+      vencode_tag: "xpv_progressive.instagram.c1.720p_avc1",
+      xpv_asset_id: assetId,
+    })).toString("base64");
+    return `https://scontent.cdninstagram.com/v/t50.2886-16/${name}_prog.mp4?efg=${encodeURIComponent(efg)}&oh=p_${assetId}`;
+  };
+
+  // Three Reels: all three play video-only ('vide' hdlr) MSE DASH streams in the browser.
+  // Reel A has SSR JSON progressive video_versions; Reel B has NO progressive version;
+  // Reel C receives its progressive video_versions via delayed /graphql/query fetch AFTER video-only overlay rendered!
+  const dashUrlA = makeDashUrl("reelA", 910001);
+  const progUrlA = makeProgUrl("reelA", 910001);
+  const dashUrlB = makeDashUrl("reelB", 910002);
+  const dashUrlC = makeDashUrl("reelC", 910003);
+  const progUrlC = makeProgUrl("reelC", 910003);
+
+  const dashInitA = buildIsoBmffInitSegment(["vide"], 0x19);
+  const dashInitB = buildIsoBmffInitSegment(["vide"], 0x29);
+  const dashInitC = buildIsoBmffInitSegment(["vide"], 0x39);
+
+  const ssrScriptNode = {
+    tagName: "SCRIPT",
+    getAttribute: (attr) => (attr === "type" ? "application/json" : null),
+    textContent: JSON.stringify({
+      require: [[
+        "ScheduledServerJS",
+        "handle",
+        null,
+        [{
+          xdt_api__v1__clips__home__connection_v2: {
+            edges: [{
+              node: {
+                media: {
+                  code: "C8ReelAAA",
+                  video_versions: [
+                    { width: 720, height: 1280, url: `${progUrlA}&bytestart=0&byteend=999` },
+                    { width: 540, height: 960, url: makeProgUrl("reelA_low", 910001) },
+                  ],
+                },
+              },
+            }],
+          },
+        }],
+      ]],
+    }),
+  };
+
+  const origQuerySelectorAll = harness.document.querySelectorAll;
+  harness.document.querySelectorAll = (selector) => {
+    if (selector === 'script[type="application/json"]') return [ssrScriptNode];
+    return origQuerySelectorAll(selector);
+  };
+
+  const makeMediaResp = (url, bytes) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "video/mp4" : null) },
+    clone: () => makeMediaResp(url, bytes),
+    arrayBuffer: async () => bytes.slice().buffer,
+  });
+  const makeJsonResp = (url, obj) => ({
+    ok: true,
+    url,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json" : null) },
+    clone: () => makeJsonResp(url, obj),
+    text: async () => `for (;;);${JSON.stringify(obj)}`,
+  });
+
+  let blobIdx = 0;
+  const mainContext = {
+    location: { href: "https://www.instagram.com/reels/" },
+    URL: Object.assign(URL, {
+      createObjectURL: () => `blob:https://www.instagram.com/reel-prog-${++blobIdx}`,
+    }),
+    MediaSource: MockMediaSource,
+    SourceBuffer: MockSourceBuffer,
+    CustomEvent: MockCustomEvent,
+    TextDecoder,
+    atob,
+    document: harness.document,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: async (url) => {
+      if (url === dashUrlA) return makeMediaResp(url, dashInitA);
+      if (url === dashUrlB) return makeMediaResp(url, dashInitB);
+      if (url === dashUrlC) return makeMediaResp(url, dashInitC);
+      if (String(url).includes("/graphql/query")) {
+        return makeJsonResp(url, {
+          data: {
+            xdt_shortcode_media: {
+              code: "C8ReelCCC",
+              video_dash_manifest: `<MPD><Period><AdaptationSet><Representation><BaseURL>${dashUrlC.replace(/&/g, "&amp;")}</BaseURL></Representation></AdaptationSet></Period></MPD>`,
+              video_versions: [{ width: 720, height: 1280, url: progUrlC }],
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  };
+  new Script(bridgeSource, { filename: "instagram-mse-bridge.js" }).runInContext(createContext(mainContext));
+
+  const setupReelPlayer = (shortcode) => {
+    const ms = new mainContext.MediaSource();
+    const blobUrl = mainContext.URL.createObjectURL(ms);
+    const sbVid = ms.addSourceBuffer('video/mp4; codecs="vp09.00.31.08"');
+    ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.5"');
+    const article = {
+      querySelectorAll: (sel) => (sel === "video" ? [vid] : [{
+        href: `https://www.instagram.com/reel/${shortcode}/`,
+        getAttribute: () => `/reel/${shortcode}/`,
+      }]),
+      querySelector: () => null,
+    };
+    const vid = new harness.MockVideo({ paused: false });
+    vid.currentSrc = blobUrl;
+    vid.src = blobUrl;
+    vid.videoWidth = 1080;
+    vid.videoHeight = 1920;
+    vid.closest = (sel) => (sel === "article" ? article : null);
+    harness.videos.push(vid);
+    return { ms, blobUrl, sbVid, vid };
+  };
+
+  const reelA = setupReelPlayer("C8ReelAAA");
+  const reelB = setupReelPlayer("C8ReelBBB");
+  const reelC = setupReelPlayer("C8ReelCCC");
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [reelA.vid, reelB.vid, reelC.vid] }]);
+
+  // 1. Reel A appends video-only DASH -> SSR video_versions resolves exact progUrlA (720x1280, bytestart stripped)!
+  await mainContext.fetch(dashUrlA);
+  await Promise.resolve();
+  reelA.sbVid.appendBuffer(dashInitA.slice());
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: progUrlA,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+
+  // 2. Reel B appends video-only DASH -> NO video_versions for 910002 -> MUST fail closed (never borrow Reel A or C)!
+  await mainContext.fetch(dashUrlB);
+  await Promise.resolve();
+  reelB.sbVid.appendBuffer(dashInitB.slice());
+
+  // 3. Reel C appends video-only DASH BEFORE its GraphQL JSON arrives -> starts as video-only unavailable...
+  await mainContext.fetch(dashUrlC);
+  await Promise.resolve();
+  reelC.sbVid.appendBuffer(dashInitC.slice());
+  assert.equal(harness.hosts.length, 3);
+  const [hostA, hostB, hostC] = harness.hosts;
+  assert.equal(hostA._shadow.querySelector(".start").disabled, false);
+  assert.equal(hostA._shadow.querySelector(".quality").value, progUrlA);
+  assert.match(hostA._shadow.querySelector(".quality").children[0].textContent, /1280p \(720 × 1280\)/);
+  assert.equal(hostB._shadow.querySelector(".start").disabled, true);
+  assert.match(hostB._shadow.querySelector(".status").textContent, /video-only DASH stream without audio/i);
+  assert.equal(hostC._shadow.querySelector(".start").disabled, true);
+
+  // ...Now Reel C's /graphql/query JSON response arrives -> hostC recovers from video-only to verified progUrlC!
+  await mainContext.fetch("https://www.instagram.com/graphql/query");
+  await Promise.resolve();
+  await Promise.resolve();
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: progUrlC,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(hostC._shadow.querySelector(".start").disabled, false);
+  assert.equal(hostC._shadow.querySelector(".quality").value, progUrlC);
+  assert.doesNotMatch(hostC._shadow.querySelector(".status").textContent, /video-only DASH/i);
+  // Reel B STILL remains fail-closed!
+  assert.equal(hostB._shadow.querySelector(".start").disabled, true);
+
+  // Clicking Download on Reel A and Reel C dispatches each Reel's exact progressive URL and shortcode.
+  await hostA._shadow.querySelector(".start").listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  await hostC._shadow.querySelector(".start").listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  const handoffs = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download");
+  assert.equal(handoffs.length, 2);
+  assert.equal(handoffs[0].url, progUrlA);
+  assert.equal(handoffs[0].shortcode, "C8ReelAAA");
+  assert.equal(handoffs[1].url, progUrlC);
+  assert.equal(handoffs[1].shortcode, "C8ReelCCC");
+});
+
+test("sameMediaResourceUrl preserves xpv_asset_id identity and rejects distinct assets sharing a generic CDN path", async () => {
+  const harness = await createContentScriptHarness();
+  const videoA = new harness.MockVideo({ paused: false });
+  videoA.currentSrc = "blob:https://www.instagram.com/asset-id-check-a";
+  videoA.src = videoA.currentSrc;
+  harness.videos.push(videoA);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [videoA] }]);
+
+  const efgAsset1 = Buffer.from(JSON.stringify({ vencode_tag: "xpv_progressive.720p", xpv_asset_id: 1110001 })).toString("base64");
+  const efgAsset2 = Buffer.from(JSON.stringify({ vencode_tag: "xpv_progressive.720p", xpv_asset_id: 2220002 })).toString("base64");
+  // Identical CDN origin + pathname, differing ONLY in efg.xpv_asset_id!
+  const sharedPathAsset1 = `https://scontent.cdninstagram.com/v/t50.2886-16/shared_endpoint.mp4?efg=${encodeURIComponent(efgAsset1)}&oh=sig1`;
+  const sharedPathAsset2 = `https://scontent.cdninstagram.com/v/t50.2886-16/shared_endpoint.mp4?efg=${encodeURIComponent(efgAsset2)}&oh=sig2`;
+
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: videoA.currentSrc, mediaUrl: sharedPathAsset1, generation: 1, trackKind: "muxed" },
+  });
+  // Confirming asset 2 at the same pathname MUST NOT bind to videoA (which is mapped to asset 1)!
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: sharedPathAsset2,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 0);
+
+  // Confirming asset 1 (even with rotated oh signature) binds cleanly!
+  const rotatedSigAsset1 = `https://scontent.cdninstagram.com/v/t50.2886-16/shared_endpoint.mp4?efg=${encodeURIComponent(efgAsset1)}&oh=sig1_rotated`;
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: rotatedSigAsset1,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+  assert.equal(harness.hosts.length, 1);
+  assert.equal(harness.hosts[0]._shadow.querySelector(".quality").value, rotatedSigAsset1);
+});
+
+test("video-only resources stay non-downloadable across detectedResources, deduplicateResources, and validation", () => {
+  const explicitVideoOnlyEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig_dash_vp9_video_only_1080p",
+    is_video_only: true,
+    xpv_asset_id: 444555666,
+  })).toString("base64");
+  const explicitVideoOnlyUrl = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/explicit_vo.mp4?efg=${encodeURIComponent(explicitVideoOnlyEfg)}&oh=vo1`;
+
+  const runtimeDashEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "ig-xpvds.clips.c2-C3.dash_vp9-basic-gen2-hfr_1080p",
+    xpv_asset_id: 444555777,
+  })).toString("base64");
+  const runtimeDashVideoOnlyUrl = `https://instagram.fdac5-1.fna.fbcdn.net/o1/v/t2/f2/m367/runtime_vo.mp4?efg=${encodeURIComponent(runtimeDashEfg)}&oh=vo2`;
+
+  const progMuxedEfg = Buffer.from(JSON.stringify({
+    vencode_tag: "xpv_progressive.instagram.720p_avc1",
+    xpv_asset_id: 444555777,
+  })).toString("base64");
+  const progMuxedUrl = `https://scontent.cdninstagram.com/v/t50.2886-16/runtime_prog.mp4?efg=${encodeURIComponent(progMuxedEfg)}&oh=pm1`;
+
+  // 1. Explicit video-only URL is never classified as downloadable MP4.
+  assert.equal(isInstagramVideoOnlyUrl(explicitVideoOnlyUrl), true);
+  assert.equal(classifyMediaUrl(explicitVideoOnlyUrl, "video/mp4", false), null);
+  assert.deepEqual(classifyMediaUrl(explicitVideoOnlyUrl, "video/mp4", true), {
+    url: explicitVideoOnlyUrl,
+    mediaType: "unsupported-video",
+    downloadable: false,
+    videoOnly: true,
+  });
+
+  // 2. Storage/popup deduplicateResources preserves videoOnly: true & downloadable: false even if merged with an earlier webRequest entry!
+  const deduped = deduplicateResources([
+    {
+      url: runtimeDashVideoOnlyUrl,
+      mediaType: "unsupported-video",
+      mimeType: "video/mp4",
+      pageTitle: "Instagram Reel",
+      pageDomain: "www.instagram.com",
+      downloadable: false,
+      videoOnly: true,
+    },
+    {
+      url: runtimeDashVideoOnlyUrl,
+      mediaType: "mp4",
+      mimeType: "video/mp4",
+      pageTitle: "Instagram Reel",
+      pageDomain: "www.instagram.com",
+      downloadable: true,
+    },
+    {
+      url: progMuxedUrl,
+      mediaType: "mp4",
+      mimeType: "video/mp4",
+      pageTitle: "Instagram Reel",
+      pageDomain: "www.instagram.com",
+      downloadable: true,
+    },
+  ]);
+
+  const voEntry = deduped.find((r) => r.url === runtimeDashVideoOnlyUrl);
+  const muxedEntry = deduped.find((r) => r.url === progMuxedUrl);
+  assert.ok(voEntry);
+  assert.equal(voEntry.downloadable, false);
+  assert.equal(voEntry.videoOnly, true);
+  assert.equal(voEntry.mediaType, "unsupported-video");
+  assert.ok(muxedEntry);
+  assert.equal(muxedEntry.downloadable, true);
+  assert.equal(muxedEntry.mediaType, "mp4");
+
+  // 3. Message validators reject video-only resources for download/sendMedia and accept them only as unsupported reports.
+  assert.equal(validateMediaMessage({ ...voEntry, mediaType: "mp4", downloadable: true }), false);
+  assert.equal(validateMediaMessage({
+    url: explicitVideoOnlyUrl,
+    mediaType: "mp4",
+    downloadable: true,
+    pageTitle: "Reel",
+    pageDomain: "www.instagram.com",
+  }), false);
+  assert.equal(validateDownloadMessage({
+    url: runtimeDashVideoOnlyUrl,
+    mediaType: "mp4",
+    videoOnly: true,
+    pageTitle: "Reel",
+    pageDomain: "www.instagram.com",
+    mimeType: "video/mp4",
+    totalBytes: null,
+  }), false);
+  assert.equal(validateUnsupportedMessage(voEntry), true);
+  assert.equal(validateMediaMessage(muxedEntry), true);
+});
+
+let backgroundHarnessSeq = 0;
+
+async function createBackgroundScriptHarness(initialLocal = {}) {
+  const localStore = {
+    detectedResources: [],
+    settings: {},
+    ...structuredClone(initialLocal),
+  };
+  const sessionStore = {};
+  const runtimeMessageListeners = [];
+  const headersReceivedListeners = [];
+  const nativeMessages = [];
+  const badgeUpdates = [];
+  const tabMessages = [];
+
+  const yieldMacrotask = () => new Promise((resolve) => setImmediate(resolve));
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get(key) {
+          await yieldMacrotask();
+          if (typeof key === "string") {
+            return key in localStore ? { [key]: structuredClone(localStore[key]) } : {};
+          }
+          return structuredClone(localStore);
+        },
+        async set(patch) {
+          await yieldMacrotask();
+          for (const [k, v] of Object.entries(patch)) {
+            localStore[k] = structuredClone(v);
+          }
+        },
+      },
+      session: {
+        async get(key) {
+          await yieldMacrotask();
+          if (typeof key === "string") {
+            return key in sessionStore ? { [key]: structuredClone(sessionStore[key]) } : {};
+          }
+          return structuredClone(sessionStore);
+        },
+        async set(patch) {
+          await yieldMacrotask();
+          Object.assign(sessionStore, structuredClone(patch));
+        },
+      },
+      onChanged: { addListener() {} },
+    },
+    runtime: {
+      lastError: null,
+      onMessage: { addListener: (fn) => runtimeMessageListeners.push(fn) },
+      onStartup: { addListener() {} },
+      onInstalled: { addListener() {} },
+      sendMessage: async () => ({ ok: true }),
+      sendNativeMessage(_host, message, callback) {
+        if (message?.action !== "ping") {
+          nativeMessages.push(structuredClone(message));
+        }
+        setImmediate(() => callback({ ok: true }));
+      },
+      getURL: (path) => `chrome-extension://clgiddogjgpjllmjgpffopnmighkmhae/${path}`,
+    },
+    alarms: {
+      onAlarm: { addListener() {} },
+      clear: async () => true,
+      create: async () => {},
+    },
+    action: {
+      setBadgeBackgroundColor: async () => {},
+      setBadgeText: async ({ text }) => {
+        badgeUpdates.push(text);
+      },
+    },
+    tabs: {
+      get: async (tabId) => ({ id: tabId, url: "https://www.instagram.com/reels/", title: "Instagram Reels", status: "complete" }),
+      query: async () => [],
+      sendMessage: async (tabId, message) => {
+        tabMessages.push({ tabId, message });
+        return { ok: true };
+      },
+      onActivated: { addListener() {} },
+      onUpdated: { addListener() {} },
+      onRemoved: { addListener() {} },
+      onReplaced: { addListener() {} },
+    },
+    webRequest: {
+      onBeforeRequest: { addListener() {} },
+      onHeadersReceived: { addListener: (fn) => headersReceivedListeners.push(fn) },
+    },
+    downloads: {
+      onCreated: { addListener() {} },
+    },
+    windows: {
+      create: async () => ({ id: 1 }),
+      onRemoved: { addListener() {} },
+    },
+  };
+
+  const bg = await import(`../background.js?phase_a2=${++backgroundHarnessSeq}`);
+
+  function dispatchRuntimeMessage(message, sender) {
+    return new Promise((resolve) => {
+      let handledAsync = false;
+      for (const listener of runtimeMessageListeners) {
+        const res = listener(message, sender, (reply) => resolve(reply));
+        if (res === true) handledAsync = true;
+      }
+      if (!handledAsync) setImmediate(() => resolve(undefined));
+    });
+  }
+
+  return {
+    bg,
+    localStore,
+    nativeMessages,
+    badgeUpdates,
+    tabMessages,
+    headersReceivedListeners,
+    dispatchRuntimeMessage,
+  };
+}
+
+function makeInstagramProgressiveUrl({
+  host = "instagram.fdac5-1.fna.fbcdn.net",
+  path = "/v/t50.2886-16/reel_muxed.mp4",
+  assetId = 900100200,
+  vencodeTag = "xpv_progressive.instagram.720p_avc1",
+  sig = "sig_v1",
+  oe = "6AF99901",
+} = {}) {
+  const efgObj = { vencode_tag: vencodeTag };
+  if (assetId !== null && assetId !== undefined) {
+    efgObj.xpv_asset_id = assetId;
+  }
+  const efg = Buffer.from(JSON.stringify(efgObj)).toString("base64");
+  return `https://${host}${path}?efg=${encodeURIComponent(efg)}&_nc_ht=${host}&oh=${sig}&oe=${oe}`;
+}
+
+test("Phase A.2 (1): concurrent rememberResource calls serialize through updateDetectedResources without losing entries or poisoning queue on error", async () => {
+  const { bg, localStore } = await createBackgroundScriptHarness();
+
+  const resources = [1, 2, 3, 4, 5].map((i) => ({
+    url: makeInstagramProgressiveUrl({ path: `/v/t50.2886-16/concurrent_${i}.mp4`, assetId: 800000 + i, sig: `s${i}` }),
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+    pageTitle: `Reel ${i}`,
+    pageDomain: "www.instagram.com",
+    pageUrl: `https://www.instagram.com/reel/CONC${i}/`,
+    tabId: 11,
+    width: 720,
+    height: 1280,
+  }));
+
+  // Inject an intentional updater failure mid-queue to ensure queue is never poisoned.
+  const failingOp = bg.updateDetectedResources(() => {
+    throw new Error("Simulated updater failure");
+  });
+  const results = await Promise.all([
+    bg.rememberResource(resources[0]),
+    bg.rememberResource(resources[1]),
+    failingOp.catch((err) => err.message),
+    bg.rememberResource(resources[2]),
+    bg.rememberResource(resources[3]),
+    bg.rememberResource(resources[4]),
+  ]);
+
+  assert.equal(results[2], "Simulated updater failure");
+  assert.deepEqual([results[0], results[1], results[3], results[4], results[5]], [true, true, true, true, true]);
+  assert.equal(localStore.detectedResources.length, 5);
+  for (const expected of resources) {
+    assert.ok(
+      localStore.detectedResources.some((stored) => stored.url === expected.url && stored.downloadable === true),
+      `Expected ${expected.url} to survive concurrent rememberResource writes`,
+    );
+  }
+});
+
+test("Phase A.2 (2): concurrent rememberResource and markTabResourceVideoOnly preserve both updates", async () => {
+  const dashUrl = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-2.fna.fbcdn.net",
+    path: "/o1/v/t2/f2/m367/dash_track.mp4",
+    assetId: 710001,
+    vencodeTag: "ig-xpvds.clips.dash_vp9_1080p",
+    sig: "dash_sig",
+  });
+  const muxedUrl = makeInstagramProgressiveUrl({
+    host: "scontent.cdninstagram.com",
+    path: "/v/t50.2886-16/muxed_reel.mp4",
+    assetId: 710002,
+    sig: "muxed_sig",
+  });
+
+  const { bg, localStore } = await createBackgroundScriptHarness({
+    detectedResources: [{
+      url: dashUrl,
+      mediaType: "mp4",
+      mimeType: "video/mp4",
+      downloadable: true,
+      pageTitle: "Dash Reel",
+      pageDomain: "www.instagram.com",
+      pageUrl: "https://www.instagram.com/reels/",
+      tabId: 15,
+    }],
+  });
+
+  await Promise.all([
+    bg.markTabResourceVideoOnly(15, dashUrl),
+    bg.rememberResource({
+      url: muxedUrl,
+      mediaType: "mp4",
+      mimeType: "video/mp4",
+      downloadable: true,
+      pageTitle: "Muxed Reel",
+      pageDomain: "www.instagram.com",
+      pageUrl: "https://www.instagram.com/reels/",
+      tabId: 15,
+      width: 720,
+      height: 1280,
+    }),
+  ]);
+
+  const storedDash = localStore.detectedResources.find((item) => item.url === dashUrl);
+  const storedMuxed = localStore.detectedResources.find((item) => item.url === muxedUrl);
+  assert.ok(storedDash);
+  assert.equal(storedDash.videoOnly, true);
+  assert.equal(storedDash.downloadable, false);
+  assert.ok(storedMuxed);
+  assert.equal(storedMuxed.downloadable, true);
+  assert.notEqual(storedMuxed.videoOnly, true);
+});
+
+test("Phase A.2 (3): partial-media cleanup in onHeadersReceived cannot clobber a concurrent rememberResource registration", async () => {
+  const brokenUrl = "https://scontent.cdninstagram.com/v/t51/broken_partial.mp4?signature=bad";
+  const validMuxedUrl = makeInstagramProgressiveUrl({
+    path: "/v/t50.2886-16/fresh_valid_reel.mp4",
+    assetId: 720099,
+    sig: "good_sig",
+  });
+
+  const { bg, localStore, headersReceivedListeners } = await createBackgroundScriptHarness({
+    detectedResources: [{
+      url: brokenUrl,
+      mediaType: "mp4",
+      mimeType: "video/mp4",
+      downloadable: true,
+      pageTitle: "Broken Partial",
+      pageDomain: "www.instagram.com",
+      tabId: 22,
+    }],
+  });
+
+  // Trigger onHeadersReceived 206 without Content-Range (unrecoverable partial media) concurrently with rememberResource.
+  headersReceivedListeners[0]({
+    tabId: 22,
+    url: brokenUrl,
+    statusCode: 206,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+  });
+  await bg.rememberResource({
+    url: validMuxedUrl,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+    pageTitle: "Valid Reel",
+    pageDomain: "www.instagram.com",
+    pageUrl: "https://www.instagram.com/reel/VALID22/",
+    tabId: 22,
+    width: 1080,
+    height: 1920,
+  });
+  // Flush queued storage operations.
+  await bg.updateDetectedResources((items) => ({ changed: false, resources: items }));
+
+  assert.equal(localStore.detectedResources.some((item) => item.url === brokenUrl), false);
+  assert.equal(localStore.detectedResources.some((item) => item.url === validMuxedUrl && item.downloadable === true), true);
+});
+
+test("Phase A.2 (4 & 5): exact URL match works and rotated signed URL matches same canonical asset identity using freshest registered URL", async () => {
+  const initialSignedUrl = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/v/t50.2886-16/10000000_reel1.mp4",
+    assetId: 555666777,
+    sig: "00_initial_stale_sig",
+    oe: "6AF10001",
+  });
+  const refreshedSignedUrl = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/v/t50.2886-16/10000000_reel1.mp4",
+    assetId: 555666777,
+    sig: "00_refreshed_fresh_sig",
+    oe: "6AF99999",
+  });
+  const exactUrl = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/v/t50.2886-16/20000000_reel2.mp4",
+    assetId: 888999000,
+    sig: "00_exact_sig",
+  });
+
+  const { dispatchRuntimeMessage, nativeMessages } = await createBackgroundScriptHarness({
+    detectedResources: [
+      {
+        url: refreshedSignedUrl,
+        mediaType: "mp4",
+        mimeType: "video/mp4",
+        downloadable: true,
+        pageTitle: "Instagram Reel 1",
+        pageDomain: "www.instagram.com",
+        pageUrl: "https://www.instagram.com/reel/C8RotReel1/",
+        tabId: 31,
+        width: 718,
+        height: 1276,
+      },
+      {
+        url: exactUrl,
+        mediaType: "mp4",
+        mimeType: "video/mp4",
+        downloadable: true,
+        pageTitle: "Instagram Reel 2",
+        pageDomain: "www.instagram.com",
+        pageUrl: "https://www.instagram.com/reel/C8ExactReel2/",
+        tabId: 31,
+        width: 720,
+        height: 720,
+      },
+    ],
+  });
+
+  // Test 4: Exact URL match
+  const exactReply = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "handoff-exact-1",
+    videoId: "vid-exact",
+    sourceId: `mp4:${exactUrl}`,
+    url: exactUrl,
+    format: "mp4",
+    width: 720,
+    height: 720,
+    pageTitle: "Instagram Reel 2",
+    pageUrl: "https://www.instagram.com/reel/C8ExactReel2/",
+    shortcode: "C8ExactReel2",
+  }, { tab: { id: 31, url: "https://www.instagram.com/reel/C8ExactReel2/" } });
+
+  assert.equal(exactReply?.ok, true);
+  assert.equal(exactReply?.url, exactUrl);
+  assert.equal(nativeMessages.at(-1)?.resource?.url, exactUrl);
+
+  // Test 5: Rotated signed URL matches canonical identity + xpv_asset_id and dispatches freshest registered URL!
+  const rotatedReply = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "handoff-rotated-1",
+    videoId: "vid-rot-1",
+    sourceId: `mp4:${initialSignedUrl}`,
+    url: initialSignedUrl,
+    format: "mp4",
+    width: 718,
+    height: 1276,
+    pageTitle: "Instagram Reel 1",
+    pageUrl: "https://www.instagram.com/reel/C8RotReel1/",
+    shortcode: "C8RotReel1",
+  }, { tab: { id: 31, url: "https://www.instagram.com/reel/C8RotReel1/" } });
+
+  assert.equal(rotatedReply?.ok, true);
+  assert.equal(rotatedReply?.url, refreshedSignedUrl);
+  assert.equal(rotatedReply?.sourceId, `mp4:${refreshedSignedUrl}`);
+  assert.equal(nativeMessages.at(-1)?.resource?.url, refreshedSignedUrl);
+  assert.equal(nativeMessages.at(-1)?.resource?.sourceId, `mp4:${refreshedSignedUrl}`);
+});
+
+test("Phase A.2 (6, 7, 8, 9, 10): signed URL fallback fails closed on mismatched asset ID, Reel path/origin, tabId, video-only, missing asset ID, or ambiguity", async () => {
+  const registeredReelA = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/v/t50.2886-16/shared_or_reel_a.mp4",
+    assetId: 111222333,
+    sig: "sig_registered",
+  });
+  const differentAssetSamePath = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/v/t50.2886-16/shared_or_reel_a.mp4",
+    assetId: 999888777,
+    sig: "sig_other_asset",
+  });
+  const differentReelPathSameAsset = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/v/t50.2886-16/completely_different_reel.mp4",
+    assetId: 111222333,
+    sig: "sig_other_path",
+  });
+  const differentOriginSameAsset = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-2.fna.fbcdn.net",
+    path: "/v/t50.2886-16/shared_or_reel_a.mp4",
+    assetId: 111222333,
+    sig: "sig_other_origin",
+  });
+  const videoOnlyStoredUrl = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/o1/v/t2/f2/m367/video_only_reel.mp4",
+    assetId: 444555666,
+    vencodeTag: "ig-xpvds.clips.dash_vp9_1080p",
+    sig: "sig_vo_stored",
+  });
+  const videoOnlyRotatedRequest = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/o1/v/t2/f2/m367/video_only_reel.mp4",
+    assetId: 444555666,
+    vencodeTag: "ig-xpvds.clips.dash_vp9_1080p",
+    sig: "sig_vo_stale",
+  });
+  const noAssetStoredUrl = makeInstagramProgressiveUrl({
+    host: "scontent.cdninstagram.com",
+    path: "/v/t50.2886-16/no_asset.mp4",
+    assetId: null,
+    sig: "sig_no_asset_fresh",
+  });
+  const noAssetRotatedRequest = makeInstagramProgressiveUrl({
+    host: "scontent.cdninstagram.com",
+    path: "/v/t50.2886-16/no_asset.mp4",
+    assetId: null,
+    sig: "sig_no_asset_stale",
+  });
+
+  const { bg, dispatchRuntimeMessage, nativeMessages } = await createBackgroundScriptHarness({
+    detectedResources: [
+      {
+        url: registeredReelA,
+        mediaType: "mp4",
+        mimeType: "video/mp4",
+        downloadable: true,
+        pageTitle: "Reel A",
+        pageDomain: "www.instagram.com",
+        pageUrl: "https://www.instagram.com/reel/REELA/",
+        tabId: 40,
+      },
+      {
+        url: videoOnlyStoredUrl,
+        mediaType: "unsupported-video",
+        mimeType: "video/mp4",
+        downloadable: false,
+        videoOnly: true,
+        pageTitle: "Video Only Reel",
+        pageDomain: "www.instagram.com",
+        pageUrl: "https://www.instagram.com/reel/VO/",
+        tabId: 40,
+      },
+      {
+        url: noAssetStoredUrl,
+        mediaType: "mp4",
+        mimeType: "video/mp4",
+        downloadable: true,
+        pageTitle: "No Asset Reel",
+        pageDomain: "www.instagram.com",
+        pageUrl: "https://www.instagram.com/reel/NOASSET/",
+        tabId: 40,
+      },
+    ],
+  });
+
+  // Test 6: Different xpv_asset_id on same CDN path NEVER matches
+  const diffAssetReply = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "h-diff-asset",
+    url: differentAssetSamePath,
+    sourceId: `mp4:${differentAssetSamePath}`,
+    format: "mp4",
+  }, { tab: { id: 40, url: "https://www.instagram.com/reels/" } });
+  assert.equal(diffAssetReply?.ok, false);
+  assert.match(diffAssetReply?.error || "", /no longer available/i);
+
+  // Test 7: Different Reel pathname or CDN origin NEVER matches
+  for (const wrongReelUrl of [differentReelPathSameAsset, differentOriginSameAsset]) {
+    const reply = await dispatchRuntimeMessage({
+      type: "fluxnet:video-download",
+      handoffId: `h-wrong-${Math.random()}`,
+      url: wrongReelUrl,
+      sourceId: `mp4:${wrongReelUrl}`,
+      format: "mp4",
+    }, { tab: { id: 40, url: "https://www.instagram.com/reels/" } });
+    assert.equal(reply?.ok, false);
+    assert.match(reply?.error || "", /no longer available/i);
+  }
+
+  // Test 8: Different tabId NEVER matches
+  const rotatedSameReelA = makeInstagramProgressiveUrl({
+    host: "instagram.fdac5-1.fna.fbcdn.net",
+    path: "/v/t50.2886-16/shared_or_reel_a.mp4",
+    assetId: 111222333,
+    sig: "sig_stale_tab_check",
+  });
+  const wrongTabReply = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "h-wrong-tab",
+    url: rotatedSameReelA,
+    sourceId: `mp4:${rotatedSameReelA}`,
+    format: "mp4",
+  }, { tab: { id: 99, url: "https://www.instagram.com/reels/" } });
+  assert.equal(wrongTabReply?.ok, false);
+  assert.match(wrongTabReply?.error || "", /no longer available/i);
+
+  // Test 9: Video-only resources NEVER become downloadable through fallback matching
+  const voReply = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "h-video-only",
+    url: videoOnlyRotatedRequest,
+    sourceId: `mp4:${videoOnlyRotatedRequest}`,
+    format: "mp4",
+  }, { tab: { id: 40, url: "https://www.instagram.com/reels/" } });
+  assert.equal(voReply?.ok, false);
+  assert.match(voReply?.error || "", /video-only DASH track without audio/i);
+
+  // Test 10a: Missing xpv_asset_id NEVER falls back to pathname-only matching
+  const noAssetReply = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "h-no-asset",
+    url: noAssetRotatedRequest,
+    sourceId: `mp4:${noAssetRotatedRequest}`,
+    format: "mp4",
+  }, { tab: { id: 40, url: "https://www.instagram.com/reels/" } });
+  assert.equal(noAssetReply?.ok, false);
+  assert.match(noAssetReply?.error || "", /no longer available/i);
+
+  // Test 10b: Ambiguous canonical matches (2 distinct stored candidates for same canonical identity) fail closed
+  const ambig1 = makeInstagramProgressiveUrl({ path: "/v/t50.2886-16/ambig.mp4", assetId: 303030, sig: "ambig_a" });
+  const ambig2 = makeInstagramProgressiveUrl({ path: "/v/t50.2886-16/ambig.mp4", assetId: 303030, sig: "ambig_b" });
+  const ambigReq = makeInstagramProgressiveUrl({ path: "/v/t50.2886-16/ambig.mp4", assetId: 303030, sig: "ambig_req" });
+  const ambigLookup = bg.resolveRegisteredTabVideoResource([
+    { url: ambig1, mediaType: "mp4", downloadable: true, tabId: 40 },
+    { url: ambig2, mediaType: "mp4", downloadable: true, tabId: 40 },
+  ], { url: ambigReq, format: "mp4" }, 40, new Set());
+  assert.equal(ambigLookup.resource, null);
+  assert.equal(ambigLookup.ambiguous, true);
+
+  assert.equal(nativeMessages.length, 0);
+});
+
+test("Phase A.2 (11 & 12): content.js recovers registration on 'no longer available' rejection without auto-retrying, while preserving registration on other errors", async () => {
+  const reelUrl = makeInstagramProgressiveUrl({
+    path: "/v/t50.2886-16/recoverable_reel.mp4",
+    assetId: 60607070,
+    sig: "sig_rec",
+  });
+  let downloadResponseQueue = [
+    { ok: false, error: "The selected video format is no longer available." },
+    { ok: false, error: "Specified native messaging host not found." },
+    { ok: true, handoffId: "ok-after-recovery" },
+  ];
+
+  const harness = await createContentScriptHarness([], {
+    onSendMessage(message) {
+      if (message?.type === "fluxnet:video-download") {
+        return downloadResponseQueue.shift() || { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+
+  const article = {
+    querySelectorAll: () => [{
+      href: "https://www.instagram.com/creator/reel/C8RecovReel/",
+      getAttribute: () => "/creator/reel/C8RecovReel/",
+    }],
+    querySelector: () => null,
+  };
+  const video = new harness.MockVideo({ paused: false });
+  video.currentSrc = "blob:https://www.instagram.com/recover-blob-1";
+  video.src = video.currentSrc;
+  video.closest = (selector) => (selector === "article" ? article : null);
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  harness.document.dispatchEvent({
+    type: "fluxnet:mse-video-source",
+    detail: { blobUrl: video.currentSrc, mediaUrl: reelUrl, generation: 1, trackKind: "muxed" },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  harness.runtimeListeners[0]({
+    type: "fluxnet:resource-confirmed",
+    url: reelUrl,
+    mediaType: "mp4",
+    mimeType: "video/mp4",
+    downloadable: true,
+  });
+
+  assert.equal(harness.hosts.length, 1);
+  const host = harness.hosts[0];
+  const toggleBtn = host._shadow.querySelector(".toggle");
+  const startBtn = host._shadow.querySelector(".start");
+  const statusEl = host._shadow.querySelector(".status");
+
+  const mediaRegistrationsInitial = harness.sentMessages.filter((m) => m.type === "fluxnet:media").length;
+  assert.equal(mediaRegistrationsInitial, 1);
+  assert.equal(startBtn.disabled, false);
+
+  // Test 11: First click fails with "The selected video format is no longer available."
+  await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  assert.match(statusEl.textContent, /selected video format is no longer available/i);
+  // Registration was reset, so startBtn is disabled until re-registered, and NO automatic download retry happened!
+  assert.equal(startBtn.disabled, true);
+  assert.equal(harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").length, 1);
+
+  // Closing and reopening the overlay panel runs retrySelectedSourceRegistration -> re-sends fluxnet:media for reelUrl!
+  toggleBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} }); // closes open panel
+  toggleBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} }); // reopens panel -> triggers re-registration
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.sentMessages.filter((m) => m.type === "fluxnet:media").length, 2);
+  assert.equal(startBtn.disabled, false);
+
+  // Test 12: Second click fails with Native Messaging error -> registration MUST remain intact (startBtn stays enabled, no extra fluxnet:media on toggle)!
+  await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  assert.match(statusEl.textContent, /Specified native messaging host not found/i);
+  assert.equal(startBtn.disabled, false);
+  toggleBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} }); // closes panel
+  toggleBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} }); // reopens panel
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.sentMessages.filter((m) => m.type === "fluxnet:media").length, 2);
+
+  // Third click succeeds with preserved Reel identity and shortcode!
+  await startBtn.listeners.get("click")[0]({ preventDefault() {}, stopPropagation() {} });
+  const finalDownload = harness.sentMessages.filter((m) => m.type === "fluxnet:video-download").at(-1);
+  assert.equal(finalDownload.url, reelUrl);
+  assert.equal(finalDownload.shortcode, "C8RecovReel");
+  assert.match(statusEl.textContent, /Handoff sent to FluxNet/i);
+});
+
+test("Instagram video-only DASH routes page URL via website-video with video-only fallback and never shows empty dropdowns", async () => {
+  const bg = await createBackgroundScriptHarness();
+  const pageUrl = "https://www.instagram.com/reel/C8SplitReel99/";
+  const videoOnlyUrl = "https://scontent.cdninstagram.com/v/t66.30100-16/split_video.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfdmlkZW9fb25seV8xMDgwcCIsImlzX3ZpZGVvX29ubHkiOnRydWV9";
+
+  // 1. Website-video handoff with fallbackUrl must pass validation and send page URL to FluxNet (yt-dlp + FFmpeg merge)
+  const websiteRes = await bg.dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "handoff-ig-split-1",
+    format: "website-video",
+    url: pageUrl,
+    fallbackUrl: videoOnlyUrl,
+    pageUrl,
+    pageTitle: "Instagram Reel",
+    shortcode: "C8SplitReel99",
+    width: 1080,
+    height: 1920,
+  }, { tab: { id: 7, url: pageUrl, title: "Instagram Reel" } });
+  assert.equal(websiteRes.ok, true);
+  const websiteNative = bg.nativeMessages.at(-1);
+  assert.equal(websiteNative.action, "sendDownload");
+  assert.equal(websiteNative.resource.mediaType, "website-video");
+  assert.equal(websiteNative.resource.url, pageUrl);
+  assert.equal(websiteNative.resource.fallbackUrl, videoOnlyUrl);
+
+  // 2. Explicit user-selected video-only fallback must also be accepted when no audio is available
+  const videoOnlyRes = await bg.dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "handoff-ig-vo-2",
+    format: "video-only",
+    videoOnly: true,
+    url: videoOnlyUrl,
+    pageUrl,
+    pageTitle: "Instagram Reel",
+    shortcode: "C8SplitReel99",
+    width: 1080,
+    height: 1920,
+  }, { tab: { id: 7, url: pageUrl, title: "Instagram Reel" } });
+  assert.equal(videoOnlyRes.ok, true);
+  const voNative = bg.nativeMessages.at(-1);
+  assert.equal(voNative.action, "sendDownload");
+  assert.equal(voNative.resource.mediaType, "video-only");
+  assert.equal(voNative.resource.url, videoOnlyUrl);
+
+  // 3. Universal website-video handoff works for Facebook / YouTube / Vimeo / any public page
+  const fbUrl = "https://www.facebook.com/watch/?v=1234567890";
+  const fbRes = await bg.dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "handoff-fb-1",
+    format: "website-video",
+    url: fbUrl,
+    pageUrl: fbUrl,
+    pageTitle: "Facebook Watch Video",
+  }, { tab: { id: 8, url: fbUrl, title: "Facebook Watch Video" } });
+  assert.equal(fbRes.ok, true);
+  assert.equal(bg.nativeMessages.at(-1).resource.url, fbUrl);
+  assert.equal(bg.nativeMessages.at(-1).resource.mediaType, "website-video");
+
+  // 4. .mov direct media is classified as downloadable
+  const mov = classifyMediaUrl("https://cdn.example.com/clip.mov", "video/quicktime");
+  assert.equal(mov?.mediaType, "mov");
+  assert.equal(mov?.downloadable, true);
+});
+
+test("part 15: opt-in browser login exports per-site cookies only when enabled and never when off", async () => {
+  const { exportSiteCookiesIfEnabled } = await import("../background.js");
+  const requestedUrls = [];
+  const fakeCookiesApi = {
+    async getAll(details) {
+      requestedUrls.push(details);
+      return [
+        {
+          domain: ".facebook.com",
+          hostOnly: false,
+          path: "/",
+          secure: true,
+          expirationDate: 1900000000.5,
+          name: "c_user",
+          value: "1000012345",
+        },
+        {
+          domain: ".facebook.com",
+          hostOnly: false,
+          path: "/",
+          secure: true,
+          expirationDate: 1900000000,
+          name: "xs",
+          value: "secret-session-token",
+        },
+      ];
+    },
+  };
+
+  // Toggle OFF (default): MUST NOT call chrome.cookies.getAll and MUST return null
+  const offResult = await exportSiteCookiesIfEnabled(
+    "https://www.facebook.com/watch/?v=999",
+    false,
+    fakeCookiesApi,
+  );
+  assert.equal(offResult, null);
+  assert.equal(requestedUrls.length, 0);
+
+  // Toggle ON: MUST call chrome.cookies.getAll({ url }) scoped ONLY to the clicked site URL
+  const onResult = await exportSiteCookiesIfEnabled(
+    "https://www.facebook.com/watch/?v=999",
+    true,
+    fakeCookiesApi,
+  );
+  assert.equal(requestedUrls.length, 1);
+  assert.deepEqual(requestedUrls[0], { url: "https://www.facebook.com/watch/?v=999" });
+  assert.equal(onResult.length, 2);
+  assert.equal(onResult[0].domain, ".facebook.com");
+  assert.equal(onResult[0].includeSubdomains, true);
+  assert.equal(onResult[0].expirationDate, 1900000000);
+  assert.equal(onResult[0].name, "c_user");
+  assert.equal(onResult[1].name, "xs");
+});
+
+
+

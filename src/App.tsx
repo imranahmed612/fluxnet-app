@@ -5,10 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import {
-  createBrowserHandoffRunner,
-  openUserInitiatedBrowserDownloadDialog,
-} from "./browserHandoff.mjs";
+import { createBrowserHandoffRunner } from "./browserHandoff.mjs";
 import {
   buildWebsiteFormatSelection,
   canRetryDownloadDirectly,
@@ -21,6 +18,14 @@ import {
   type WebsiteMediaInfo,
 } from "./websiteDownload.mjs";
 import fluxnetSymbol from "./assets/fluxnet-symbol-128.png";
+import {
+  DownloadCompleteDialog,
+  DownloadFileInfoDialog,
+  DownloadProgressDialog,
+  type DownloadCategory,
+  type DownloadSegmentInfo,
+  type PendingFileInfoRequest,
+} from "./DownloadDialogs";
 import "./App.css";
 
 type IconName =
@@ -201,6 +206,9 @@ type DownloadEntry = {
   updatedAtMs: number;
   attempts: number;
   websiteMedia?: WebsiteMediaInfo | null;
+  segments?: DownloadSegmentInfo[];
+  etag?: string | null;
+  lastModified?: string | null;
 };
 
 type DownloadSettings = {
@@ -237,6 +245,9 @@ type AppSettings = {
   ffmpegToolStatus?: string | null;
   ffprobeToolPath?: string | null;
   ffprobeToolStatus?: string | null;
+  categoryDownloadDirectories?: Record<string, string>;
+  showDownloadCompleteDialog?: boolean;
+  useBrowserLoginForDownloads?: boolean;
 };
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -257,6 +268,9 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   ffmpegToolStatus: null,
   ffprobeToolPath: null,
   ffprobeToolStatus: null,
+  categoryDownloadDirectories: {},
+  showDownloadCompleteDialog: true,
+  useBrowserLoginForDownloads: false,
 };
 
 type UpdateStatus =
@@ -1317,6 +1331,17 @@ function SettingsPage({
             <label className="settings-choice">
               <span><strong>Download failed notifications</strong><small>Show a Windows notification when a download fails.</small></span>
               <input type="checkbox" checked={downloadSettings.notifyOnFailure} onChange={(event) => updateDownloadSettings({ notifyOnFailure: event.currentTarget.checked })} />
+            </label>
+            <label className="settings-choice">
+              <span>
+                <strong>Use browser login for downloads</strong>
+                <small>Opt-in only. Sends only the clicked site&apos;s cookies for that single download to a temporary file deleted immediately after the job ends.</small>
+              </span>
+              <input
+                type="checkbox"
+                checked={settings.useBrowserLoginForDownloads ?? false}
+                onChange={(event) => onSettingsChange({ ...settings, useBrowserLoginForDownloads: event.currentTarget.checked })}
+              />
             </label>
           </div>
         )}
@@ -3174,7 +3199,15 @@ function VideoDetectionPage({ defaultDownloadDirectory }: { defaultDownloadDirec
   );
 }
 
-function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDirectory: string | null }) {
+function DownloadManagerPage({
+  defaultDownloadDirectory,
+  onOpenFileInfoDialog,
+  onOpenProgressDialog,
+}: {
+  defaultDownloadDirectory: string | null;
+  onOpenFileInfoDialog: (request: PendingFileInfoRequest) => void;
+  onOpenProgressDialog: (downloadId: string) => void;
+}) {
   const [url, setUrl] = useState("");
   const [websiteUrl, setWebsiteUrl] = useState("");
   const [discoveredWebsiteUrl, setDiscoveredWebsiteUrl] = useState<string | null>(null);
@@ -3259,34 +3292,33 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
   const startDownload = useCallback(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setFeedback(null);
+    const trimmedUrl = url.trim();
     try {
       const filename = await invoke<string>("get_download_filename", {
-        url: url.trim(),
+        url: trimmedUrl,
         directory: defaultDownloadDirectory,
       });
-      const defaultPath = defaultDownloadDirectory
-        ? `${defaultDownloadDirectory.replace(/[\\/]$/, "")}\\${filename}`
-        : filename;
-      const destination = await save({ title: "Save downloaded file", defaultPath });
-      if (!destination) {
-        setFeedback({ kind: "cancelled", message: "Download canceled; no destination was selected." });
-        return;
-      }
-      const created = await invoke<DownloadEntry>("start_download", {
-        url: url.trim(),
-        destination,
+      onOpenFileInfoDialog({
+        kind: "direct",
+        url: trimmedUrl,
+        filename,
         hlsPlaylist: null,
+        onQueued: (created) => {
+          upsertEntry(created);
+          setUrl("");
+          setFeedback({ kind: "success", message: "Download added to the queue." });
+        },
+        onDismissed: () => {
+          setFeedback({ kind: "cancelled", message: "Download canceled; no destination was selected." });
+        },
       });
-      upsertEntry(created);
-      setUrl("");
-      setFeedback({ kind: "success", message: "Download added to the queue." });
     } catch (startError) {
       setFeedback({
         kind: "error",
         message: startError instanceof Error ? startError.message : String(startError),
       });
     }
-  }, [defaultDownloadDirectory, upsertEntry, url]);
+  }, [defaultDownloadDirectory, onOpenFileInfoDialog, upsertEntry, url]);
 
   const discoverWebsiteVideo = useCallback(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -3361,44 +3393,29 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
       const ensuredFilename = suggestedFilename.toLowerCase().endsWith(`.${expectedExtension}`)
         ? suggestedFilename
         : `${suggestedFilename.replace(/\.(mp4|webm)$/i, "")}.${expectedExtension}`;
-      const defaultPath = defaultDownloadDirectory
-        ? `${defaultDownloadDirectory.replace(/[\\/]$/, "")}\\${ensuredFilename}`
-        : ensuredFilename;
-      const pickedDestination = await save({
-        title: `Save website video (.${expectedExtension})`,
-        defaultPath,
-        filters: [
-          {
-            name: `${expectedExtension.toUpperCase()} video`,
-            extensions: [expectedExtension],
-          },
-        ],
-      });
-      if (!pickedDestination) {
-        setFeedback({
-          kind: "cancelled",
-          message: "Website video download canceled; no destination was selected.",
-        });
-        return;
-      }
-      const validatedDestination = validateWebsiteDestinationPath(
-        pickedDestination,
-        expectedExtension,
-      );
-      if (!validatedDestination.ok) {
-        setWebsiteError(validatedDestination.error);
-        return;
-      }
-      const created = await invoke<DownloadEntry>("start_website_download", {
+      const matchedFormat = websiteDiscovery.formats.find((fmt) => fmt.formatId === selectedWebsiteFormat)
+        ?? websiteDiscovery.formats[0];
+      onOpenFileInfoDialog({
+        kind: "website",
         url: discoveredWebsiteUrl,
-        destination: validatedDestination.destination,
-        catalog: websiteDiscovery,
-        selection: buildWebsiteFormatSelection(selectedWebsiteFormat),
-      });
-      upsertEntry(created);
-      setFeedback({
-        kind: "success",
-        message: `Website video "${websiteDiscovery.title}" added to the Download Manager queue.`,
+        filename: ensuredFilename,
+        mimeType: `video/${expectedExtension}`,
+        fileSizeBytes: matchedFormat?.fileSize ?? null,
+        websiteCatalog: websiteDiscovery,
+        websiteFormatSelection: selectedWebsiteFormat,
+        onQueued: (created) => {
+          upsertEntry(created);
+          setFeedback({
+            kind: "success",
+            message: `Website video "${websiteDiscovery.title}" added to the Download Manager queue.`,
+          });
+        },
+        onDismissed: () => {
+          setFeedback({
+            kind: "cancelled",
+            message: "Website video download canceled; no destination was selected.",
+          });
+        },
       });
     } catch (queueError) {
       setWebsiteError(
@@ -3410,6 +3427,7 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
   }, [
     defaultDownloadDirectory,
     discoveredWebsiteUrl,
+    onOpenFileInfoDialog,
     selectedWebsiteFormat,
     upsertEntry,
     websiteDiscovery,
@@ -3781,7 +3799,15 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
                 <article className="download-entry" key={entry.id}>
                   <div className="download-entry-heading">
                     <div className="download-file-icon"><Icon name={entry.websiteMedia ? "video" : "download"} size={18} /></div>
-                    <div className="download-file-name">
+                    <div
+                      className="download-file-name"
+                      style={{ cursor: ["queued", "downloading", "paused"].includes(entry.status) ? "pointer" : undefined }}
+                      onClick={() => {
+                        if (["queued", "downloading", "paused"].includes(entry.status)) {
+                          onOpenProgressDialog(entry.id);
+                        }
+                      }}
+                    >
                       <strong title={entry.destination}>{entry.filename}</strong>
                       <span title="Query parameters are hidden to protect URL tokens">{displayDownloadUrl(entry.url)}</span>
                     </div>
@@ -3814,7 +3840,10 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
                       <button type="button" onClick={() => void runAction(() => invoke("resume_download", { id: entry.id }))}>Resume</button>
                     )}
                     {["queued", "downloading", "paused"].includes(entry.status) && (
-                      <button type="button" onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}>Cancel</button>
+                      <>
+                        <button type="button" onClick={() => onOpenProgressDialog(entry.id)}>Progress</button>
+                        <button type="button" onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}>Cancel</button>
+                      </>
                     )}
                     {canRetryDownloadDirectly(entry) && (
                       <>
@@ -3854,6 +3883,15 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
 function App() {
   const [activePage, setActivePage] = useState("Dashboard");
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [pendingFileInfo, setPendingFileInfo] = useState<PendingFileInfoRequest | null>(null);
+  const [progressDialogId, setProgressDialogId] = useState<string | null>(null);
+  const [completedDialogEntry, setCompletedDialogEntry] = useState<DownloadEntry | null>(null);
+  const [liveDownloads, setLiveDownloads] = useState<Record<string, DownloadEntry>>({});
+  const previousDownloadStatusesRef = useRef<Record<string, DownloadEntry["status"]>>({});
+  const showCompleteDialogRef = useRef(true);
+  const progressDialogIdRef = useRef<string | null>(null);
+  showCompleteDialogRef.current = appSettings.showDownloadCompleteDialog !== false;
+  progressDialogIdRef.current = progressDialogId;
   const [appSettingsLoaded, setAppSettingsLoaded] = useState(false);
   const [settingsBootstrapError, setSettingsBootstrapError] = useState<string | null>(null);
   const [installedVersion, setInstalledVersion] = useState<string | null>(null);
@@ -3892,6 +3930,7 @@ function App() {
   const [speedTestResult, setSpeedTestResult] = useState<SpeedTestResult | null>(null);
   const [speedTestError, setSpeedTestError] = useState<string | null>(null);
   const [speedTestWasStopped, setSpeedTestWasStopped] = useState(false);
+  const [browserHandoffNotice, setBrowserHandoffNotice] = useState<string | null>(null);
   const [browserHandoffError, setBrowserHandoffError] = useState<string | null>(null);
   const speedTestStartedAt = useRef<number | null>(null);
   const interfaceRefreshInFlight = useRef(false);
@@ -4088,10 +4127,16 @@ function App() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<BrowserMediaPayload>("browser-download-handoff", async (event) => {
+    void listen<BrowserMediaPayload & { fallbackUrl?: string | null; videoOnly?: boolean; cookieToken?: string | null }>("browser-download-handoff", async (event) => {
       const resource = event.payload;
       await runBrowserHandoff.current(resource.url, async () => {
         setBrowserHandoffError(null);
+        const loginState = appSettings.useBrowserLoginForDownloads ? "ON" : "OFF";
+        const cookiePresence = resource.cookieToken ? "present" : "absent";
+        const receivedAt = new Date().toLocaleTimeString();
+        setBrowserHandoffNotice(
+          `Handoff received (${receivedAt}): ${resource.url} · format: ${resource.mediaType} · browser login: ${loginState} · cookies: ${cookiePresence}`,
+        );
         setActivePage("Video Detection");
         try {
           const downloads = await invoke<DownloadEntry[]>("get_downloads");
@@ -4101,31 +4146,104 @@ function App() {
             setActivePage("Download Manager");
             return true;
           }
+
+          // Website-video handoff: route the page URL through yt-dlp discovery (discover_in_workspace)
+          // so muxed formats or split bestvideo+bestaudio (Part 6 LGPL FFmpeg merge) produce a complete .mp4 with audio.
+          if (resource.mediaType === "website-video") {
+            let discovered: VideoDiscovery | null = null;
+            let discoverErrorMessage: string | null = null;
+            try {
+              discovered = await invoke<VideoDiscovery>("discover_website_media", {
+                url: resource.url,
+                cookieToken: resource.cookieToken ?? null,
+              });
+            } catch (discoverError) {
+              discoverErrorMessage = discoverError instanceof Error
+                ? discoverError.message
+                : String(discoverError);
+            }
+
+            if (discovered) {
+              const ext = resolveWebsiteContainerExtension(discovered, "bestAvailable") ?? "mp4";
+              const suggestedFilename = await invoke<string>("get_download_filename", {
+                url: resource.url,
+                pageTitle: discovered.title || resource.pageTitle,
+                pageDomain: resource.pageDomain,
+                mediaType: ext,
+                preferredFilename: resource.filename,
+                directory: appSettings.defaultDownloadDirectory,
+              });
+              await invoke<void>("prepare_browser_download_dialog");
+              setActivePage("Download Manager");
+              setPendingFileInfo({
+                kind: "website",
+                url: resource.url,
+                filename: suggestedFilename,
+                mimeType: `video/${ext}`,
+                fileSizeBytes: discovered.formats[0]?.fileSize ?? null,
+                websiteCatalog: discovered,
+                websiteFormatSelection: "bestAvailable",
+                cookieToken: resource.cookieToken ?? null,
+              });
+              return true;
+            }
+
+            // If yt-dlp discovery failed (e.g. login-gated or no audio found) and we have a detected
+            // video-only fallback stream, report clearly AND open Download File Info for the video-only stream.
+            if (resource.fallbackUrl) {
+              setBrowserHandoffError(
+                `yt-dlp could not retrieve audio for this URL (${discoverErrorMessage ?? "no audio stream available"}). Offering the detected video-only stream instead.`,
+              );
+              const suggestedFilename = await invoke<string>("get_download_filename", {
+                url: resource.fallbackUrl,
+                pageTitle: resource.pageTitle,
+                pageDomain: resource.pageDomain,
+                mediaType: "mp4",
+                preferredFilename: resource.filename,
+                directory: appSettings.defaultDownloadDirectory,
+              });
+              await invoke<void>("prepare_browser_download_dialog");
+              setActivePage("Download Manager");
+              setPendingFileInfo({
+                kind: "direct",
+                url: resource.fallbackUrl,
+                filename: suggestedFilename,
+                mimeType: "video/mp4",
+                hlsPlaylist: null,
+              });
+              return true;
+            }
+
+            const loginHint = appSettings.useBrowserLoginForDownloads
+              ? "Browser login is ON (cookies: " + cookiePresence + ")."
+              : "Login-gated video? Turn ON Settings -> Downloads -> 'Use browser login for downloads' and retry.";
+            setBrowserHandoffError(
+              `FluxNet could not extract a downloadable video from this page (${discoverErrorMessage ?? "media unavailable or login-gated"}). ${loginHint}`,
+            );
+            await invoke<void>("prepare_browser_download_dialog").catch(() => {});
+            setActivePage("Video Detection");
+            return false;
+          }
+
+          const effectiveMediaType = resource.mediaType === "video-only" ? "mp4" : resource.mediaType;
           const suggestedFilename = await invoke<string>("get_download_filename", {
             url: resource.url,
             pageTitle: resource.pageTitle,
             pageDomain: resource.pageDomain,
-            mediaType: resource.mediaType,
+            mediaType: effectiveMediaType,
             preferredFilename: resource.filename,
             directory: appSettings.defaultDownloadDirectory,
           });
-          const defaultPath = appSettings.defaultDownloadDirectory
-            ? `${appSettings.defaultDownloadDirectory.replace(/[\\/]$/, "")}\\${suggestedFilename}`
-            : suggestedFilename;
-          const destination = await openUserInitiatedBrowserDownloadDialog(
-            () => invoke<void>("prepare_browser_download_dialog"),
-            () => save({
-              title: "Save browser download with FluxNet",
-              defaultPath,
-            }),
-          );
-          if (!destination) return false;
-          await invoke<DownloadEntry>("start_download", {
+          await invoke<void>("prepare_browser_download_dialog");
+          setActivePage("Download Manager");
+          setPendingFileInfo({
+            kind: "direct",
             url: resource.url,
-            destination,
+            filename: suggestedFilename,
+            mimeType: resource.mimeType ?? null,
+            fileSizeBytes: resource.totalBytes ?? resource.observedBytes ?? null,
             hlsPlaylist: resource.hlsPlaylist ?? null,
           });
-          setActivePage("Download Manager");
           return true;
         } catch (handoffError) {
           const detail = handoffError instanceof Error ? handoffError.message : String(handoffError);
@@ -4145,7 +4263,7 @@ function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [appSettings.defaultDownloadDirectory]);
+  }, [appSettings.defaultDownloadDirectory, appSettings.useBrowserLoginForDownloads]);
 
   const startBdixAnalysis = useCallback(async () => {
     setIsBdixRunning(true);
@@ -4283,6 +4401,105 @@ function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void invoke<DownloadEntry[]>("get_downloads")
+      .then((initial) => {
+        if (!active) return;
+        const map: Record<string, DownloadEntry> = {};
+        const statuses: Record<string, DownloadEntry["status"]> = {};
+        for (const item of initial) {
+          map[item.id] = item;
+          statuses[item.id] = item.status;
+        }
+        previousDownloadStatusesRef.current = statuses;
+        setLiveDownloads(map);
+      })
+      .catch(() => {});
+    void listen<DownloadEntry>("download-manager-update", (event) => {
+      const incoming = event.payload;
+      const prevStatus = previousDownloadStatusesRef.current[incoming.id];
+      previousDownloadStatusesRef.current[incoming.id] = incoming.status;
+      setLiveDownloads((current) => {
+        const existing = current[incoming.id];
+        if (existing && existing.updatedAtMs > incoming.updatedAtMs) return current;
+        return { ...current, [incoming.id]: incoming };
+      });
+      if (incoming.status === "completed" && prevStatus !== "completed") {
+        if (progressDialogIdRef.current === incoming.id) {
+          setProgressDialogId(null);
+        }
+        if (showCompleteDialogRef.current) {
+          setCompletedDialogEntry(incoming);
+        }
+      }
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const persistAppSettingsPatch = useCallback(async (patch: Partial<AppSettings>) => {
+    const next: AppSettings = { ...appSettings, ...patch };
+    setAppSettings(next);
+    await invoke("save_app_settings", { value: next });
+  }, [appSettings]);
+
+  const handleRememberCategoryPath = useCallback(async (category: DownloadCategory, directory: string) => {
+    const nextDirs = { ...(appSettings.categoryDownloadDirectories ?? {}), [category]: directory };
+    await persistAppSettingsPatch({ categoryDownloadDirectories: nextDirs });
+  }, [appSettings.categoryDownloadDirectories, persistAppSettingsPatch]);
+
+  const handleDontShowCompleteAgain = useCallback(async (dontShowAgain: boolean) => {
+    await persistAppSettingsPatch({ showDownloadCompleteDialog: !dontShowAgain });
+  }, [persistAppSettingsPatch]);
+
+  const handleFileInfoSubmit = useCallback(async (mode: "start" | "later", destination: string) => {
+    if (!pendingFileInfo) return;
+    const req = pendingFileInfo;
+    let created: DownloadEntry;
+    if (req.kind === "website" && req.websiteCatalog) {
+      const expectedExtension = resolveWebsiteContainerExtension(
+        req.websiteCatalog,
+        req.websiteFormatSelection ?? "bestAvailable",
+      );
+      const validated = validateWebsiteDestinationPath(destination, expectedExtension);
+      if (!validated.ok) {
+        throw new Error(validated.error);
+      }
+      created = await invoke<DownloadEntry>("start_website_download", {
+        url: req.url,
+        destination: validated.destination,
+        catalog: req.websiteCatalog,
+        selection: buildWebsiteFormatSelection(req.websiteFormatSelection ?? "bestAvailable"),
+        cookieToken: req.cookieToken ?? null,
+      });
+    } else {
+      created = await invoke<DownloadEntry>("start_download", {
+        url: req.url,
+        destination,
+        hlsPlaylist: req.hlsPlaylist ?? null,
+      });
+    }
+    previousDownloadStatusesRef.current[created.id] = created.status;
+    setLiveDownloads((current) => ({ ...current, [created.id]: created }));
+    setPendingFileInfo(null);
+    req.onQueued?.(created);
+    if (mode === "start") {
+      setProgressDialogId(created.id);
+    } else {
+      // Download later: attempt to pause once worker starts (or leave queued if slots are full)
+      window.setTimeout(() => {
+        void invoke("pause_download", { id: created.id }).catch(() => {});
+      }, 150);
+    }
+  }, [pendingFileInfo]);
+
+  useEffect(() => {
     void refreshInterfaces();
   }, [refreshInterfaces]);
 
@@ -4332,6 +4549,12 @@ function App() {
         installedVersion={installedVersion}
       />
       <main className="main-content">
+        {browserHandoffNotice && (
+          <div className="download-feedback is-success" role="status">
+            {browserHandoffNotice}
+            <button type="button" className="secondary-button" onClick={() => setBrowserHandoffNotice(null)}>Dismiss</button>
+          </div>
+        )}
         {browserHandoffError && (
           <div className="download-feedback is-error" role="alert">
             {browserHandoffError}
@@ -4426,7 +4649,11 @@ function App() {
           ) : activePage === "Network Quality" ? (
             <NetworkQualityPage onAppSettingsChange={setAppSettings} />
           ) : activePage === "Download Manager" ? (
-            <DownloadManagerPage defaultDownloadDirectory={appSettings.defaultDownloadDirectory} />
+            <DownloadManagerPage
+              defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
+              onOpenFileInfoDialog={(req) => setPendingFileInfo(req)}
+              onOpenProgressDialog={(id) => setProgressDialogId(id)}
+            />
           ) : activePage === "Video Detection" ? (
             <VideoDetectionPage defaultDownloadDirectory={appSettings.defaultDownloadDirectory} />
           ) : activePage === "Settings" ? (
@@ -4454,6 +4681,36 @@ function App() {
           )
         )}
       </main>
+      {pendingFileInfo && (
+        <DownloadFileInfoDialog
+          request={pendingFileInfo}
+          defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
+          categoryDirectories={appSettings.categoryDownloadDirectories ?? {}}
+          onRememberCategoryPath={handleRememberCategoryPath}
+          onStartDownload={(dest) => handleFileInfoSubmit("start", dest)}
+          onDownloadLater={(dest) => handleFileInfoSubmit("later", dest)}
+          onCancel={() => {
+            pendingFileInfo.onDismissed?.();
+            setPendingFileInfo(null);
+          }}
+        />
+      )}
+      {progressDialogId && liveDownloads[progressDialogId] && (
+        <DownloadProgressDialog
+          entry={liveDownloads[progressDialogId]}
+          onPause={(id) => invoke("pause_download", { id })}
+          onResume={(id) => invoke("resume_download", { id })}
+          onCancelDownload={(id) => invoke("cancel_download", { id })}
+          onClose={() => setProgressDialogId(null)}
+        />
+      )}
+      {completedDialogEntry && (
+        <DownloadCompleteDialog
+          entry={completedDialogEntry}
+          onDontShowAgainChange={handleDontShowCompleteAgain}
+          onClose={() => setCompletedDialogEntry(null)}
+        />
+      )}
     </div>
   );
 }

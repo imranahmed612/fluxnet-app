@@ -11,6 +11,8 @@ import {
   downloadResourceIdentity,
   hasPendingDownloadPrompt,
   isEligibleDownload,
+  isInstagramAudioOnlyUrl,
+  isInstagramVideoOnlyUrl,
   isPartialMediaResponse,
   isExcludedDomain,
   normalizeSettings,
@@ -22,6 +24,7 @@ import {
   validateMediaMessage,
   validateUnsupportedMessage,
 } from "./media.js";
+import { createTabMessageBroker, isMessageableTabUrl } from "./tab-messaging.js";
 
 const RESOURCE_LIMIT = 100;
 const MAX_PENDING_PROMPTS = 5;
@@ -30,7 +33,228 @@ const RECONNECT_ALARM = "fluxnet-native-reconnect";
 const HEALTH_ALARM = "fluxnet-native-health-check";
 const processingMedia = new Map();
 const partialMediaResponses = new Set();
+const videoOnlyMediaResponses = new Set();
 const processingDownloadKeys = new Set();
+const inFlightHandoffIds = new Set();
+const processedHandoffIds = new Set();
+const MAX_HANDOFF_IDS = 500;
+
+let detectedResourcesQueue = Promise.resolve();
+let useBrowserLoginForDownloads = false;
+
+export async function exportSiteCookiesIfEnabled(targetUrl, loginEnabled, cookiesApi = chrome.cookies) {
+  if (loginEnabled !== true || !cookiesApi || typeof cookiesApi.getAll !== "function") {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(String(targetUrl || ""));
+  } catch {
+    return null;
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    return null;
+  }
+  try {
+    // Strictly per-site scope: only cookies matching the clicked page URL.
+    const rawCookies = await cookiesApi.getAll({ url: parsed.href });
+    if (!Array.isArray(rawCookies) || rawCookies.length === 0) {
+      return null;
+    }
+    const mapped = rawCookies
+      .filter((c) => c && typeof c.name === "string" && c.name.length > 0 && typeof c.value === "string")
+      .slice(0, 512)
+      .map((c) => ({
+        domain: String(c.domain || parsed.hostname),
+        includeSubdomains: c.hostOnly === false,
+        path: typeof c.path === "string" && c.path.startsWith("/") ? c.path : "/",
+        secure: Boolean(c.secure),
+        expirationDate: Number.isFinite(c.expirationDate) && c.expirationDate > 0
+          ? Math.floor(c.expirationDate)
+          : 0,
+        name: c.name,
+        value: c.value,
+      }));
+    return mapped.length > 0 ? mapped : null;
+  } catch {
+    return null;
+  }
+}
+
+export function updateDetectedResources(updater) {
+  const task = detectedResourcesQueue.then(async () => {
+    const { detectedResources = [] } = await chrome.storage.local.get("detectedResources");
+    const current = Array.isArray(detectedResources) ? detectedResources : [];
+    const outcome = await updater(current);
+    const nextResources = Array.isArray(outcome)
+      ? outcome
+      : (outcome && Array.isArray(outcome.resources) ? outcome.resources : null);
+    const changed = Array.isArray(outcome)
+      ? true
+      : Boolean(outcome?.changed && nextResources);
+    if (changed && nextResources) {
+      await chrome.storage.local.set({ detectedResources: nextResources });
+      if (typeof outcome?.afterCommit === "function") {
+        await outcome.afterCommit(nextResources);
+      }
+    }
+    return outcome && !Array.isArray(outcome) && "result" in outcome
+      ? outcome.result
+      : (nextResources ?? current);
+  });
+  detectedResourcesQueue = task.then(() => undefined, () => undefined);
+  return task;
+}
+
+async function readDetectedResources() {
+  await detectedResourcesQueue;
+  const { detectedResources = [] } = await chrome.storage.local.get("detectedResources");
+  return Array.isArray(detectedResources) ? detectedResources : [];
+}
+
+function isConfirmedVideoOnlyDashUrl(rawUrl, explicitTrackKind = "") {
+  if (explicitTrackKind === "video-only") return true;
+  return isInstagramVideoOnlyUrl(rawUrl);
+}
+
+function isInstagramCdnHostname(hostname) {
+  const normalized = String(hostname || "").toLowerCase();
+  return normalized === "cdninstagram.com"
+    || normalized.endsWith(".cdninstagram.com")
+    || normalized === "fbcdn.net"
+    || normalized.endsWith(".fbcdn.net");
+}
+
+function parseInstagramCanonicalIdentity(rawUrl, mediaType) {
+  if (typeof rawUrl !== "string" || !rawUrl || typeof mediaType !== "string" || !mediaType) return null;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!isInstagramCdnHostname(parsedUrl.hostname)) return null;
+  const identity = browserMediaIdentity({ url: rawUrl, mediaType });
+  if (!identity) return null;
+  const parts = identity.split("\n");
+  if (parts.length !== 3) return null;
+  const assetId = parts[2].trim();
+  if (!assetId) return null;
+  return {
+    identity,
+    origin: parsedUrl.origin,
+    pathname: parsedUrl.pathname,
+    assetId,
+  };
+}
+
+export function resolveRegisteredTabVideoResource(detectedResources, message, tabId, videoOnlyKeys = videoOnlyMediaResponses) {
+  const list = Array.isArray(detectedResources) ? detectedResources : [];
+  const exact = list.find((item) => item.tabId === tabId && item.url === message?.url);
+  if (exact) {
+    return { resource: exact, matchedByRotation: false };
+  }
+  const target = parseInstagramCanonicalIdentity(message?.url, message?.format);
+  if (!target) {
+    return { resource: null, matchedByRotation: false };
+  }
+  const hasConflictingVideoOnly = list.some((item) => {
+    if (item.tabId !== tabId) return false;
+    if (item.videoOnly !== true && !isConfirmedVideoOnlyDashUrl(item.url)) return false;
+    const itemCanonical = parseInstagramCanonicalIdentity(item.url, message.format);
+    return Boolean(itemCanonical && itemCanonical.identity === target.identity);
+  });
+  if (hasConflictingVideoOnly) {
+    return { resource: null, matchedByRotation: false, blockedVideoOnly: true };
+  }
+  const candidates = list.filter((item) => {
+    if (item.tabId !== tabId) return false;
+    if (item.downloadable !== true || item.videoOnly === true) return false;
+    if (item.mediaType !== message.format) return false;
+    if (isInstagramAudioOnlyUrl(item.url) || isConfirmedVideoOnlyDashUrl(item.url)) return false;
+    if (videoOnlyKeys?.has(partialMediaResponseKey(tabId, item.url))) return false;
+    const candidateCanonical = parseInstagramCanonicalIdentity(item.url, item.mediaType);
+    if (!candidateCanonical) return false;
+    return candidateCanonical.origin === target.origin
+      && candidateCanonical.pathname === target.pathname
+      && candidateCanonical.assetId === target.assetId
+      && candidateCanonical.identity === target.identity;
+  });
+  if (candidates.length !== 1) {
+    return { resource: null, matchedByRotation: false, ambiguous: candidates.length > 1 };
+  }
+  return { resource: candidates[0], matchedByRotation: true, canonicalIdentity: target.identity };
+}
+
+export async function markTabResourceVideoOnly(tabId, rawUrl) {
+  if (!Number.isInteger(tabId) || tabId < 0 || typeof rawUrl !== "string" || !rawUrl) return false;
+  const classified = classifyMediaUrl(rawUrl, "video/mp4", true);
+  if (!classified) return false;
+  const key = partialMediaResponseKey(tabId, classified.url);
+  videoOnlyMediaResponses.add(key);
+  if (videoOnlyMediaResponses.size > 2_000) {
+    videoOnlyMediaResponses.delete(videoOnlyMediaResponses.values().next().value);
+  }
+  const targetIdentity = browserMediaIdentity({ url: classified.url, mediaType: "mp4" });
+  return updateDetectedResources((detectedResources) => {
+    let changed = false;
+    const updated = detectedResources.map((item) => {
+      const itemIdentity = browserMediaIdentity({ ...item, mediaType: item.videoOnly ? "mp4" : item.mediaType });
+      if (item.tabId === tabId && itemIdentity === targetIdentity && (item.downloadable !== false || item.videoOnly !== true)) {
+        changed = true;
+        return {
+          ...item,
+          mediaType: "unsupported-video",
+          downloadable: false,
+          videoOnly: true,
+          manifestStatus: "Instagram supplied a video-only DASH stream without audio; complete video download is unavailable.",
+        };
+      }
+      return item;
+    });
+    if (!changed) {
+      return { changed: false, resources: detectedResources, result: false };
+    }
+    const deduped = deduplicateResources(updated).slice(0, RESOURCE_LIMIT);
+    return {
+      changed: true,
+      resources: deduped,
+      result: true,
+      afterCommit: async (committed) => {
+        await updateBadge(committed.filter((r) => r.downloadable).length);
+        void chrome.runtime.sendMessage({ type: "fluxnet:resource-updated" }).catch(() => {});
+      },
+    };
+  });
+}
+const FLUXNET_BG_BUILD_ID = "phase-a1-diag-v3";
+const tabMessenger = createTabMessageBroker({ tabsApi: chrome.tabs });
+const MAX_DIAG_EVENTS = 60;
+let diagWriteQueue = Promise.resolve();
+
+function recordBgDiag(context, event, payload = {}) {
+  try {
+    console.warn(`[FluxNet-Diag][${context}]`, event, payload);
+  } catch {
+    // ignore
+  }
+  diagWriteQueue = diagWriteQueue.then(async () => {
+    const { fluxnetDiagnostics = {} } = await chrome.storage.local.get("fluxnetDiagnostics");
+    const events = Array.isArray(fluxnetDiagnostics.events) ? fluxnetDiagnostics.events : [];
+    events.push({ at: Date.now(), context, event, payload });
+    const next = {
+      build: FLUXNET_BG_BUILD_ID,
+      backgroundStarted: true,
+      contentStarted: fluxnetDiagnostics.contentStarted === true || (context === "content" && event === "content-start"),
+      bridgeStarted: fluxnetDiagnostics.bridgeStarted === true || event === "mse-bridge-ready" || event === "mse-video-source",
+      updatedAt: Date.now(),
+      events: events.slice(-MAX_DIAG_EVENTS),
+    };
+    await chrome.storage.local.set({ fluxnetDiagnostics: next });
+  }).catch(() => {});
+}
+
+recordBgDiag("BG", "background-start", { build: FLUXNET_BG_BUILD_ID });
 let promptCreationQueue = Promise.resolve();
 let userDownloadIntentQueue = Promise.resolve();
 let downloadIdClaimQueue = Promise.resolve();
@@ -61,6 +285,9 @@ function sendNativeMessage(message) {
         void chrome.storage.local.set({ fluxnetConnected: false });
         reject(new Error(response?.message || "FluxNet rejected the message."));
       } else {
+        if (typeof response.useBrowserLogin === "boolean") {
+          useBrowserLoginForDownloads = response.useBrowserLogin;
+        }
         void chrome.storage.local.set({ fluxnetConnected: true, reconnectAttempt: 0 });
         void chrome.alarms.clear(RECONNECT_ALARM);
         void chrome.alarms.create(HEALTH_ALARM, { delayInMinutes: 2 });
@@ -109,18 +336,28 @@ async function updateBadge(count) {
   await chrome.action.setBadgeText({ text: count > 0 ? String(Math.min(count, 99)) : "" });
 }
 
-async function rememberResource(resource) {
-  const { detectedResources = [] } = await chrome.storage.local.get("detectedResources");
-  if (partialMediaResponses.has(partialMediaResponseKey(resource.tabId, resource.url))) return false;
-  const next = deduplicateResources([resource, ...detectedResources]).slice(0, RESOURCE_LIMIT);
-  await chrome.storage.local.set({ detectedResources: next });
-  await updateBadge(next.length);
-  const identity = browserMediaIdentity(resource);
-  const previous = detectedResources.find((item) => browserMediaIdentity(item) === identity);
-  return !previous
-    || previous.tabId !== resource.tabId
-    || (resource.downloadable === true && previous.downloadable !== true)
-    || (resource.hlsPlaylist && !previous.hlsPlaylist);
+export async function rememberResource(resource) {
+  const remembered = await updateDetectedResources((detectedResources) => {
+    if (partialMediaResponses.has(partialMediaResponseKey(resource.tabId, resource.url))) {
+      return { changed: false, resources: detectedResources, result: { saved: false, isNew: false } };
+    }
+    const next = deduplicateResources([resource, ...detectedResources]).slice(0, RESOURCE_LIMIT);
+    const identity = browserMediaIdentity(resource);
+    const previous = detectedResources.find((item) => browserMediaIdentity(item) === identity);
+    const isNew = !previous
+      || previous.tabId !== resource.tabId
+      || (resource.downloadable === true && previous.downloadable !== true)
+      || Boolean(resource.hlsPlaylist && !previous.hlsPlaylist);
+    return {
+      changed: true,
+      resources: next,
+      result: { saved: true, isNew },
+      afterCommit: async (committed) => {
+        await updateBadge(committed.length);
+      },
+    };
+  });
+  return remembered.saved ? remembered.isNew : false;
 }
 
 async function fetchManifestDetails(resource) {
@@ -208,9 +445,9 @@ async function detectMedia(candidate, sender) {
   if (!Number.isInteger(sender.tab?.id) || sender.tab.id < 0) return false;
   const settings = await getSettings();
   if (!settings.automaticVideoDetection) return false;
-  if (partialMediaResponses.has(partialMediaResponseKey(sender.tab.id, candidate.url))) return false;
   const classified = classifyMediaUrl(candidate.url, candidate.mimeType, candidate.playableVideo === true);
   if (!classified) return false;
+  if (partialMediaResponses.has(partialMediaResponseKey(sender.tab.id, classified.url))) return false;
   const mediaKey = `${sender.tab.id}:${classified.url}`;
   const activeProcessing = processingMedia.get(mediaKey);
   if (activeProcessing) {
@@ -240,10 +477,20 @@ async function processMediaCandidate(candidate, sender, classified, processing, 
     return false;
   }
   if (isExcludedDomain(pageDomain, settings.excludedDomains)) return false;
+  const isVideoOnly = candidate.videoOnly === true
+    || isConfirmedVideoOnlyDashUrl(classified.url, candidate.trackKind)
+    || videoOnlyMediaResponses.has(partialMediaResponseKey(sender.tab.id, classified.url));
   const resource = {
     ...classified,
+    ...(isVideoOnly ? {
+      mediaType: "unsupported-video",
+      downloadable: false,
+      videoOnly: true,
+      manifestStatus: "Instagram supplied a video-only DASH stream without audio; complete video download is unavailable.",
+    } : {}),
     pageTitle: String(candidate.pageTitle || sender.tab.title || "").slice(0, 512),
     pageDomain,
+    pageUrl: sourceUrl.slice(0, 2048),
     tabId: sender.tab.id,
     observedBytes: Number.isSafeInteger(candidate.observedBytes) && candidate.observedBytes > 0 ? candidate.observedBytes : null,
     width: Number.isInteger(candidate.width) && candidate.width > 0 ? candidate.width : null,
@@ -286,24 +533,25 @@ async function processMediaCandidate(candidate, sender, classified, processing, 
     resource.hlsPlaylist = null;
     resource.manifestStatus = "The HLS playlist is not associated with a detected video player.";
   }
-  if (!classified.downloadable && !resource.downloadable && !resource.fromPlayer
-    && !resource.manifestVariants.some((variant) => variant.video === true)) return false;
-  if (partialMediaResponses.has(partialMediaResponseKey(sender.tab.id, candidate.url))) return false;
+  if (!isVideoOnly && !classified.downloadable && !resource.downloadable && !resource.fromPlayer
+    && !resource.manifestVariants?.some((variant) => variant.video === true)) return false;
+  if (partialMediaResponses.has(partialMediaResponseKey(sender.tab.id, resource.url))) return false;
+  if (isInstagramAudioOnlyUrl(resource.url)) return false;
   if (resource.downloadable && !validateMediaMessage(resource)) {
     throw new Error("The detected video source did not pass validation.");
   }
-  if (classified.mediaType === "unsupported-video" && !validateUnsupportedMessage(resource)) {
+  if (!isVideoOnly && classified.mediaType === "unsupported-video" && !validateUnsupportedMessage(resource)) {
     throw new Error("The detected video source did not pass validation.");
   }
   const isNew = await rememberResource(resource);
-  if (partialMediaResponses.has(partialMediaResponseKey(sender.tab.id, candidate.url))) return false;
+  if (partialMediaResponses.has(partialMediaResponseKey(sender.tab.id, resource.url))) return false;
   if (isNew) {
     void chrome.runtime.sendMessage({ type: "fluxnet:resource-updated" }).catch((error) => {
       console.debug("FluxNet popup is not open to receive the new resource:", error);
     });
   }
   if (settings.videoOverlay) {
-    void chrome.tabs.sendMessage(sender.tab.id, {
+    void tabMessenger.sendToTab(sender.tab.id, {
       type: "fluxnet:resource-confirmed",
       url: resource.url,
       mediaType: resource.mediaType,
@@ -311,9 +559,15 @@ async function processMediaCandidate(candidate, sender, classified, processing, 
       manifestVariants: resource.manifestVariants || [],
       manifestAudioTracks: resource.manifestAudioTracks || [],
       downloadable: resource.downloadable === true,
+      videoOnly: resource.videoOnly === true,
       hlsPlaylist: resource.hlsPlaylist || null,
       manifestStatus: resource.manifestStatus || "",
-    }).catch((error) => console.debug("FluxNet could not attach the video overlay:", error));
+    }, {
+      tabUrl: sender.tab.url || "",
+      expectedUrl: sender.tab.url || "",
+      queueOnUnavailable: true,
+      retryOnMissingReceiver: true,
+    });
   }
   return true;
 }
@@ -436,7 +690,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === "fluxnet:open-media-prompt") {
     void (async () => {
-      const { detectedResources = [] } = await chrome.storage.local.get("detectedResources");
+      const detectedResources = await readDetectedResources();
       const resource = detectedResources.find((item) => item.url === message.url);
       if (!resource || !resource.downloadable) throw new Error("Media resource is no longer available.");
       await createPrompt({ id: `media-${crypto.randomUUID()}`, kind: "media", resource });
@@ -451,30 +705,243 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!Number.isInteger(sender.tab?.id) || sender.tab.id < 0) {
         throw new Error("The source browser tab is no longer available.");
       }
-      const { detectedResources = [] } = await chrome.storage.local.get("detectedResources");
-      const resource = detectedResources.find((item) => item.url === message.url);
-      if (!resource || resource.tabId !== sender.tab.id || !resource.downloadable || resource.mediaType !== message.format
-        || !validateMediaMessage(resource)) {
-        throw new Error("The selected video format is no longer available.");
+      const handoffId = typeof message.handoffId === "string" ? message.handoffId.trim().slice(0, 128) : "";
+      if (handoffId && (inFlightHandoffIds.has(handoffId) || processedHandoffIds.has(handoffId))) {
+        return { ok: true, duplicateHandoff: true, handoffId };
       }
-      const download = {
-        url: resource.url,
-        mediaType: resource.mediaType,
-        downloadable: resource.downloadable === true,
-        pageTitle: resource.pageTitle,
-        pageDomain: resource.pageDomain,
-        tabId: sender.tab.id,
-        filename: createVideoDownloadFilename(resource),
-        mimeType: resource.mimeType || null,
-        totalBytes: null,
-        observedBytes: resource.observedBytes ?? null,
-        width: resource.width ?? null,
-        height: resource.height ?? null,
-        hlsPlaylist: resource.hlsPlaylist ?? null,
-      };
-      if (!validateDownloadMessage(download)) throw new Error("The selected video did not pass download validation.");
-      await sendNativeMessage(createNativeMessage("sendDownload", download));
-      return { ok: true };
+      if (handoffId) inFlightHandoffIds.add(handoffId);
+      try {
+        // Path A: Website video handoff (routes page URL through FluxNet yt-dlp + FFmpeg split merge)
+        if (message.format === "website-video") {
+          let parsedTarget;
+          try {
+            parsedTarget = new URL(String(message.url || ""));
+          } catch {
+            throw new Error("The selected video page URL is invalid.");
+          }
+          if (!["http:", "https:"].includes(parsedTarget.protocol) || parsedTarget.username || parsedTarget.password) {
+            throw new Error("Only public HTTP/HTTPS video page URLs are supported.");
+          }
+          const pageTitle = typeof message.pageTitle === "string" && message.pageTitle.trim()
+            ? message.pageTitle.trim().slice(0, 512)
+            : String(sender.tab.title || "Video").slice(0, 512);
+          const pageDomain = parsedTarget.hostname.slice(0, 512);
+          const pageUrl = typeof message.pageUrl === "string" && message.pageUrl
+            ? message.pageUrl.slice(0, 2048)
+            : parsedTarget.href.slice(0, 2048);
+          const fallbackUrl = typeof message.fallbackUrl === "string" && /^https?:\/\//i.test(message.fallbackUrl)
+            ? message.fallbackUrl.slice(0, 8192)
+            : null;
+          const filename = createVideoDownloadFilename({
+            url: parsedTarget.href,
+            mediaType: "mp4",
+            pageTitle,
+            pageDomain,
+            pageUrl,
+            shortcode: typeof message.shortcode === "string" ? message.shortcode : "",
+            creator: typeof message.creator === "string" ? message.creator : "",
+          });
+          let loginEnabled = useBrowserLoginForDownloads === true;
+          try {
+            const pingResp = await sendNativeMessage({ action: "ping" });
+            loginEnabled = pingResp?.useBrowserLogin === true;
+          } catch {
+            // Fall back to cached setting if ping fails; sendDownload will still report the connection error.
+          }
+          const siteCookies = await exportSiteCookiesIfEnabled(parsedTarget.href, loginEnabled);
+          const download = {
+            handoffId: handoffId || null,
+            url: parsedTarget.href,
+            mediaType: "website-video",
+            downloadable: true,
+            pageTitle,
+            pageDomain,
+            pageUrl,
+            fallbackUrl,
+            videoId: typeof message.videoId === "string" ? message.videoId.slice(0, 128) : null,
+            sourceId: `website-video:${parsedTarget.href}`,
+            tabId: sender.tab.id,
+            filename,
+            mimeType: null,
+            totalBytes: null,
+            observedBytes: null,
+            width: Number.isInteger(message.width) && message.width > 0 ? message.width : null,
+            height: Number.isInteger(message.height) && message.height > 0 ? message.height : null,
+            hlsPlaylist: null,
+            ...(siteCookies ? { cookies: siteCookies } : {}),
+          };
+          if (!validateDownloadMessage(download)) {
+            throw new Error("The selected website video did not pass download validation.");
+          }
+          await sendNativeMessage(createNativeMessage("sendDownload", download));
+          if (handoffId) {
+            processedHandoffIds.add(handoffId);
+            if (processedHandoffIds.size > MAX_HANDOFF_IDS) {
+              processedHandoffIds.delete(processedHandoffIds.values().next().value);
+            }
+          }
+          return { ok: true, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
+        }
+
+        // Path B: Explicit user-selected video-only fallback stream (e.g. when audio is unavailable)
+        if (message.format === "video-only" && message.videoOnly === true) {
+          let parsedTarget;
+          try {
+            parsedTarget = new URL(String(message.url || ""));
+          } catch {
+            throw new Error("The video-only stream URL is invalid.");
+          }
+          if (!["http:", "https:"].includes(parsedTarget.protocol) || parsedTarget.username || parsedTarget.password) {
+            throw new Error("Only public HTTP/HTTPS media URLs are supported.");
+          }
+          if (isInstagramAudioOnlyUrl(parsedTarget.href)) {
+            throw new Error("Instagram supplied an audio-only DASH track, not a video source.");
+          }
+          const tabUrl = sender.tab.url || "";
+          let pageDomain = parsedTarget.hostname.slice(0, 512);
+          try { pageDomain = new URL(tabUrl).hostname.slice(0, 512); } catch { /* fallback */ }
+          const pageTitle = typeof message.pageTitle === "string" && message.pageTitle.trim()
+            ? message.pageTitle.trim().slice(0, 512)
+            : String(sender.tab.title || "Video").slice(0, 512);
+          const pageUrl = typeof message.pageUrl === "string" && message.pageUrl
+            ? message.pageUrl.slice(0, 2048)
+            : tabUrl.slice(0, 2048);
+          const filename = createVideoDownloadFilename({
+            url: parsedTarget.href,
+            mediaType: "mp4",
+            pageTitle,
+            pageDomain,
+            pageUrl,
+            shortcode: typeof message.shortcode === "string" ? message.shortcode : "",
+            creator: typeof message.creator === "string" ? message.creator : "",
+          });
+          const download = {
+            handoffId: handoffId || null,
+            url: parsedTarget.href,
+            mediaType: "video-only",
+            videoOnly: true,
+            downloadable: true,
+            pageTitle,
+            pageDomain,
+            pageUrl,
+            videoId: typeof message.videoId === "string" ? message.videoId.slice(0, 128) : null,
+            sourceId: `video-only:${parsedTarget.href}`,
+            tabId: sender.tab.id,
+            filename,
+            mimeType: "video/mp4",
+            totalBytes: null,
+            observedBytes: null,
+            width: Number.isInteger(message.width) && message.width > 0 ? message.width : null,
+            height: Number.isInteger(message.height) && message.height > 0 ? message.height : null,
+            hlsPlaylist: null,
+          };
+          if (!validateDownloadMessage(download)) {
+            throw new Error("The selected video-only stream did not pass download validation.");
+          }
+          await sendNativeMessage(createNativeMessage("sendDownload", download));
+          if (handoffId) {
+            processedHandoffIds.add(handoffId);
+            if (processedHandoffIds.size > MAX_HANDOFF_IDS) {
+              processedHandoffIds.delete(processedHandoffIds.values().next().value);
+            }
+          }
+          return { ok: true, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
+        }
+
+        const detectedResources = await readDetectedResources();
+        const lookup = resolveRegisteredTabVideoResource(detectedResources, message, sender.tab.id, videoOnlyMediaResponses);
+        const resource = lookup.resource;
+        if (isInstagramAudioOnlyUrl(message.url) || (resource && isInstagramAudioOnlyUrl(resource.url))) {
+          throw new Error("Instagram supplied an audio-only DASH track, not a complete video source.");
+        }
+        if (lookup.blockedVideoOnly
+          || isConfirmedVideoOnlyDashUrl(message.url, message.trackKind)
+          || (resource && (resource.videoOnly === true || isConfirmedVideoOnlyDashUrl(resource.url, message.trackKind)))
+          || videoOnlyMediaResponses.has(partialMediaResponseKey(sender.tab.id, message.url))) {
+          throw new Error("Instagram supplied a video-only DASH track without audio, not a complete video source.");
+        }
+        if (!resource || !resource.downloadable || resource.mediaType !== message.format
+          || !validateMediaMessage(resource)) {
+          throw new Error("The selected video format is no longer available.");
+        }
+        const expectedSourceId = `${resource.mediaType}:${resource.url}`;
+        if (typeof message.sourceId === "string" && message.sourceId) {
+          if (lookup.matchedByRotation) {
+            const prefix = `${resource.mediaType}:`;
+            const sourceUrl = message.sourceId.startsWith(prefix) ? message.sourceId.slice(prefix.length) : "";
+            const sourceCanonical = parseInstagramCanonicalIdentity(sourceUrl, resource.mediaType);
+            if (!sourceCanonical || sourceCanonical.identity !== lookup.canonicalIdentity) {
+              throw new Error("The selected video source no longer matches the detected media identity.");
+            }
+          } else if (message.sourceId !== expectedSourceId) {
+            throw new Error("The selected video source no longer matches the detected media identity.");
+          }
+        }
+        const selectedWidth = Number.isInteger(message.width) && message.width > 0
+          ? message.width
+          : (resource.width ?? null);
+        const selectedHeight = Number.isInteger(message.height) && message.height > 0
+          ? message.height
+          : (resource.height ?? null);
+        const pageTitle = typeof message.pageTitle === "string" && message.pageTitle.trim()
+          ? message.pageTitle.trim().slice(0, 512)
+          : resource.pageTitle;
+        const pageUrl = typeof message.pageUrl === "string" && message.pageUrl
+          ? message.pageUrl.slice(0, 2048)
+          : (resource.pageUrl || sender.tab.url || "");
+        const filename = createVideoDownloadFilename({
+          ...resource,
+          pageTitle,
+          pageUrl,
+          shortcode: typeof message.shortcode === "string" ? message.shortcode : "",
+          creator: typeof message.creator === "string" ? message.creator : "",
+        });
+        const download = {
+          handoffId: handoffId || null,
+          url: resource.url,
+          mediaType: resource.mediaType,
+          downloadable: resource.downloadable === true,
+          pageTitle,
+          pageDomain: resource.pageDomain,
+          pageUrl,
+          videoId: typeof message.videoId === "string" ? message.videoId.slice(0, 128) : null,
+          sourceId: expectedSourceId,
+          tabId: sender.tab.id,
+          filename,
+          mimeType: resource.mimeType || null,
+          totalBytes: null,
+          observedBytes: resource.observedBytes ?? null,
+          width: selectedWidth,
+          height: selectedHeight,
+          hlsPlaylist: resource.hlsPlaylist ?? null,
+        };
+        if (!validateDownloadMessage(download)) throw new Error("The selected video did not pass download validation.");
+        try {
+          const parsed = new URL(download.url);
+          const pathTail = parsed.pathname.split("/").filter(Boolean).slice(-2).join("/");
+          recordBgDiag("BG", "sendDownload", {
+            tabId: sender.tab.id,
+            handoffId: download.handoffId,
+            videoId: download.videoId,
+            pathTail,
+            filename: download.filename,
+            width: download.width,
+            height: download.height,
+          });
+        } catch {
+          // ignore diagnostic formatting errors
+        }
+        await sendNativeMessage(createNativeMessage("sendDownload", download));
+        if (handoffId) {
+          processedHandoffIds.add(handoffId);
+          if (processedHandoffIds.size > MAX_HANDOFF_IDS) {
+            processedHandoffIds.delete(processedHandoffIds.values().next().value);
+          }
+        }
+        return { ok: true, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
+      } finally {
+        if (handoffId) inFlightHandoffIds.delete(handoffId);
+      }
     })().then(sendResponse).catch((error) => {
       console.error("Could not start the selected FluxNet video download:", error);
       sendResponse({ ok: false, error: error.message });
@@ -512,9 +979,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     return true;
   }
+  if (message?.type === "fluxnet:media-video-only") {
+    void markTabResourceVideoOnly(sender.tab?.id, message.url)
+      .then((updated) => sendResponse({ ok: true, updated }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (message?.type === "fluxnet:diag-event") {
+    const context = typeof message.context === "string" ? message.context.slice(0, 32) : "content";
+    const event = typeof message.event === "string" ? message.event.slice(0, 64) : "event";
+    recordBgDiag(context, event, {
+      tabId: sender.tab?.id ?? null,
+      ...(message.payload && typeof message.payload === "object" ? message.payload : {}),
+    });
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message?.type === "fluxnet:content-ready") {
+    if (Number.isInteger(sender.tab?.id) && sender.tab.id >= 0) {
+      void tabMessenger.handleContentReady(sender.tab.id, sender.tab.url || message.url || "")
+        .then((result) => sendResponse({ ok: true, ...result }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    sendResponse({ ok: false });
+    return false;
+  }
   if (message?.type === "fluxnet:scan-results") {
-    void chrome.storage.local.get("detectedResources")
-      .then(({ detectedResources = [] }) => sendResponse(detectedResources));
+    void readDetectedResources()
+      .then((detectedResources) => sendResponse(detectedResources));
     return true;
   }
   return false;
@@ -563,31 +1056,40 @@ chrome.webRequest.onBeforeRequest.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    if (isInstagramAudioOnlyUrl(details.url)) return;
     if (isPartialMediaResponse(details.url, details.statusCode, details.responseHeaders || [])) {
       const key = partialMediaResponseKey(details.tabId, details.url);
       partialMediaResponses.add(key);
       if (partialMediaResponses.size > 2_000) partialMediaResponses.delete(partialMediaResponses.values().next().value);
-      void chrome.tabs.sendMessage(details.tabId, {
+      void tabMessenger.sendToTab(details.tabId, {
         type: "fluxnet:resource-rejected",
         url: details.url,
-        reason: "Instagram returned a partial byte-range response. FluxNet needs a complete MP4 source.",
-      }).catch(() => {});
-      void chrome.storage.local.get("detectedResources").then(async ({ detectedResources = [] }) => {
+        reason: "Instagram returned an invalid or unrecoverable partial media response.",
+      }, { queueOnUnavailable: true });
+      void updateDetectedResources((detectedResources) => {
         const rejectedIdentity = browserMediaIdentity({ url: details.url, mediaType: "mp4" });
         const next = detectedResources.filter((resource) => !(resource.tabId === details.tabId
           && resource.mediaType === "mp4"
           && browserMediaIdentity(resource) === rejectedIdentity));
-        if (next.length !== detectedResources.length) {
-          await chrome.storage.local.set({ detectedResources: next });
-          await updateBadge(next.length);
-          void chrome.runtime.sendMessage({ type: "fluxnet:resource-updated" });
+        if (next.length === detectedResources.length) {
+          return { changed: false, resources: detectedResources, result: false };
         }
+        return {
+          changed: true,
+          resources: next,
+          result: true,
+          afterCommit: async (committed) => {
+            await updateBadge(committed.length);
+            void chrome.runtime.sendMessage({ type: "fluxnet:resource-updated" }).catch(() => {});
+          },
+        };
       }).catch((error) => console.debug("FluxNet could not discard a partial media response:", error));
       return;
     }
     const header = details.responseHeaders?.find((item) => item.name.toLowerCase() === "content-type");
     const mimeType = header?.value?.split(";")[0]?.trim() || "";
-    if (!/^video\//i.test(mimeType)) return;
+    if (!/^(?:video|audio)\//i.test(mimeType)) return;
+    partialMediaResponses.delete(partialMediaResponseKey(details.tabId, details.url));
     void chrome.tabs.get(details.tabId).then((tab) => (
       detectMedia({ url: details.url, mimeType, pageTitle: tab.title }, { tab })
     )).catch((error) => console.debug("FluxNet could not inspect the requesting tab:", error));
@@ -601,16 +1103,32 @@ chrome.downloads.onCreated.addListener((item) => {
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
-  void chrome.tabs.sendMessage(tabId, { type: "fluxnet:collect" }).catch((error) => {
-    console.debug("FluxNet content script is not available in the active tab:", error);
-  });
+  void tabMessenger.handleTabActivated(tabId);
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === "complete" || changeInfo.url) {
-    void chrome.tabs.sendMessage(tabId, { type: "fluxnet:collect" }).catch((error) => {
-      console.debug("FluxNet content script is not available after navigation:", error);
-    });
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  void tabMessenger.handleTabUpdated(tabId, changeInfo, tab);
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabMessenger.handleTabRemoved(tabId);
+  const prefix = `${tabId}:`;
+  for (const key of partialMediaResponses) {
+    if (key.startsWith(prefix)) partialMediaResponses.delete(key);
+  }
+  for (const key of videoOnlyMediaResponses) {
+    if (key.startsWith(prefix)) videoOnlyMediaResponses.delete(key);
+  }
+});
+
+chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  tabMessenger.handleTabReplaced(addedTabId, removedTabId);
+  const prefix = `${removedTabId}:`;
+  for (const key of partialMediaResponses) {
+    if (key.startsWith(prefix)) partialMediaResponses.delete(key);
+  }
+  for (const key of videoOnlyMediaResponses) {
+    if (key.startsWith(prefix)) videoOnlyMediaResponses.delete(key);
   }
 });
 
@@ -628,14 +1146,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
   const settings = normalizeSettings(changes.settings.newValue);
   void chrome.tabs.query({}).then((tabs) => {
     tabs.forEach((tab) => {
-      if (!tab.id) return;
-      void chrome.tabs.sendMessage(tab.id, { type: "fluxnet:settings", settings }).catch((error) => {
-        console.debug("FluxNet settings could not reach a tab content script:", error);
-      });
+      if (!Number.isInteger(tab.id) || tab.id < 0 || !isMessageableTabUrl(tab.url)) return;
+      void tabMessenger.sendToTab(tab.id, { type: "fluxnet:settings", settings }, { tabUrl: tab.url });
     });
   }).catch((error) => console.error("Could not update settings in open tabs:", error));
 });
 
-void chrome.storage.local.get("detectedResources")
-  .then(({ detectedResources = [] }) => updateBadge(detectedResources.length))
+void readDetectedResources()
+  .then((detectedResources) => updateBadge(detectedResources.length))
   .catch((error) => console.error("Could not initialize FluxNet badge:", error));

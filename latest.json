@@ -1,10 +1,10 @@
 {
     "platforms": {
         "windows-x86_64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOXdTRGVZUUJjSG1wNmx0MHdmWkRWckJMTDlGSXJxV1hKSlJoNmpZVytYRUVDcU9DRHFvZnZIKzhPQmdqOGJhZHg1RHd0MWhiVERxSVRqRnB6NWtXakEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODgyMjk3CWZpbGU6Rmx1eE5ldF8wLjEuM194NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjMKc25uV3IvKzM5WWZMMWlzd2dBclBCYzVJRTczSUdoeTVjNUNSUGhSMU5uM1hJd2tJK2w5OEw1cWNlb0t4Nng3NjR4YjNKeVIrQlNkZEwvWFJQNWVHQ2c9PQo=",
-            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.1.3/FluxNet_0.1.3_x64-setup.exe"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOTFSbVlIZkdrbWFidTJpRVI5bU4rMFlUUGZlanRMdnFsSmNhL1ZucndTaElIYVg5SUFTUmJsU3lsaCt4WmQzUHEwR3VDSFhHSkQ2cWk3R1dwS3h1SVE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjI0MzY4CWZpbGU6Rmx1eE5ldF8wLjEuNF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjQKdW05Y2lxSERuZzZjTGRzOWI2K1FQcGRkMFpTMXpkM2h5T1VNWUN3STNSekFtTVJJSWl0dFRFMXpINXF6djZIZU1GNUxCMlFsRTYrS0xuSHUzQ09lREE9PQo=",
+            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.1.4/FluxNet_0.1.4_x64-setup.exe"
         }
     },
-    "version": "0.1.3",
-    "notes": "FluxNet v0.1.3 release"
+    "version": "0.1.4",
+    "notes": "FluxNet v0.1.4 — universal video detection on any site; opt-in browser-login cookie support for logged-in videos (Settings → Downloads, default OFF); IDM-style Download File Info, live progress, and Download complete dialogs; fixed downloads failing at completion (pipe-cap fix); clearer errors when a video needs login."
 }

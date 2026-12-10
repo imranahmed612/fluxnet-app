@@ -428,7 +428,7 @@ function attachConfirmedVideoResources() {
           registered: true,
         }] : undefined),
       manifestStatus: videoOnly
-        ? "Video-only DASH detected in browser. FluxNet will merge audio + video via yt-dlp + FFmpeg, or select Video-only below."
+        ? "Video-only DASH detected in browser. FluxNet will fetch complete audio and video, or choose Video only below."
         : matchedResource.manifestStatus,
     })) {
       matchedResource.attachedVideo = candidate.video;
@@ -691,22 +691,45 @@ function updateSelector(overlay) {
       ? overlay.availableSources
       : [{ url: overlay.url, mediaType: classified.mediaType, width: overlay.width, height: overlay.height, registered: overlay.websiteVideo === true }];
     const availableFormats = [...new Set(sources.map((source) => source.mediaType))];
+    const websiteSource = sources.find((source) => source.mediaType === "website-video");
+    const websiteHeight = websiteSource?.height || overlay.height || overlay.video?.videoHeight || null;
+    const qualityChoices = availableFormats.includes("website-video")
+      && typeof globalThis.FluxNetVideoSources?.buildQualityChoices === "function"
+      ? globalThis.FluxNetVideoSources.buildQualityChoices(websiteHeight)
+      : [];
+    const formatOptionValues = [];
     for (const mediaType of availableFormats) {
+      if (mediaType === "website-video" && qualityChoices.length) {
+        for (const choice of qualityChoices) {
+          const option = document.createElement("option");
+          option.value = choice.value;
+          option.textContent = choice.label;
+          format.append(option);
+          formatOptionValues.push(choice.value);
+        }
+        continue;
+      }
       const option = document.createElement("option");
       option.value = mediaType;
       option.textContent = mediaType === "website-video"
-        ? "MP4 (auto audio + video)"
+        ? "Video — Best available"
         : mediaType === "video-only"
           ? "MP4 (video only)"
           : mediaType.toUpperCase();
       format.append(option);
+      formatOptionValues.push(mediaType);
     }
-    format.value = availableFormats.includes(requestedFormat)
+    format.value = formatOptionValues.includes(requestedFormat)
       ? requestedFormat
-      : availableFormats.includes("website-video")
-        ? "website-video"
-        : availableFormats.includes("mp4") ? "mp4" : availableFormats[0];
-    const formatSources = sources.filter((source) => source.mediaType === format.value);
+      : qualityChoices.length
+        ? qualityChoices[0].value
+        : availableFormats.includes("website-video")
+          ? "website-video"
+          : availableFormats.includes("mp4") ? "mp4" : availableFormats[0];
+    const effectiveFormatType = format.value.startsWith("website-video:")
+      ? "website-video"
+      : format.value;
+    const formatSources = sources.filter((source) => source.mediaType === effectiveFormatType);
     const uniqueSources = [...new Map(formatSources.map((source) => [
       `${source.width || ""}x${source.height || ""}:${source.url}`,
       source,
@@ -773,6 +796,42 @@ function updateSelector(overlay) {
   syncContentDomDiag("selector-unavailable");
 }
 
+const OVERLAY_BUTTON_SIZE = 28;
+const OVERLAY_EDGE_PADDING = 8;
+
+function resolveOverlayContainer(video) {
+  const parent = video?.parentElement;
+  if (!parent || parent === document.body || parent === document.documentElement) {
+    return null;
+  }
+  if (typeof getComputedStyle === "function") {
+    try {
+      const pos = getComputedStyle(parent).position;
+      if (!pos || pos === "static") {
+        parent.style.position = "relative";
+      }
+    } catch {
+      // ignore computed style errors
+    }
+  } else if (parent.style && !parent.style.position) {
+    parent.style.position = "relative";
+  }
+  return parent;
+}
+
+function attachOverlayHost(video, host) {
+  const container = resolveOverlayContainer(video);
+  if (container) {
+    host.style.cssText = "position:absolute;z-index:20;pointer-events:none;width:28px;height:28px";
+    container.append(host);
+    return container;
+  }
+  // Fallback only for headless/mock environments where <video> has no parent container
+  host.style.cssText = "position:absolute;z-index:20;pointer-events:none;width:28px;height:28px";
+  document.documentElement.append(host);
+  return null;
+}
+
 function positionOverlays() {
   /* DEV_DIAGNOSTICS_START */
   overlayDiagnostic("positionOverlays", () => ({
@@ -812,25 +871,34 @@ function positionOverlays() {
       overlays.delete(video);
       continue;
     }
+    if (overlay.container !== video.parentElement && video.parentElement && video.parentElement !== document.body && video.parentElement !== document.documentElement) {
+      overlay.container = attachOverlayHost(video, overlay.host);
+    }
     const rect = video.getBoundingClientRect();
     if (rect.width < 80 || rect.height < 50 || rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) {
       overlay.host.hidden = true;
       continue;
     }
     overlay.host.hidden = false;
-    const width = overlay.host.getBoundingClientRect().width || 100;
-    const height = overlay.host.getBoundingClientRect().height || 34;
-    const rightPosition = rect.right + 8;
-    const leftPosition = rect.left - width - 8;
-    const availableLeft = Math.max(8, innerWidth - width - 8);
-    const left = rightPosition + width <= innerWidth - 8
-      ? rightPosition
-      : leftPosition >= 8 ? leftPosition : Math.min(availableLeft, Math.max(8, rect.left + 8));
-    const top = rect.top + height <= innerHeight - 8
-      ? Math.max(8, rect.top)
-      : Math.max(8, Math.min(innerHeight - height - 8, rect.bottom - height));
-    overlay.host.style.left = `${left}px`;
-    overlay.host.style.top = `${top}px`;
+    const width = OVERLAY_BUTTON_SIZE;
+    const height = OVERLAY_BUTTON_SIZE;
+    const pad = OVERLAY_EDGE_PADDING;
+    if (overlay.container && typeof overlay.container.getBoundingClientRect === "function") {
+      const containerRect = overlay.container.getBoundingClientRect();
+      const relLeft = rect.left - containerRect.left;
+      const relTop = rect.top - containerRect.top;
+      const minLeft = relLeft + pad;
+      const maxLeft = Math.max(minLeft, relLeft + rect.width - width - pad);
+      const minTop = relTop + pad;
+      const maxTop = Math.max(minTop, relTop + rect.height - height - pad);
+      overlay.host.style.left = `${Math.round(maxLeft)}px`;
+      overlay.host.style.top = `${Math.round(Math.min(maxTop, minTop))}px`;
+    } else {
+      const left = Math.max(rect.left + pad, rect.right - width - pad);
+      const top = Math.min(Math.max(rect.top + pad, rect.top), Math.max(rect.top, rect.bottom - height - pad));
+      overlay.host.style.left = `${Math.round(left)}px`;
+      overlay.host.style.top = `${Math.round(top)}px`;
+    }
   }
 }
 
@@ -872,16 +940,15 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
   if (!overlay) {
     const host = document.createElement("div");
     host.dataset.fluxnetVideoOverlay = "true";
-    host.style.cssText = "position:fixed;z-index:2147483646;pointer-events:none";
     const shadow = host.attachShadow({ mode: "closed" });
     shadow.innerHTML = `
       <style>
         :host{font:12px "Segoe UI",sans-serif;color:#e5f6f7}
         button,select{font:inherit}
-        .toggle{display:flex;align-items:center;gap:6px;min-height:30px;padding:5px 8px;border:1px solid #45c5cf;border-radius:7px;background:#0b1521ed;color:#d9fbfc;box-shadow:0 2px 10px #0008;cursor:pointer;pointer-events:auto}
+        .toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid #45c5cf;border-radius:7px;background:#0b1521d9;color:#d9fbfc;box-shadow:0 2px 8px #0007;cursor:pointer;pointer-events:auto}
         .toggle:hover{background:#12313a}
         .toggle svg{width:15px;height:15px;fill:none;stroke:#67e3e5;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-        .panel{position:absolute;top:36px;right:0;width:230px;padding:11px;border:1px solid #294452;border-radius:9px;background:#0b111cf5;box-shadow:0 8px 28px #000b;pointer-events:auto}
+        .panel{position:absolute;top:34px;right:0;width:230px;padding:11px;border:1px solid #294452;border-radius:9px;background:#0b111cf5;box-shadow:0 8px 28px #000b;pointer-events:auto}
         .panel[hidden]{display:none}
         .brand{margin-bottom:8px;color:#67e3e5;font-size:11px;font-weight:700;letter-spacing:.04em}
         label{display:block;margin:8px 0 4px;color:#aab8c8;font-size:10px}
@@ -890,8 +957,8 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
         .start{width:100%;padding:7px;border:0;border-radius:5px;background:#36b8c2;color:#04161a;font-weight:700;cursor:pointer}
         .start:disabled{opacity:.55;cursor:not-allowed}
       </style>
-      <button class="toggle" type="button" aria-label="Download video with FluxNet" title="Download video with FluxNet">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 14v3h14v-3"/></svg><span>FluxNet</span>
+      <button class="toggle" type="button" aria-label="Download with FluxNet" title="Download with FluxNet">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 14v3h14v-3"/></svg>
       </button>
       <section class="panel" hidden>
         <div class="brand">FLUXNET VIDEO</div>
@@ -985,6 +1052,10 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
         }
       }
       const handoffId = createHandoffId();
+      const rawFormatVal = overlay.format.value || selected.mediaType;
+      const isWebsiteQualityChoice = typeof rawFormatVal === "string" && rawFormatVal.startsWith("website-video:");
+      const resolvedFormat = isWebsiteQualityChoice ? "website-video" : rawFormatVal;
+      const desiredQuality = isWebsiteQualityChoice ? rawFormatVal.slice("website-video:".length) : null;
       const lockedSelection = Object.freeze({
         type: "fluxnet:video-download",
         handoffId,
@@ -995,7 +1066,8 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
         fallbackUrl: selected.fallbackUrl || null,
         sourceId: selected.sourceId || `${selected.mediaType}:${selected.url}`,
         url: selected.url,
-        format: overlay.format.value || selected.mediaType,
+        format: resolvedFormat,
+        desiredQuality,
         width: selected.width ?? overlay.width ?? null,
         height: selected.height ?? overlay.height ?? null,
         pageTitle: document.title.slice(0, 512),
@@ -1041,7 +1113,7 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     shadow.querySelectorAll("button,select").forEach((element) => {
       element.addEventListener("click", (event) => event.stopPropagation());
     });
-    document.documentElement.append(host);
+    overlay.container = attachOverlayHost(video, host);
     overlays.set(video, overlay);
     /* DEV_DIAGNOSTICS_START */
     overlayDiagnostic("host-create", () => ({ video: overlayVideoId(video), url: diagnosticUrlIdentity(classified.url), hostCount: document.querySelectorAll('[data-fluxnet-video-overlay="true"]').length }));
@@ -1131,6 +1203,24 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
   return true;
 }
 
+// Video-only element filter adapted from lolizei/Video-grabber (shared/media.js & content/dom-scan.js, MIT):
+// Rejects <img>, .gif/.gifv/image sources, and poster-only <video> placeholders with no real video track.
+const IMAGE_OR_GIF_URL_RE = /\.(?:gif|gifv|webp|png|jpe?g|svg|avif|bmp|ico)(?:[?#]|$)/i;
+
+function isRealVideoElement(video, candidates, sources) {
+  if (!(video instanceof HTMLVideoElement) || !video.isConnected) return false;
+  for (const url of candidates) {
+    if (typeof url === "string" && IMAGE_OR_GIF_URL_RE.test(url)) return false;
+  }
+  const typeAttrs = [video.getAttribute("type"), ...sources.map((s) => s.type)].filter(Boolean);
+  if (typeAttrs.some((t) => /^image\//i.test(String(t).trim()))) return false;
+  // Exclude poster-only <video> elements that carry no real video source or decoded video frames
+  const hasRealSource = candidates.length > 0;
+  const hasDecodedVideo = video.videoWidth > 0 && video.videoHeight > 0;
+  if (!hasRealSource && !hasDecodedVideo) return false;
+  return true;
+}
+
 function inspectVideo(video) {
   if (!(video instanceof HTMLVideoElement) || !video.isConnected) return;
   trackedVideos.add(video);
@@ -1149,6 +1239,9 @@ function inspectVideo(video) {
   }
   const sources = [...video.querySelectorAll("source")];
   const candidates = [...new Set([video.currentSrc, video.src, ...sources.map((source) => source.src)].filter(Boolean))];
+  if (!isRealVideoElement(video, candidates, sources)) {
+    return;
+  }
   for (const url of candidates) {
     const source = sources.find((element) => element.src === url);
     const mimeType = source?.type || video.getAttribute("type") || "";
@@ -1197,8 +1290,21 @@ function inspectVideo(video) {
             height: video.videoHeight || null,
             registered: true,
           }],
-          manifestStatus: "Video detected. Click Download to fetch via FluxNet (yt-dlp + FFmpeg).",
+          manifestStatus: "Video detected. Choose a quality and click Download.",
         });
+      }
+    } else if (overlays.has(video) && video.videoHeight > 0) {
+      const existing = overlays.get(video);
+      if (existing?.websiteVideo && existing.height !== video.videoHeight) {
+        existing.width = video.videoWidth || existing.width;
+        existing.height = video.videoHeight;
+        for (const src of existing.availableSources || []) {
+          if (src.mediaType === "website-video") {
+            src.width = existing.width;
+            src.height = existing.height;
+          }
+        }
+        updateSelector(existing);
       }
     }
     return;

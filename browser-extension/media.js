@@ -4,11 +4,12 @@ const MAX_HLS_MANIFEST_BYTES = 1_048_576;
 const MAX_HLS_SEGMENTS = 64;
 const MAX_HLS_EXPECTED_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_HLS_HANDOFF_BYTES = 48 * 1024;
+// Non-video extensions and raw stream segments (adapted from lolizei/Video-grabber shared/media.js, MIT)
 const NON_VIDEO_EXTENSIONS = new Set([
-  "aac", "aiff", "amr", "apk", "ac3", "csv", "dmg", "doc", "docx", "exe",
-  "flac", "gif", "gz", "iso", "jpeg", "jpg", "m4a", "m4b", "mid", "midi", "mp2",
-  "mp3", "msi", "opus", "pdf", "png", "ppt", "pptx", "rar", "7z", "tar",
-  "txt", "wav", "webp", "wma", "xls", "xlsx", "zip",
+  "aac", "aiff", "amr", "apk", "ac3", "avif", "bmp", "cmfa", "cmfv", "csv", "dmg", "doc", "docx",
+  "exe", "flac", "gif", "gifv", "gz", "ico", "iso", "jpeg", "jpg", "m4a", "m4b", "m4f", "m4s",
+  "mid", "midi", "mp2", "mp3", "msi", "opus", "pdf", "png", "ppt", "pptx", "rar", "7z", "svg",
+  "tar", "ts", "txt", "wav", "webp", "wma", "xls", "xlsx", "zip",
 ]);
 
 function isInstagramCdnHostname(hostname) {
@@ -276,8 +277,9 @@ export function classifyMediaUrl(rawUrl, mimeType = "", playableVideo = false) {
   if (NON_VIDEO_EXTENSIONS.has(extension)) return null;
   const normalizedMime = String(mimeType).split(";")[0].trim().toLowerCase();
   if (normalizedMime.startsWith("image/") || normalizedMime.startsWith("audio/")
+    || normalizedMime === "video/mp2t" || normalizedMime.includes("iso.segment")
     || ["application/pdf", "application/zip", "application/x-zip-compressed", "application/x-msdownload",
-      "application/x-executable", "text/html", "text/plain"].includes(normalizedMime)) return null;
+      "application/x-executable", "text/html", "text/plain", "application/json", "application/xhtml+xml"].includes(normalizedMime)) return null;
   if (DIRECT_VIDEO_TYPES.has(extension)) return { url: url.href, mediaType: extension, downloadable: true };
   const mimeVideoType = /^(?:video\/)(mp4|webm)$/.exec(normalizedMime)?.[1];
   if (mimeVideoType) return { url: url.href, mediaType: mimeVideoType, downloadable: true };

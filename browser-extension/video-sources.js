@@ -1,9 +1,23 @@
+const STANDARD_QUALITY_TIERS = [1080, 720, 360, 240, 144];
+
+function buildQualityChoices(maxHeight) {
+  const height = Number.isInteger(maxHeight) && maxHeight > 0 ? maxHeight : null;
+  const tiers = height
+    ? STANDARD_QUALITY_TIERS.filter((tier) => tier <= height)
+    : STANDARD_QUALITY_TIERS;
+  const choices = tiers.length
+    ? tiers.map((tier) => ({ value: `website-video:${tier}`, label: `Video — ${tier}p`, quality: String(tier) }))
+    : [{ value: `website-video:${height}`, label: `Video — ${height}p`, quality: String(height) }];
+  choices.push({ value: "website-video:mp3", label: "Audio — MP3", quality: "mp3" });
+  return choices;
+}
+
 function videoSourceLabel(source, index, sourceCount) {
   if (source?.mediaType === "website-video") {
     if (Number.isInteger(source.height) && source.height > 0) {
-      return `${source.height}p · Complete video (yt-dlp + FFmpeg)`;
+      return `${source.height}p · Video`;
     }
-    return "Complete video (yt-dlp + FFmpeg)";
+    return "Detected video";
   }
   if (source?.mediaType === "video-only" || source?.videoOnly === true) {
     if (Number.isInteger(source.height) && source.height > 0) {
@@ -136,6 +150,7 @@ function selectVideoOverlayPlayer(players, resourceUrl) {
   globalThis.FluxNetVideoSources = Object.freeze({
     videoSourceLabel,
     canDownloadVideoSource,
+    buildQualityChoices,
   });
   globalThis.FluxNetVideoMedia = Object.freeze({
     selectVideoOverlayPlayer,

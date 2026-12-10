@@ -3791,5 +3791,86 @@ test("part 15: opt-in browser login exports per-site cookies only when enabled a
   assert.equal(onResult[1].name, "xs");
 });
 
+test("part 18: video overlay button is compact icon-only and strictly contained inside video frame", async () => {
+  const { readFileSync } = await import("node:fs");
+  const contentSource = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+  // 1. No "FluxNet" text label inside the toggle button; icon-only SVG with compact 28x28 sizing
+  assert.doesNotMatch(contentSource, /<span>FluxNet<\/span>/);
+  assert.match(contentSource, /width:28px;height:28px/);
+  assert.match(contentSource, /aria-label="Download with FluxNet"/);
+  assert.match(contentSource, /title="Download with FluxNet"/);
+  // 2. Host uses absolute positioning inside the video's own container, NEVER fixed to viewport
+  assert.doesNotMatch(contentSource, /position:fixed;z-index:2147483646/);
+  assert.match(contentSource, /function resolveOverlayContainer\(video\)/);
+  assert.match(contentSource, /container\.append\(host\)/);
+});
+
+test("part 19: popup has no engine names and offers per-video qualities plus MP3", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vsSource = readFileSync(new URL("../video-sources.js", import.meta.url), "utf8");
+  const contentSource = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+
+  // 1. No engine jargon in video-sources.js labels or content.js user-facing strings
+  assert.doesNotMatch(vsSource, /yt-dlp|ffmpeg/i);
+  assert.doesNotMatch(contentSource, /manifestStatus:\s*"[^"]*(?:yt-dlp|ffmpeg)/i);
+
+  // 2. Quality choices filter to <= source height and always include Audio — MP3
+  const { buildQualityChoices, videoSourceLabel } = globalThis.FluxNetVideoSources;
+  assert.equal(videoSourceLabel({ mediaType: "website-video", height: 720 }), "720p · Video");
+  assert.equal(videoSourceLabel({ mediaType: "website-video", height: null }), "Detected video");
+
+  const q720 = buildQualityChoices(720).map((c) => c.label);
+  assert.deepEqual(q720, ["Video — 720p", "Video — 360p", "Video — 240p", "Video — 144p", "Audio — MP3"]);
+
+  const q240 = buildQualityChoices(240).map((c) => c.label);
+  assert.deepEqual(q240, ["Video — 240p", "Video — 144p", "Audio — MP3"]);
+
+  const q1080 = buildQualityChoices(1080).map((c) => c.label);
+  assert.deepEqual(q1080, [
+    "Video — 1080p",
+    "Video — 720p",
+    "Video — 360p",
+    "Video — 240p",
+    "Video — 144p",
+    "Audio — MP3",
+  ]);
+});
+
+test("part 20: video-only filter excludes GIFs/images/segments and suppresses duplicate browser downloads", async () => {
+  // 1. classifyMediaUrl rejects GIFs, images, and raw TS/M4S segments (adapted from Video Grabber MIT)
+  assert.equal(classifyMediaUrl("https://cdn.example.com/funny.gif", "image/gif"), null);
+  assert.equal(classifyMediaUrl("https://cdn.example.com/funny.gifv", "image/gif"), null);
+  assert.equal(classifyMediaUrl("https://cdn.example.com/photo.webp", "image/webp"), null);
+  assert.equal(classifyMediaUrl("https://cdn.example.com/photo.avif", "image/avif"), null);
+  assert.equal(classifyMediaUrl("https://cdn.example.com/seg01.ts", "video/mp2t"), null);
+  assert.equal(classifyMediaUrl("https://cdn.example.com/seg01.m4s", "video/iso.segment"), null);
+  // Real video formats still pass
+  assert.equal(classifyMediaUrl("https://cdn.example.com/clip.mp4", "video/mp4")?.downloadable, true);
+  assert.equal(classifyMediaUrl("https://cdn.example.com/clip.webm", "video/webm")?.downloadable, true);
+
+  // 2. Duplicate browser download suppression cancels + erases the matching Chrome download
+  const {
+    recordFluxnetDownloadUrl,
+    isRecentFluxnetDownloadUrl,
+    cancelDuplicateBrowserDownload,
+  } = await import("../background.js");
+  const testUrl = "https://cdn.example.com/direct-video.mp4";
+  recordFluxnetDownloadUrl(testUrl, 1000);
+  assert.equal(isRecentFluxnetDownloadUrl(testUrl, 2000), true);
+  assert.equal(isRecentFluxnetDownloadUrl(testUrl, 20000), false);
+
+  const cancelled = [];
+  const erased = [];
+  const fakeDownloadsApi = {
+    async cancel(id) { cancelled.push(id); },
+    async erase(q) { erased.push(q); },
+  };
+  const ok = await cancelDuplicateBrowserDownload(42, fakeDownloadsApi);
+  assert.equal(ok, true);
+  assert.deepEqual(cancelled, [42]);
+  assert.deepEqual(erased, [{ id: 42 }]);
+});
+
+
 
 

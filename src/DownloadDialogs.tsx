@@ -35,16 +35,16 @@ export type DialogDownloadEntry = {
 export type DownloadCategory =
   | "Compressed"
   | "Video"
-  | "Music"
+  | "Audio"
   | "Documents"
   | "Programs"
   | "General";
 
 export const DOWNLOAD_CATEGORIES: DownloadCategory[] = [
-  "Compressed",
   "Video",
-  "Music",
+  "Audio",
   "Documents",
+  "Compressed",
   "Programs",
   "General",
 ];
@@ -78,7 +78,7 @@ export function detectDownloadCategory(filename: string, mimeType?: string | nul
   }
   if (["mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "wma", "aiff"].includes(ext)
     || mime.startsWith("audio/")) {
-    return "Music";
+    return "Audio";
   }
   if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub", "rtf"].includes(ext)
     || mime.includes("pdf") || mime.includes("document") || mime.startsWith("text/")) {
@@ -174,6 +174,7 @@ export function DownloadFileInfoDialog({
     resolveCategorySavePath(request.filename, initialCategory, defaultDownloadDirectory, categoryDirectories),
   );
   const [fileSize, setFileSize] = useState<number | null>(request.fileSizeBytes ?? null);
+  const [description, setDescription] = useState<string>("");
   const [rememberPath, setRememberPath] = useState(false);
   const [submitting, setSubmitting] = useState<"start" | "later" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -241,97 +242,110 @@ export function DownloadFileInfoDialog({
 
   return (
     <div className="fn-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="fn-fileinfo-title">
-      <div className="panel fn-dialog-card">
+      <div className="panel fn-dialog-card fn-dialog-fileinfo" data-testid="dialog-file-info">
         <div className="fn-dialog-header">
           <div>
             <div className="eyebrow">NEW DOWNLOAD</div>
             <h2 id="fn-fileinfo-title">Download File Info</h2>
           </div>
-          <button type="button" className="fn-dialog-close" aria-label="Close" onClick={onCancel} disabled={submitting !== null}>
-            ×
-          </button>
+          <div className="fn-dialog-size-pill" data-testid="fileinfo-size" title={fileSize ? `${fileSize.toLocaleString()} bytes` : "File size unknown"}>
+            <span>File size</span>
+            <strong>{fileSize ? formatBytesHuman(fileSize) : "Unknown"}</strong>
+          </div>
         </div>
 
-        <div className="fn-dialog-body">
-          <label className="settings-field">
-            <span>URL</span>
-            <input readOnly value={request.url} aria-label="Download URL" />
-          </label>
-
-          <div className="fn-dialog-row-2">
-            <label className="settings-field">
-              <span>Category</span>
-              <select
-                value={category}
-                aria-label="Download Category"
-                onChange={(event) => handleCategoryChange(event.currentTarget.value as DownloadCategory)}
-              >
-                {DOWNLOAD_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>{cat}</option>
-                ))}
-              </select>
-            </label>
-
-            <div className="settings-field">
-              <span>File size</span>
-              <div className="fn-dialog-static-value" data-testid="fileinfo-size">
-                {fileSize ? `${formatBytesHuman(fileSize)} (${fileSize.toLocaleString()} bytes)` : "Unknown"}
-              </div>
-            </div>
+        <div className="fn-dialog-body fn-dialog-form">
+          <div className="fn-form-row">
+            <label htmlFor="fn-fi-url">URL</label>
+            <input id="fn-fi-url" className="fn-input fn-mono-input" readOnly value={request.url} aria-label="Download URL" title={request.url} />
           </div>
 
-          <div className="settings-field settings-folder-field">
-            <span>Save As</span>
-            <div className="settings-folder-row">
+          <div className="fn-form-row">
+            <label htmlFor="fn-fi-cat">Category</label>
+            <select
+              id="fn-fi-cat"
+              className="fn-input"
+              value={category}
+              aria-label="Download Category"
+              onChange={(event) => handleCategoryChange(event.currentTarget.value as DownloadCategory)}
+            >
+              {DOWNLOAD_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>{cat}</option>
+              ))}
+            </select>
+          </div>
+
+          <div className="fn-form-row">
+            <label htmlFor="fn-fi-save">Save As</label>
+            <div className="fn-input-with-btn">
               <input
+                id="fn-fi-save"
+                className="fn-input fn-mono-input"
                 value={savePath}
                 aria-label="Save As path"
                 onChange={(event) => setSavePath(event.currentTarget.value)}
                 placeholder="Choose destination path"
               />
-              <button className="secondary-button" type="button" onClick={() => void handleBrowse()} disabled={submitting !== null}>
-                Browse
+              <button className="secondary-button fn-compact-btn" type="button" onClick={() => void handleBrowse()} disabled={submitting !== null}>
+                Browse…
               </button>
             </div>
           </div>
 
-          <label className="fn-dialog-checkbox">
-            <input
-              type="checkbox"
-              checked={rememberPath}
-              onChange={(event) => setRememberPath(event.currentTarget.checked)}
-            />
-            <span>Remember this path for this category ({category})</span>
-          </label>
+          <div className="fn-form-row fn-form-row-offset">
+            <span />
+            <label className="fn-dialog-checkbox">
+              <input
+                type="checkbox"
+                checked={rememberPath}
+                onChange={(event) => setRememberPath(event.currentTarget.checked)}
+              />
+              <span>Remember this path for this category ({category})</span>
+            </label>
+          </div>
 
-          {error && <div className="download-entry-error" role="alert">{error}</div>}
+          <div className="fn-form-row">
+            <label htmlFor="fn-fi-desc">Description</label>
+            <input
+              id="fn-fi-desc"
+              className="fn-input"
+              value={description}
+              aria-label="Description"
+              onChange={(event) => setDescription(event.currentTarget.value)}
+              placeholder="Optional note for this download"
+            />
+          </div>
+
+          {error && <div className="download-entry-error fn-dialog-alert" role="alert">{error}</div>}
         </div>
 
-        <div className="fn-dialog-actions">
-          <button
-            className="test-connection-button"
-            type="button"
-            disabled={submitting !== null}
-            onClick={() => void handleSubmit("start")}
-          >
-            {submitting === "start" ? "Starting…" : "Start Download"}
-          </button>
+        <div className="fn-dialog-actions fn-dialog-actions-split">
           <button
             className="secondary-button"
             type="button"
             disabled={submitting !== null}
             onClick={() => void handleSubmit("later")}
           >
-            {submitting === "later" ? "Queuing…" : "Download later"}
+            {submitting === "later" ? "Queuing…" : "Download Later"}
           </button>
-          <button
-            className="secondary-button"
-            type="button"
-            disabled={submitting !== null}
-            onClick={onCancel}
-          >
-            Cancel
-          </button>
+          <div className="fn-dialog-actions-right">
+            <button
+              className="test-connection-button"
+              type="button"
+              disabled={submitting !== null}
+              onClick={() => void handleSubmit("start")}
+            >
+              {submitting === "start" ? "Starting…" : "Start Download"}
+            </button>
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={submitting !== null}
+              onClick={onCancel}
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -352,6 +366,7 @@ export function DownloadProgressDialog({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [hideDetails, setHideDetails] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const percent = entry.totalBytes && entry.totalBytes > 0
@@ -360,7 +375,7 @@ export function DownloadProgressDialog({
 
   const statusText = (() => {
     switch (entry.status) {
-      case "queued": return "Queued — waiting for transfer slot…";
+      case "queued": return "Queued…";
       case "downloading": return "Receiving data…";
       case "paused": return "Paused";
       case "completed": return "Download complete";
@@ -372,9 +387,7 @@ export function DownloadProgressDialog({
   const segments = Array.isArray(entry.segments) ? entry.segments : [];
   const resumeCapability = segments.length > 0 || Boolean(entry.etag || entry.lastModified || entry.websiteMedia)
     ? "Yes"
-    : entry.status === "queued" || (entry.status === "downloading" && entry.downloadedBytes === 0)
-      ? "Checking…"
-      : "No";
+    : "No";
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -390,19 +403,19 @@ export function DownloadProgressDialog({
 
   return (
     <div className="fn-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="fn-progress-title">
-      <div className="panel fn-dialog-card fn-dialog-wide">
+      <div className="panel fn-dialog-card fn-dialog-progress" data-testid="dialog-progress">
         <div className="fn-dialog-header">
-          <div>
+          <div className="fn-dialog-title-wrap">
             <div className="eyebrow">ACTIVE TRANSFER</div>
-            <h2 id="fn-progress-title" title={entry.destination}>
+            <h2 id="fn-progress-title" className="fn-title-truncate" title={entry.destination}>
               {percent !== null ? `${percent.toFixed(1)}% · ${entry.filename}` : entry.filename}
             </h2>
           </div>
           <button
             type="button"
             className="fn-dialog-close"
-            aria-label="Hide progress dialog (download continues)"
-            title="Close dialog — download keeps running in the background"
+            aria-label="Close progress window"
+            title="Close window — download keeps running in the background"
             onClick={onClose}
           >
             ×
@@ -413,17 +426,21 @@ export function DownloadProgressDialog({
           <div className="fn-progress-meta">
             <div><span>URL</span><strong className="fn-mono-truncate" title={entry.url}>{entry.url}</strong></div>
             <div><span>Status</span><strong className={`download-status status-${entry.status}`}>{statusText}</strong></div>
-            <div><span>File size</span><strong>{formatBytesHuman(entry.totalBytes)}</strong></div>
-            <div>
-              <span>Downloaded</span>
-              <strong>
-                {formatBytesHuman(entry.downloadedBytes)}
-                {percent !== null ? ` (${percent.toFixed(1)}%)` : ""}
-              </strong>
-            </div>
-            <div><span>Transfer rate</span><strong>{entry.status === "downloading" ? formatTransferRate(entry.speedBytesPerSecond) : "—"}</strong></div>
-            <div><span>Time left</span><strong>{entry.status === "downloading" ? formatTimeRemaining(entry.remainingSeconds) : "—"}</strong></div>
-            <div><span>Resume capability</span><strong>{resumeCapability}</strong></div>
+            {!hideDetails && (
+              <>
+                <div><span>File size</span><strong>{formatBytesHuman(entry.totalBytes)}</strong></div>
+                <div>
+                  <span>Downloaded</span>
+                  <strong>
+                    {formatBytesHuman(entry.downloadedBytes)}
+                    {percent !== null ? ` (${percent.toFixed(1)}%)` : ""}
+                  </strong>
+                </div>
+                <div><span>Transfer rate</span><strong>{entry.status === "downloading" ? formatTransferRate(entry.speedBytesPerSecond) : "—"}</strong></div>
+                <div><span>Time left</span><strong>{entry.status === "downloading" ? formatTimeRemaining(entry.remainingSeconds) : "—"}</strong></div>
+                <div><span>Resume capability</span><strong>{resumeCapability}</strong></div>
+              </>
+            )}
           </div>
 
           <div className="download-progress-track fn-progress-main-bar" aria-label="Overall download progress">
@@ -431,70 +448,68 @@ export function DownloadProgressDialog({
             {percent === null && entry.status === "downloading" && <i />}
           </div>
 
-          <div className="fn-segments-section">
-            <div className="fn-segments-title">
-              <span>Connections ({segments.length > 1 ? `${segments.length} parallel` : "1 sequential"})</span>
-            </div>
-            {segments.length > 1 ? (
-              <>
-                <div className="fn-segment-combined-bar" aria-label="Per-connection segment overview">
-                  {segments.map((seg) => {
-                    const segTotal = Math.max(1, seg.end - seg.start + 1);
-                    const segPct = Math.min(100, (seg.downloaded / segTotal) * 100);
-                    return (
-                      <div className="fn-segment-slot" key={seg.index}>
-                        <span style={{ width: `${segPct}%` }} />
-                      </div>
-                    );
-                  })}
-                </div>
-                <div className="fn-segment-rows">
-                  {segments.map((seg) => {
-                    const segTotal = Math.max(1, seg.end - seg.start + 1);
-                    const segPct = Math.min(100, (seg.downloaded / segTotal) * 100);
-                    return (
-                      <div className="fn-segment-row" key={seg.index}>
-                        <span>#{seg.index + 1}</span>
-                        <span>{formatBytesHuman(seg.downloaded)} / {formatBytesHuman(segTotal)}</span>
-                        <span>{seg.completed ? "Done" : `${segPct.toFixed(0)}%`}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </>
-            ) : (
-              <div className="fn-segment-row">
-                <span>#1</span>
-                <span>{formatBytesHuman(entry.downloadedBytes)} / {formatBytesHuman(entry.totalBytes)}</span>
-                <span>{statusText}</span>
+          {!hideDetails && segments.length > 0 && (
+            <div className="fn-segments-section" data-testid="progress-segments">
+              <div className="fn-segments-title">
+                <span>Connections ({segments.length})</span>
               </div>
-            )}
-          </div>
+              <div className="fn-segment-combined-bar" aria-label="Per-connection segment overview">
+                {segments.map((seg) => {
+                  const segTotal = Math.max(1, seg.end - seg.start + 1);
+                  const segPct = Math.min(100, (seg.downloaded / segTotal) * 100);
+                  return (
+                    <div className="fn-segment-slot" key={seg.index}>
+                      <span style={{ width: `${segPct}%` }} />
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="fn-segment-rows">
+                {segments.map((seg) => {
+                  const segTotal = Math.max(1, seg.end - seg.start + 1);
+                  const segPct = Math.min(100, (seg.downloaded / segTotal) * 100);
+                  return (
+                    <div className="fn-segment-row" key={seg.index}>
+                      <span>#{seg.index + 1}</span>
+                      <span>{formatBytesHuman(seg.downloaded)} / {formatBytesHuman(segTotal)}</span>
+                      <span>{seg.completed ? "Done" : `${segPct.toFixed(0)}%`}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {(entry.error || actionError) && (
-            <div className="download-entry-error" role="alert">{actionError ?? entry.error}</div>
+            <div className="download-entry-error fn-dialog-alert" role="alert">{actionError ?? entry.error}</div>
           )}
         </div>
 
-        <div className="fn-dialog-actions">
-          {entry.status === "downloading" && (
-            <button className="secondary-button" type="button" disabled={busy} onClick={() => void run(() => onPause(entry.id))}>
-              Pause
-            </button>
-          )}
-          {entry.status === "paused" && (
-            <button className="test-connection-button" type="button" disabled={busy} onClick={() => void run(() => onResume(entry.id))}>
-              Resume
-            </button>
-          )}
-          {["queued", "downloading", "paused"].includes(entry.status) && (
-            <button className="secondary-button" type="button" disabled={busy} onClick={() => void run(() => onCancelDownload(entry.id))}>
-              Cancel
-            </button>
-          )}
-          <button className="secondary-button" type="button" onClick={onClose}>
-            Close
+        <div className="fn-dialog-actions fn-dialog-actions-split">
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => setHideDetails((prev) => !prev)}
+          >
+            {hideDetails ? "Show details" : "Hide details"}
           </button>
+          <div className="fn-dialog-actions-right">
+            {entry.status === "downloading" && (
+              <button className="secondary-button" type="button" disabled={busy} onClick={() => void run(() => onPause(entry.id))}>
+                Pause
+              </button>
+            )}
+            {entry.status === "paused" && (
+              <button className="test-connection-button" type="button" disabled={busy} onClick={() => void run(() => onResume(entry.id))}>
+                Resume
+              </button>
+            )}
+            {["queued", "downloading", "paused"].includes(entry.status) && (
+              <button className="secondary-button" type="button" disabled={busy} onClick={() => void run(() => onCancelDownload(entry.id))}>
+                Cancel
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -536,15 +551,16 @@ export function DownloadCompleteDialog({
 
   return (
     <div className="fn-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="fn-complete-title">
-      <div className="panel fn-dialog-card">
+      <div className="panel fn-dialog-card fn-dialog-complete" data-testid="dialog-complete">
         <div className="fn-dialog-header">
           <div>
             <div className="eyebrow">TRANSFER FINISHED</div>
-            <h2 id="fn-complete-title">Download Complete</h2>
+            <h2 id="fn-complete-title">Download complete</h2>
           </div>
-          <button type="button" className="fn-dialog-close" aria-label="Close" onClick={onClose}>
-            ×
-          </button>
+          <div className="fn-dialog-size-pill">
+            <span>Downloaded</span>
+            <strong>{mb} MB</strong>
+          </div>
         </div>
 
         <div className="fn-dialog-body">
@@ -572,7 +588,7 @@ export function DownloadCompleteDialog({
             <span>Don’t show this dialog again</span>
           </label>
 
-          {actionError && <div className="download-entry-error" role="alert">{actionError}</div>}
+          {actionError && <div className="download-entry-error fn-dialog-alert" role="alert">{actionError}</div>}
         </div>
 
         <div className="fn-dialog-actions">

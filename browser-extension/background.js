@@ -38,6 +38,42 @@ const processingDownloadKeys = new Set();
 const inFlightHandoffIds = new Set();
 const processedHandoffIds = new Set();
 const MAX_HANDOFF_IDS = 500;
+const recentFluxnetDownloadUrls = new Map();
+const FLUXNET_DOWNLOAD_SUPPRESS_TTL_MS = 15_000;
+
+export function recordFluxnetDownloadUrl(rawUrl, now = Date.now()) {
+  if (typeof rawUrl !== "string" || !rawUrl) return;
+  for (const [key, ts] of recentFluxnetDownloadUrls) {
+    if (now - ts > FLUXNET_DOWNLOAD_SUPPRESS_TTL_MS) recentFluxnetDownloadUrls.delete(key);
+  }
+  recentFluxnetDownloadUrls.set(rawUrl, now);
+}
+
+export function isRecentFluxnetDownloadUrl(rawUrl, now = Date.now()) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  const ts = recentFluxnetDownloadUrls.get(rawUrl);
+  if (!ts) return false;
+  if (now - ts > FLUXNET_DOWNLOAD_SUPPRESS_TTL_MS) {
+    recentFluxnetDownloadUrls.delete(rawUrl);
+    return false;
+  }
+  return true;
+}
+
+export async function cancelDuplicateBrowserDownload(downloadId, downloadsApi = chrome.downloads) {
+  if (!Number.isInteger(downloadId) || downloadId < 0 || !downloadsApi) return false;
+  try {
+    if (typeof downloadsApi.cancel === "function") {
+      await downloadsApi.cancel(downloadId);
+    }
+    if (typeof downloadsApi.erase === "function") {
+      await downloadsApi.erase({ id: downloadId });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 let detectedResourcesQueue = Promise.resolve();
 let useBrowserLoginForDownloads = false;
@@ -637,6 +673,10 @@ function claimDownloadId(downloadId) {
 
 async function detectBrowserDownload(item) {
   if (!await claimDownloadId(item.id)) return;
+  if (isRecentFluxnetDownloadUrl(item.finalUrl) || isRecentFluxnetDownloadUrl(item.url)) {
+    await cancelDuplicateBrowserDownload(item.id);
+    return;
+  }
   const settings = await getSettings();
   if (!settings.automaticDownloadDetection) return;
   const intent = await consumeUserDownloadClick(item);
@@ -732,7 +772,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const fallbackUrl = typeof message.fallbackUrl === "string" && /^https?:\/\//i.test(message.fallbackUrl)
             ? message.fallbackUrl.slice(0, 8192)
             : null;
-          const filename = createVideoDownloadFilename({
+          const rawQuality = typeof message.desiredQuality === "string"
+            ? message.desiredQuality.trim().toLowerCase()
+            : "";
+          const desiredQuality = ["144", "240", "360", "720", "1080", "mp3"].includes(rawQuality)
+            ? rawQuality
+            : null;
+          const baseFilename = createVideoDownloadFilename({
             url: parsedTarget.href,
             mediaType: "mp4",
             pageTitle,
@@ -741,6 +787,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             shortcode: typeof message.shortcode === "string" ? message.shortcode : "",
             creator: typeof message.creator === "string" ? message.creator : "",
           });
+          const filename = desiredQuality === "mp3"
+            ? baseFilename.replace(/\.mp4$/i, ".mp3")
+            : baseFilename;
           let loginEnabled = useBrowserLoginForDownloads === true;
           try {
             const pingResp = await sendNativeMessage({ action: "ping" });
@@ -753,6 +802,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             handoffId: handoffId || null,
             url: parsedTarget.href,
             mediaType: "website-video",
+            desiredQuality,
             downloadable: true,
             pageTitle,
             pageDomain,
@@ -773,6 +823,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (!validateDownloadMessage(download)) {
             throw new Error("The selected website video did not pass download validation.");
           }
+          recordFluxnetDownloadUrl(download.url);
+          if (download.pageUrl) recordFluxnetDownloadUrl(download.pageUrl);
           await sendNativeMessage(createNativeMessage("sendDownload", download));
           if (handoffId) {
             processedHandoffIds.add(handoffId);
@@ -838,6 +890,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (!validateDownloadMessage(download)) {
             throw new Error("The selected video-only stream did not pass download validation.");
           }
+          recordFluxnetDownloadUrl(download.url);
+          if (download.pageUrl) recordFluxnetDownloadUrl(download.pageUrl);
           await sendNativeMessage(createNativeMessage("sendDownload", download));
           if (handoffId) {
             processedHandoffIds.add(handoffId);
@@ -1032,9 +1086,12 @@ async function handlePromptDecision({ id, decision, remember }) {
     const valid = nativeAction === "sendMedia" ? validateMediaMessage(resource) : validateDownloadMessage(resource);
     if (!valid) throw new Error("Verify the download details before sending.");
     await sendNativeMessage(createNativeMessage(nativeAction, resource));
+    if (prompt.kind === "download" && Number.isInteger(prompt.downloadId)) {
+      await cancelDuplicateBrowserDownload(prompt.downloadId);
+    }
     message = prompt.kind === "media"
       ? "Sent to FluxNet. Choose a destination in the app to queue it."
-      : "FluxNet received the item. Choose a destination in its save dialog; the browser download remains active as a fallback.";
+      : "Sent to FluxNet. The browser download has been cancelled.";
   }
   delete pendingPrompts[id];
   await chrome.storage.session.set({ pendingPrompts });
@@ -1087,8 +1144,11 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
     const header = details.responseHeaders?.find((item) => item.name.toLowerCase() === "content-type");
-    const mimeType = header?.value?.split(";")[0]?.trim() || "";
-    if (!/^(?:video|audio)\//i.test(mimeType)) return;
+    const mimeType = header?.value?.split(";")[0]?.trim().toLowerCase() || "";
+    // Video-only network sniffer (adapted from lolizei/Video-grabber shared/media.js, MIT):
+    // never sniff image/*, audio/*, or raw HLS/DASH segment chunks.
+    if (!/^video\//i.test(mimeType) || mimeType === "video/mp2t" || mimeType.includes("iso.segment")) return;
+    if (/\.(?:gif|gifv|webp|png|jpe?g|svg|avif|ts|m4s|cmfv|cmfa|m4f)(?:[?#]|$)/i.test(details.url)) return;
     partialMediaResponses.delete(partialMediaResponseKey(details.tabId, details.url));
     void chrome.tabs.get(details.tabId).then((tab) => (
       detectMedia({ url: details.url, mimeType, pageTitle: tab.title }, { tab })

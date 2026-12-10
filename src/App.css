@@ -4359,7 +4359,7 @@ html[data-color-scheme="light"] .quick-action {
 }
 
 
-/* Part 14: IDM-style Download Dialogs (FluxNet dark theme) */
+/* Part 21: Fixed-size, non-resizable IDM-featured Download Dialogs (FluxNet dark theme) */
 .fn-dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -4367,38 +4367,91 @@ html[data-color-scheme="light"] .quick-action {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  background: rgba(5, 9, 16, 0.72);
+  padding: 16px;
+  background: rgba(5, 9, 16, 0.76);
   backdrop-filter: blur(4px);
 }
 
 .fn-dialog-card {
-  width: min(560px, 100%);
-  max-height: 90vh;
-  overflow-y: auto;
-  padding: 20px 22px;
+  width: 560px;
+  min-width: 560px;
+  max-width: 560px;
+  resize: none;
+  overflow: hidden;
+  padding: 18px 20px;
   border: 1px solid var(--theme-border);
   border-radius: 12px;
   background: var(--theme-surface);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  box-sizing: border-box;
 }
 
-.fn-dialog-wide {
-  width: min(620px, 100%);
+.fn-dialog-fileinfo {
+  width: 560px;
+  min-width: 560px;
+  max-width: 560px;
+}
+
+.fn-dialog-progress {
+  width: 580px;
+  min-width: 580px;
+  max-width: 580px;
+}
+
+.fn-dialog-complete {
+  width: 540px;
+  min-width: 540px;
+  max-width: 540px;
 }
 
 .fn-dialog-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--theme-border);
+}
+
+.fn-dialog-title-wrap {
+  min-width: 0;
+  flex: 1;
 }
 
 .fn-dialog-header h2 {
-  margin: 4px 0 0;
-  font-size: 18px;
+  margin: 3px 0 0;
+  font-size: 16px;
   color: var(--theme-text);
+}
+
+.fn-title-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fn-dialog-size-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 5px 10px;
+  border: 1px solid var(--theme-border);
+  border-radius: 8px;
+  background: var(--theme-surface-inset);
+  flex-shrink: 0;
+}
+
+.fn-dialog-size-pill span {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--theme-text-muted);
+}
+
+.fn-dialog-size-pill strong {
+  font-size: 13px;
+  color: var(--cyan);
 }
 
 .fn-dialog-close {
@@ -4406,11 +4459,12 @@ html[data-color-scheme="light"] .quick-action {
   border-radius: 6px;
   background: var(--theme-surface-subtle);
   color: var(--theme-text-secondary);
-  width: 28px;
-  height: 28px;
-  font-size: 18px;
+  width: 26px;
+  height: 26px;
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .fn-dialog-close:hover {
@@ -4421,22 +4475,53 @@ html[data-color-scheme="light"] .quick-action {
 .fn-dialog-body {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
-.fn-dialog-row-2 {
+.fn-dialog-form {
+  gap: 9px;
+}
+
+.fn-form-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
+  grid-template-columns: 92px 1fr;
+  align-items: center;
+  gap: 10px;
 }
 
-.fn-dialog-static-value {
-  padding: 8px 10px;
+.fn-form-row > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--theme-text-secondary);
+}
+
+.fn-input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
   border: 1px solid var(--theme-border);
   border-radius: 6px;
   background: var(--theme-surface-inset);
   color: var(--theme-text);
-  font-size: 13px;
+  font-size: 12.5px;
+  box-sizing: border-box;
+}
+
+.fn-mono-input {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+}
+
+.fn-input-with-btn {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fn-compact-btn {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  font-size: 12px;
 }
 
 .fn-dialog-checkbox {
@@ -4444,18 +4529,33 @@ html[data-color-scheme="light"] .quick-action {
   align-items: center;
   gap: 8px;
   color: var(--theme-text-secondary);
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
+}
+
+.fn-dialog-alert {
+  font-size: 12px;
+  padding: 7px 10px;
 }
 
 .fn-dialog-actions {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 16px;
+  margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--theme-border);
+}
+
+.fn-dialog-actions-split {
+  justify-content: space-between;
+}
+
+.fn-dialog-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .fn-progress-meta {

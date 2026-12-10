@@ -4127,7 +4127,7 @@ function App() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<BrowserMediaPayload & { fallbackUrl?: string | null; videoOnly?: boolean; cookieToken?: string | null }>("browser-download-handoff", async (event) => {
+    void listen<BrowserMediaPayload & { fallbackUrl?: string | null; videoOnly?: boolean; cookieToken?: string | null; desiredQuality?: string | null }>("browser-download-handoff", async (event) => {
       const resource = event.payload;
       await runBrowserHandoff.current(resource.url, async () => {
         setBrowserHandoffError(null);
@@ -4164,7 +4164,8 @@ function App() {
             }
 
             if (discovered) {
-              const ext = resolveWebsiteContainerExtension(discovered, "bestAvailable") ?? "mp4";
+              const selectionKey = resource.desiredQuality || "bestAvailable";
+              const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? "mp4";
               const suggestedFilename = await invoke<string>("get_download_filename", {
                 url: resource.url,
                 pageTitle: discovered.title || resource.pageTitle,
@@ -4179,10 +4180,10 @@ function App() {
                 kind: "website",
                 url: resource.url,
                 filename: suggestedFilename,
-                mimeType: `video/${ext}`,
+                mimeType: ext === "mp3" ? "audio/mpeg" : `video/${ext}`,
                 fileSizeBytes: discovered.formats[0]?.fileSize ?? null,
                 websiteCatalog: discovered,
-                websiteFormatSelection: "bestAvailable",
+                websiteFormatSelection: selectionKey,
                 cookieToken: resource.cookieToken ?? null,
               });
               return true;

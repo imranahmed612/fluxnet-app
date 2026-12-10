@@ -54,10 +54,24 @@ export function buildWebsiteFormatSelection(selectionKey) {
   if (!selectionKey || selectionKey === "bestAvailable") {
     return "bestAvailable";
   }
+  const normalized = String(selectionKey).trim().toLowerCase();
+  if (normalized === "mp3" || normalized === "audiomp3") {
+    return "audioMp3";
+  }
+  if (/^(?:144|240|360|480|720|1080|1440|2160)$/.test(normalized)) {
+    return { targetHeight: Number(normalized) };
+  }
   return { exact: String(selectionKey) };
 }
 
 export function resolveWebsiteContainerExtension(catalog, selectionKey) {
+  const normalized = typeof selectionKey === "string" ? selectionKey.trim().toLowerCase() : "";
+  if (normalized === "mp3" || normalized === "audiomp3") {
+    return "mp3";
+  }
+  if (/^(?:144|240|360|480|720|1080|1440|2160)$/.test(normalized)) {
+    return "mp4";
+  }
   if (!catalog || !Array.isArray(catalog.formats)) return null;
   if (!selectionKey || selectionKey === "bestAvailable") {
     if (!catalog.bestAvailable) return null;
@@ -84,10 +98,10 @@ export function validateWebsiteDestinationPath(destination, expectedExtension) {
   const raw = typeof destination === "string" ? destination : "";
   const trimmed = raw.trim();
   const ext = typeof expectedExtension === "string" ? expectedExtension.toLowerCase() : "";
-  if (!trimmed || (ext !== "mp4" && ext !== "webm")) {
+  if (!trimmed || (ext !== "mp4" && ext !== "webm" && ext !== "mp3")) {
     return {
       ok: false,
-      error: "Choose a valid .mp4 or .webm destination file.",
+      error: "Choose a valid .mp4, .webm, or .mp3 destination file.",
     };
   }
   if (/[. ]$/.test(raw)) {

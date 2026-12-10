@@ -71,6 +71,8 @@ pub struct BrowserMediaResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_token: Option<String>,
     #[serde(default, skip_serializing)]
     pub cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
@@ -1171,6 +1173,7 @@ mod tests {
             source_id: None,
             page_url: None,
             fallback_url: None,
+            desired_quality: None,
             cookie_token: None,
             cookies: None,
             filename: None,

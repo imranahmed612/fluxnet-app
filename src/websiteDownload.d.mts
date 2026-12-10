@@ -20,7 +20,11 @@ export type VideoDiscovery = {
   bestAvailable: boolean;
 };
 
-export type FormatSelection = "bestAvailable" | { exact: string };
+export type FormatSelection =
+  | "bestAvailable"
+  | "audioMp3"
+  | { exact: string }
+  | { targetHeight: number };
 
 export type WebsiteMediaInfo = {
   formatId: string;
@@ -39,11 +43,11 @@ export function buildWebsiteFormatSelection(selectionKey: string): FormatSelecti
 export function resolveWebsiteContainerExtension(
   catalog: VideoDiscovery | null,
   selectionKey: string,
-): "mp4" | "webm" | null;
+): "mp4" | "webm" | "mp3" | null;
 
 export function validateWebsiteDestinationPath(
   destination: string,
-  expectedExtension: "mp4" | "webm" | null,
+  expectedExtension: "mp4" | "webm" | "mp3" | null,
 ): { ok: true; destination: string } | { ok: false; error: string };
 
 export function formatDiscoveredFormatDetails(

@@ -311,6 +311,54 @@ async fn run_ytdlp_download_worker(
             .await
             .map_err(|_| "The video download worker could not finish.".to_owned())?
         }
+        plan @ (crate::media::yt_dlp::DownloadPlan::ScaledMuxed { target_height, .. }
+        | crate::media::yt_dlp::DownloadPlan::ScaledSplit { target_height, .. }) => {
+            let ffmpeg_exe = crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
+                app_for_split.as_ref(),
+            )?;
+            let ffprobe_exe = crate::media::ffmpeg::resolve_verified_ffprobe_executable(
+                app_for_split.as_ref(),
+            )?;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::media::yt_dlp::download_scaled_video_with_cookies(
+                    &executable,
+                    &ffmpeg_exe,
+                    &ffprobe_exe,
+                    &url,
+                    &destination_for_worker,
+                    &plan,
+                    target_height,
+                    &process_control,
+                    cookies.as_deref(),
+                    progress,
+                )
+            })
+            .await
+            .map_err(|_| "The video download worker could not finish.".to_owned())?
+        }
+        crate::media::yt_dlp::DownloadPlan::AudioMp3 { format_id } => {
+            let ffmpeg_exe = crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
+                app_for_split.as_ref(),
+            )?;
+            let ffprobe_exe = crate::media::ffmpeg::resolve_verified_ffprobe_executable(
+                app_for_split.as_ref(),
+            )?;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::media::yt_dlp::download_audio_mp3_with_cookies(
+                    &executable,
+                    &ffmpeg_exe,
+                    &ffprobe_exe,
+                    &url,
+                    &destination_for_worker,
+                    &format_id,
+                    &process_control,
+                    cookies.as_deref(),
+                    progress,
+                )
+            })
+            .await
+            .map_err(|_| "The video download worker could not finish.".to_owned())?
+        }
     };
 
     let elapsed_ms =
@@ -1151,6 +1199,8 @@ impl DownloadManager {
                         .iter()
                         .find(|f| &f.format_id == id)
                         .and_then(|f| f.height),
+                    crate::media::yt_dlp::FormatSelection::TargetHeight(h) => Some(*h),
+                    crate::media::yt_dlp::FormatSelection::AudioMp3 => None,
                     crate::media::yt_dlp::FormatSelection::BestAvailable => catalog
                         .formats
                         .iter()
@@ -1169,6 +1219,11 @@ impl DownloadManager {
                     .iter()
                     .find(|f| f.format_id == split.video_format_id)
                     .and_then(|f| f.height),
+                crate::media::yt_dlp::DownloadPlan::ScaledMuxed { target_height, .. }
+                | crate::media::yt_dlp::DownloadPlan::ScaledSplit { target_height, .. } => {
+                    Some(*target_height)
+                }
+                crate::media::yt_dlp::DownloadPlan::AudioMp3 { .. } => None,
             };
 
             let control = Arc::new(DownloadTaskControl::default());

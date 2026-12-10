@@ -104,6 +104,7 @@ pub(crate) struct MediaProbeSummary {
     pub has_audio: bool,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    pub video_height: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1127,6 +1128,7 @@ struct RawProbeResponse {
 struct RawProbeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
+    height: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1159,6 +1161,7 @@ fn parse_ffprobe_json(bytes: &[u8], fallback_size_bytes: u64) -> Result<MediaPro
     let mut audio_stream_count = 0usize;
     let mut video_codec = None;
     let mut audio_codec = None;
+    let mut video_height = None;
 
     for stream in &parsed.streams {
         match stream.codec_type.as_deref() {
@@ -1170,6 +1173,9 @@ fn parse_ffprobe_json(bytes: &[u8], fallback_size_bytes: u64) -> Result<MediaPro
                         .as_deref()
                         .filter(|s| !s.is_empty() && s.len() <= 64)
                         .map(str::to_owned);
+                }
+                if video_height.is_none() {
+                    video_height = stream.height.filter(|&h| h > 0);
                 }
             }
             Some("audio") => {
@@ -1203,7 +1209,242 @@ fn parse_ffprobe_json(bytes: &[u8], fallback_size_bytes: u64) -> Result<MediaPro
         has_audio,
         video_codec,
         audio_codec,
+        video_height,
     })
+}
+
+/// Downscales a local video file to `target_height` using verified LGPL `ffmpeg.exe`
+/// (`libopenh264` + `aac`) under Job Object containment with `-protocol_whitelist file`.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn downscale_local_video(
+    ffmpeg_candidate: &Path,
+    ffprobe_candidate: &Path,
+    input_path: &Path,
+    output_path: &Path,
+    target_height: u32,
+    base_directory: &Path,
+    control: &DownloadTaskControl,
+) -> Result<(u64, MediaProbeSummary), EngineError> {
+    use crate::process::{MonitoredOutput, ProcessOutcome, ProcessSpec, run_supervised_with_output};
+
+    if control.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    if !(144..=2160).contains(&target_height) {
+        return Err(EngineError::InvalidOperation);
+    }
+    let verified_ffmpeg =
+        verify_ffmpeg_executable(ffmpeg_candidate).map_err(|_| EngineError::ToolUnavailable)?;
+    let verified_ffprobe =
+        verify_ffprobe_executable(ffprobe_candidate).map_err(|_| EngineError::ToolUnavailable)?;
+    let validated_input = validate_local_media_input_path(input_path)?;
+    let primary_str = validate_non_url_local_arg(&validated_input)?;
+    let output_str = validate_non_url_output_arg(output_path)?;
+
+    let runtime =
+        ScopedProcessDir::create(base_directory).map_err(|_| EngineError::TemporaryCleanupFailed)?;
+    let working_dir = strip_verbatim_drive_prefix(runtime.path());
+    let output_dir = output_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| working_dir.clone());
+    let output_prefix = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fluxnet-".into());
+
+    let video_bitrate = match target_height {
+        0..=240 => "450k",
+        241..=360 => "850k",
+        361..=480 => "1400k",
+        481..=720 => "2500k",
+        _ => "4500k",
+    };
+    let scale_filter = format!("scale=-2:{target_height}");
+    let spec = ProcessSpec {
+        executable: verified_ffmpeg.clone(),
+        args: vec![
+            OsString::from("-nostdin"),
+            OsString::from("-hide_banner"),
+            OsString::from("-loglevel"),
+            OsString::from("error"),
+            OsString::from("-y"),
+            OsString::from("-threads"),
+            OsString::from(FFMPEG_MAX_THREADS),
+            OsString::from("-protocol_whitelist"),
+            OsString::from("file"),
+            OsString::from("-i"),
+            primary_str,
+            OsString::from("-vf"),
+            OsString::from(scale_filter),
+            OsString::from("-pix_fmt"),
+            OsString::from("yuv420p"),
+            OsString::from("-c:v"),
+            OsString::from("libopenh264"),
+            OsString::from("-b:v"),
+            OsString::from(video_bitrate),
+            OsString::from("-c:a"),
+            OsString::from("aac"),
+            OsString::from("-b:a"),
+            OsString::from("128k"),
+            OsString::from("-movflags"),
+            OsString::from("+faststart"),
+            output_str,
+        ],
+        working_directory: working_dir,
+        environment: minimal_tool_environment(runtime.path()),
+        timeout: FFMPEG_WALL_TIMEOUT,
+        idle_timeout: Some(FFMPEG_IDLE_TIMEOUT),
+        stdout_limit: 64 * 1024,
+        stderr_limit: 64 * 1024,
+    };
+    let monitored = MonitoredOutput {
+        directory: output_dir,
+        filename_prefix: output_prefix,
+        maximum_bytes: MAX_FFMPEG_OUTPUT_BYTES,
+    };
+    let outcome = run_supervised_with_output(
+        &spec,
+        control,
+        std::sync::Arc::new(|_, _| {}),
+        Some(monitored),
+    )
+    .map_err(|_| EngineError::TemporaryCleanupFailed)?;
+    runtime
+        .cleanup()
+        .map_err(|_| EngineError::TemporaryCleanupFailed)?;
+
+    match outcome {
+        ProcessOutcome::Exited { code: 0, .. } => {}
+        ProcessOutcome::Exited { .. } => return Err(EngineError::MergeFailed),
+        ProcessOutcome::Cancelled { .. } | ProcessOutcome::Paused { .. } => {
+            return Err(EngineError::Cancelled);
+        }
+        ProcessOutcome::TimedOut { .. } => return Err(EngineError::TimedOut),
+        ProcessOutcome::IdleTimedOut { .. } => return Err(EngineError::IdleTimedOut),
+        ProcessOutcome::OutputLimitExceeded { .. } => return Err(EngineError::OutputTooLarge),
+    }
+
+    let bytes = std::fs::metadata(output_path)
+        .map_err(|_| EngineError::ValidationFailed)?
+        .len();
+    if bytes == 0 || bytes > MAX_FFMPEG_OUTPUT_BYTES {
+        return Err(EngineError::OutputTooLarge);
+    }
+    let probe = probe_local_media(&verified_ffprobe, output_path, base_directory, control)?;
+    if !probe.has_video || !probe.has_audio {
+        return Err(EngineError::ValidationFailed);
+    }
+    validate_full_decode(&verified_ffmpeg, output_path, base_directory, control)?;
+    Ok((bytes, probe))
+}
+
+/// Extracts and converts audio from a local media file to MP3 (`libmp3lame`)
+/// under Job Object containment with `-protocol_whitelist file`.
+#[cfg(windows)]
+pub(crate) fn convert_local_audio_to_mp3(
+    ffmpeg_candidate: &Path,
+    ffprobe_candidate: &Path,
+    input_path: &Path,
+    output_path: &Path,
+    base_directory: &Path,
+    control: &DownloadTaskControl,
+) -> Result<(u64, MediaProbeSummary), EngineError> {
+    use crate::process::{MonitoredOutput, ProcessOutcome, ProcessSpec, run_supervised_with_output};
+
+    if control.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    let verified_ffmpeg =
+        verify_ffmpeg_executable(ffmpeg_candidate).map_err(|_| EngineError::ToolUnavailable)?;
+    let verified_ffprobe =
+        verify_ffprobe_executable(ffprobe_candidate).map_err(|_| EngineError::ToolUnavailable)?;
+    let validated_input = validate_local_media_input_path(input_path)?;
+    let primary_str = validate_non_url_local_arg(&validated_input)?;
+    let output_str = validate_non_url_output_arg(output_path)?;
+
+    let runtime =
+        ScopedProcessDir::create(base_directory).map_err(|_| EngineError::TemporaryCleanupFailed)?;
+    let working_dir = strip_verbatim_drive_prefix(runtime.path());
+    let output_dir = output_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| working_dir.clone());
+    let output_prefix = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fluxnet-".into());
+
+    let spec = ProcessSpec {
+        executable: verified_ffmpeg.clone(),
+        args: vec![
+            OsString::from("-nostdin"),
+            OsString::from("-hide_banner"),
+            OsString::from("-loglevel"),
+            OsString::from("error"),
+            OsString::from("-y"),
+            OsString::from("-threads"),
+            OsString::from(FFMPEG_MAX_THREADS),
+            OsString::from("-protocol_whitelist"),
+            OsString::from("file"),
+            OsString::from("-i"),
+            primary_str,
+            OsString::from("-vn"),
+            OsString::from("-map"),
+            OsString::from("0:a:0"),
+            OsString::from("-c:a"),
+            OsString::from("libmp3lame"),
+            OsString::from("-q:a"),
+            OsString::from("2"),
+            output_str,
+        ],
+        working_directory: working_dir,
+        environment: minimal_tool_environment(runtime.path()),
+        timeout: FFMPEG_WALL_TIMEOUT,
+        idle_timeout: Some(FFMPEG_IDLE_TIMEOUT),
+        stdout_limit: 64 * 1024,
+        stderr_limit: 64 * 1024,
+    };
+    let monitored = MonitoredOutput {
+        directory: output_dir,
+        filename_prefix: output_prefix,
+        maximum_bytes: MAX_FFMPEG_OUTPUT_BYTES,
+    };
+    let outcome = run_supervised_with_output(
+        &spec,
+        control,
+        std::sync::Arc::new(|_, _| {}),
+        Some(monitored),
+    )
+    .map_err(|_| EngineError::TemporaryCleanupFailed)?;
+    runtime
+        .cleanup()
+        .map_err(|_| EngineError::TemporaryCleanupFailed)?;
+
+    match outcome {
+        ProcessOutcome::Exited { code: 0, .. } => {}
+        ProcessOutcome::Exited { .. } => return Err(EngineError::MergeFailed),
+        ProcessOutcome::Cancelled { .. } | ProcessOutcome::Paused { .. } => {
+            return Err(EngineError::Cancelled);
+        }
+        ProcessOutcome::TimedOut { .. } => return Err(EngineError::TimedOut),
+        ProcessOutcome::IdleTimedOut { .. } => return Err(EngineError::IdleTimedOut),
+        ProcessOutcome::OutputLimitExceeded { .. } => return Err(EngineError::OutputTooLarge),
+    }
+
+    let bytes = std::fs::metadata(output_path)
+        .map_err(|_| EngineError::ValidationFailed)?
+        .len();
+    if bytes == 0 || bytes > MAX_FFMPEG_OUTPUT_BYTES {
+        return Err(EngineError::OutputTooLarge);
+    }
+    let probe = probe_local_media(&verified_ffprobe, output_path, base_directory, control)?;
+    if !probe.has_audio || probe.audio_codec.as_deref() != Some("mp3") {
+        return Err(EngineError::ValidationFailed);
+    }
+    validate_full_decode(&verified_ffmpeg, output_path, base_directory, control)?;
+    Ok((bytes, probe))
 }
 
 #[cfg(windows)]

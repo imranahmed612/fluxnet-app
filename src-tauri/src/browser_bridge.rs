@@ -61,6 +61,8 @@ pub struct BrowserMediaResource {
     pub page_title: String,
     pub page_domain: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_id: Option<String>,
@@ -107,6 +109,8 @@ struct NativeResponse {
     message: String,
     #[serde(default)]
     use_browser_login: bool,
+    #[serde(default)]
+    handoff_ack: bool,
 }
 
 pub struct BrowserBridge {
@@ -880,6 +884,7 @@ fn handle_native_message(
             ok: true,
             message: "FluxNet is connected.".into(),
             use_browser_login,
+            handoff_ack: false,
         })
     } else {
         handle_resource_message(message, bridge, app, use_browser_login)
@@ -967,8 +972,9 @@ fn handle_resource_message(
     app.emit("browser-media-detected", &resource)
         .map_err(|error| format!("Could not send media to FluxNet: {error}"))?;
     if is_download {
-        app.emit("browser-download-handoff", &resource)
-            .map_err(|error| format!("Could not hand the browser download to FluxNet: {error}"))?;
+        // Open and foreground ONLY the dedicated standalone download dialog window so the
+        // main FluxNet window stays minimized/hidden in the system tray (IDM-like behavior).
+        crate::open_download_dialog_window(app, resource.clone())?;
     }
     Ok(NativeResponse {
         ok: true,
@@ -980,6 +986,7 @@ fn handle_resource_message(
             "Media resource sent to FluxNet for review.".into()
         },
         use_browser_login,
+        handoff_ack: is_download,
     })
 }
 
@@ -1067,7 +1074,7 @@ fn run_pipe_server(pipe_name: &str, app: AppHandle) -> Result<(), String> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt, os::windows::io::FromRawHandle};
     use windows_sys::Win32::{
         Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE},
-        Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+        Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, FlushFileBuffers},
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
             PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -1076,34 +1083,38 @@ fn run_pipe_server(pipe_name: &str, app: AppHandle) -> Result<(), String> {
 
     let bridge = app.state::<BrowserBridge>();
     let name: Vec<u16> = OsStr::new(pipe_name).encode_wide().chain(Some(0)).collect();
+    // Create a persistent pipe handle and reuse it via DisconnectNamedPipe so the pipe name
+    // never briefly vanishes between rapid sequential messages (e.g. ping + sendDownload).
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            0x00000003 as FILE_FLAGS_AND_ATTRIBUTES,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            16,
+            MAX_MESSAGE_BYTES as u32,
+            MAX_MESSAGE_BYTES as u32,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let mut stream = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle as _) });
     loop {
-        let handle = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                0x00000003 as FILE_FLAGS_AND_ATTRIBUTES,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                MAX_MESSAGE_BYTES as u32,
-                MAX_MESSAGE_BYTES as u32,
-                0,
-                std::ptr::null(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
         let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) } != 0
             || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if connected {
-            let mut stream = unsafe { std::fs::File::from_raw_handle(handle as _) };
             if let Err(error) = process_pipe_message(&mut stream, &bridge, &app) {
                 eprintln!("Rejected browser bridge message: {error}");
             }
-            drop(stream);
+            unsafe {
+                FlushFileBuffers(handle);
+                DisconnectNamedPipe(handle);
+            }
         } else {
             unsafe {
                 DisconnectNamedPipe(handle);
-                windows_sys::Win32::Foundation::CloseHandle(handle);
             }
         }
     }
@@ -1134,6 +1145,7 @@ fn process_pipe_message(
             ok: false,
             message,
             use_browser_login: false,
+            handoff_ack: false,
         },
     };
     let response = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
@@ -1168,6 +1180,7 @@ mod tests {
             media_type: media_type.into(),
             page_title: "Example".into(),
             page_domain: "example.com".into(),
+            handoff_id: None,
             tab_id: None,
             video_id: None,
             source_id: None,

@@ -883,3 +883,44 @@ pub async fn probe_download_head_size(url: String) -> Option<u64> {
     }
     resp.content_length().filter(|len| *len > 0)
 }
+
+#[cfg(test)]
+mod browser_login_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn browser_login_toggle_defaults_off_and_persists_across_restarts() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fluxnet-settings-p26-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let settings_path = temp_dir.join(SETTINGS_FILE);
+
+        // 1. Fresh install: missing settings file defaults to OFF
+        let state1 = AppSettingsState::default();
+        state1.initialize_from_path(settings_path.clone()).unwrap();
+        let initial = state1.get().unwrap();
+        assert!(!initial.use_browser_login_for_downloads);
+
+        // 2. User enables the toggle -> saved to disk immediately
+        let mut updated = initial;
+        updated.use_browser_login_for_downloads = true;
+        state1.save(updated).unwrap();
+        assert!(state1.get().unwrap().use_browser_login_for_downloads);
+
+        // 3. Restart 1: brand-new AppSettingsState loads saved true
+        let state2 = AppSettingsState::default();
+        state2.initialize_from_path(settings_path.clone()).unwrap();
+        assert!(state2.get().unwrap().use_browser_login_for_downloads);
+
+        // 4. Restart 2: still true
+        let state3 = AppSettingsState::default();
+        state3.initialize_from_path(settings_path.clone()).unwrap();
+        assert!(state3.get().unwrap().use_browser_login_for_downloads);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}

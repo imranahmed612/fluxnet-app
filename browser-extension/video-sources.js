@@ -1,4 +1,4 @@
-const STANDARD_QUALITY_TIERS = [1080, 720, 360, 240, 144];
+var STANDARD_QUALITY_TIERS = [1080, 720, 360, 240, 144];
 
 function buildQualityChoices(maxHeight) {
   const height = Number.isInteger(maxHeight) && maxHeight > 0 ? maxHeight : null;

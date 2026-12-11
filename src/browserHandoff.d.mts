@@ -1,6 +1,7 @@
 export function createBrowserHandoffRunner(): <T>(
-  url: string,
+  target: string | { url: string; handoffId?: string | null },
   handoff: () => Promise<T>,
+  explicitHandoffId?: string,
 ) => Promise<T | undefined>;
 
 export function openUserInitiatedBrowserDownloadDialog<T>(

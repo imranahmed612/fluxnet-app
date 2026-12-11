@@ -28,9 +28,14 @@ import { createTabMessageBroker, isMessageableTabUrl } from "./tab-messaging.js"
 
 const RESOURCE_LIMIT = 100;
 const MAX_PENDING_PROMPTS = 5;
-const MAX_RECONNECT_ATTEMPTS = 6;
+const FAST_RETRY_INTERVAL_MS = 5_000;
+const FAST_RETRY_WINDOW_MS = 120_000;
+const HEARTBEAT_INTERVAL_MINUTES = 0.5;
 const RECONNECT_ALARM = "fluxnet-native-reconnect";
 const HEALTH_ALARM = "fluxnet-native-health-check";
+let inFlightConnectPromise = null;
+let fastRetryTimer = null;
+let fastRetryUntilMs = 0;
 const processingMedia = new Map();
 const partialMediaResponses = new Set();
 const videoOnlyMediaResponses = new Set();
@@ -310,62 +315,198 @@ async function getSettings() {
   return normalizeSettings(settings ?? DEFAULT_SETTINGS);
 }
 
-function sendNativeMessage(message) {
+const NATIVE_MESSAGE_TIMEOUT_MS = 5000;
+const NATIVE_RECONNECT_RETRY_DELAY_MS = 150;
+const NO_APP_RESPONSE_ERROR = "FluxNet did not respond — is the app running? Click to retry";
+
+function sendNativeMessageOnce(message, timeoutMs = NATIVE_MESSAGE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      void chrome.storage.local.set({ fluxnetConnected: false });
+      void scheduleReconnect();
+      const err = new Error(NO_APP_RESPONSE_ERROR);
+      err.transientConnectionError = true;
+      reject(err);
+    }, timeoutMs);
+
     chrome.runtime.sendNativeMessage("com.fluxnet.browser", message, (response) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (chrome.runtime.lastError) {
         void chrome.storage.local.set({ fluxnetConnected: false });
         void scheduleReconnect();
-        reject(new Error(chrome.runtime.lastError.message));
+        const err = new Error(chrome.runtime.lastError.message || NO_APP_RESPONSE_ERROR);
+        err.transientConnectionError = true;
+        reject(err);
       } else if (!response?.ok) {
         void chrome.storage.local.set({ fluxnetConnected: false });
-        reject(new Error(response?.message || "FluxNet rejected the message."));
+        const rawMessage = response?.message || "FluxNet rejected the message.";
+        const err = new Error(rawMessage);
+        if (/not available|pipe|timed out|did not respond/i.test(rawMessage)) {
+          err.transientConnectionError = true;
+        }
+        reject(err);
+      } else if (message?.action === "sendDownload" && response.handoffAck === false) {
+        void chrome.storage.local.set({ fluxnetConnected: false });
+        const err = new Error(NO_APP_RESPONSE_ERROR);
+        err.transientConnectionError = true;
+        reject(err);
       } else {
         if (typeof response.useBrowserLogin === "boolean") {
           useBrowserLoginForDownloads = response.useBrowserLogin;
         }
         void chrome.storage.local.set({ fluxnetConnected: true, reconnectAttempt: 0 });
+        clearFastRetryTimer();
         void chrome.alarms.clear(RECONNECT_ALARM);
-        void chrome.alarms.create(HEALTH_ALARM, { delayInMinutes: 2 });
+        void chrome.alarms.create(HEALTH_ALARM, { delayInMinutes: HEARTBEAT_INTERVAL_MINUTES });
         resolve(response);
       }
     });
   });
 }
 
-async function scheduleReconnect() {
-  const { reconnectAttempt = 0 } = await chrome.storage.local.get("reconnectAttempt");
-  if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) return;
-  const nextAttempt = reconnectAttempt + 1;
-  await chrome.storage.local.set({ reconnectAttempt: nextAttempt });
-  await chrome.alarms.create(RECONNECT_ALARM, {
-    delayInMinutes: reconnectDelayMinutes(nextAttempt),
-  });
+async function sendNativeMessage(message, { timeoutMs = NATIVE_MESSAGE_TIMEOUT_MS, allowReconnectRetry = true } = {}) {
+  try {
+    return await sendNativeMessageOnce(message, timeoutMs);
+  } catch (error) {
+    if (allowReconnectRetry && error?.transientConnectionError) {
+      await new Promise((resolve) => setTimeout(resolve, NATIVE_RECONNECT_RETRY_DELAY_MS));
+      try {
+        return await sendNativeMessageOnce(message, timeoutMs);
+      } catch (retryError) {
+        if (retryError?.transientConnectionError) {
+          throw new Error(NO_APP_RESPONSE_ERROR);
+        }
+        throw retryError;
+      }
+    }
+    if (error?.transientConnectionError) {
+      throw new Error(NO_APP_RESPONSE_ERROR);
+    }
+    throw error;
+  }
 }
 
-async function connectToFluxNet() {
-  try {
-    await sendNativeMessage({ action: "ping" });
-  } catch (error) {
-    console.debug("FluxNet Native Messaging is not available yet:", error);
-  } finally {
-    await chrome.alarms.create(HEALTH_ALARM, { delayInMinutes: 2 });
+function clearFastRetryTimer() {
+  if (fastRetryTimer !== null) {
+    clearTimeout(fastRetryTimer);
+    fastRetryTimer = null;
   }
+}
+
+export async function scheduleReconnect({ now = Date.now(), fastIntervalMs = FAST_RETRY_INTERVAL_MS } = {}) {
+  const { reconnectAttempt = 0 } = await chrome.storage.local.get("reconnectAttempt");
+  const nextAttempt = reconnectAttempt + 1;
+  await chrome.storage.local.set({ reconnectAttempt: nextAttempt });
+  // Always keep a 30s chrome.alarms backstop alive so an idle MV3 service worker wakes up
+  // and reconnects automatically even if the desktop app starts hours later.
+  await chrome.alarms.create(RECONNECT_ALARM, {
+    delayInMinutes: HEARTBEAT_INTERVAL_MINUTES,
+  });
+  // During the first 2 minutes after load/disconnect, also retry every 5s while the worker is awake.
+  if (now < fastRetryUntilMs && fastRetryTimer === null) {
+    fastRetryTimer = setTimeout(() => {
+      fastRetryTimer = null;
+      void connectToFluxNet();
+    }, fastIntervalMs);
+  }
+}
+
+export function connectToFluxNet({ resetFastWindow = false } = {}) {
+  if (resetFastWindow) {
+    fastRetryUntilMs = Date.now() + FAST_RETRY_WINDOW_MS;
+    clearFastRetryTimer();
+  }
+  if (inFlightConnectPromise) {
+    return inFlightConnectPromise;
+  }
+  inFlightConnectPromise = (async () => {
+    try {
+      await sendNativeMessage({ action: "ping" });
+      clearFastRetryTimer();
+      await chrome.storage.local.set({ fluxnetConnected: true, reconnectAttempt: 0 });
+      return true;
+    } catch (error) {
+      console.debug("FluxNet Native Messaging is not available yet:", error);
+      await chrome.storage.local.set({ fluxnetConnected: false });
+      if (fastRetryUntilMs === 0) {
+        fastRetryUntilMs = Date.now() + FAST_RETRY_WINDOW_MS;
+      }
+      await scheduleReconnect();
+      return false;
+    } finally {
+      inFlightConnectPromise = null;
+      await chrome.alarms.create(HEALTH_ALARM, { delayInMinutes: HEARTBEAT_INTERVAL_MINUTES });
+    }
+  })();
+  return inFlightConnectPromise;
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RECONNECT_ALARM) void connectToFluxNet();
   if (alarm.name === HEALTH_ALARM) void connectToFluxNet();
 });
+export function isInjectableTabUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "chromewebstore.google.com"
+    || (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+    || (host === "microsoftedge.microsoft.com" && parsed.pathname.startsWith("/addons"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function reinjectContentScriptsIntoOpenTabs(chromeApi = chrome) {
+  if (!chromeApi?.tabs?.query || !chromeApi?.scripting?.executeScript) return 0;
+  let tabs = [];
+  try {
+    tabs = await chromeApi.tabs.query({});
+  } catch {
+    return 0;
+  }
+  let injectedCount = 0;
+  for (const tab of tabs) {
+    if (!Number.isInteger(tab?.id) || tab.id < 0 || !isInjectableTabUrl(tab.url)) {
+      continue;
+    }
+    try {
+      await chromeApi.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ["video-sources.js", "download-gesture.js", "content.js"],
+      });
+      injectedCount += 1;
+    } catch {
+      // Ignore per-tab injection errors (restricted pages, discarded tabs, etc.)
+    }
+  }
+  return injectedCount;
+}
+
 chrome.runtime.onStartup.addListener(() => {
   void chrome.storage.local.set({ reconnectAttempt: 0 });
-  void connectToFluxNet();
+  void connectToFluxNet({ resetFastWindow: true });
+  void reinjectContentScriptsIntoOpenTabs();
 });
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.storage.local.set({ reconnectAttempt: 0 });
-  void connectToFluxNet();
+  void connectToFluxNet({ resetFastWindow: true });
+  void reinjectContentScriptsIntoOpenTabs();
 });
-void connectToFluxNet();
+void connectToFluxNet({ resetFastWindow: true });
 
 async function updateBadge(count) {
   await chrome.action.setBadgeBackgroundColor({ color: "#19a5b2" });
@@ -825,14 +966,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           recordFluxnetDownloadUrl(download.url);
           if (download.pageUrl) recordFluxnetDownloadUrl(download.pageUrl);
-          await sendNativeMessage(createNativeMessage("sendDownload", download));
+          const nativeResponse = await sendNativeMessage(createNativeMessage("sendDownload", download));
           if (handoffId) {
             processedHandoffIds.add(handoffId);
             if (processedHandoffIds.size > MAX_HANDOFF_IDS) {
               processedHandoffIds.delete(processedHandoffIds.values().next().value);
             }
           }
-          return { ok: true, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
+          return { ok: true, acked: nativeResponse?.handoffAck !== false, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
         }
 
         // Path B: Explicit user-selected video-only fallback stream (e.g. when audio is unavailable)
@@ -892,14 +1033,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           recordFluxnetDownloadUrl(download.url);
           if (download.pageUrl) recordFluxnetDownloadUrl(download.pageUrl);
-          await sendNativeMessage(createNativeMessage("sendDownload", download));
+          const nativeResponse = await sendNativeMessage(createNativeMessage("sendDownload", download));
           if (handoffId) {
             processedHandoffIds.add(handoffId);
             if (processedHandoffIds.size > MAX_HANDOFF_IDS) {
               processedHandoffIds.delete(processedHandoffIds.values().next().value);
             }
           }
-          return { ok: true, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
+          return { ok: true, acked: nativeResponse?.handoffAck !== false, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
         }
 
         const detectedResources = await readDetectedResources();
@@ -985,14 +1126,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         } catch {
           // ignore diagnostic formatting errors
         }
-        await sendNativeMessage(createNativeMessage("sendDownload", download));
+        const nativeResponse = await sendNativeMessage(createNativeMessage("sendDownload", download));
         if (handoffId) {
           processedHandoffIds.add(handoffId);
           if (processedHandoffIds.size > MAX_HANDOFF_IDS) {
             processedHandoffIds.delete(processedHandoffIds.values().next().value);
           }
         }
-        return { ok: true, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
+        return { ok: true, acked: nativeResponse?.handoffAck !== false, handoffId: download.handoffId, url: download.url, filename: download.filename, sourceId: download.sourceId };
       } finally {
         if (handoffId) inFlightHandoffIds.delete(handoffId);
       }
@@ -1058,6 +1199,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     sendResponse({ ok: false });
     return false;
+  }
+  if (message?.type === "fluxnet:connection-status") {
+    void (async () => {
+      const connected = message.refresh === true
+        ? await connectToFluxNet({ resetFastWindow: true })
+        : Boolean((await chrome.storage.local.get("fluxnetConnected")).fluxnetConnected);
+      return { ok: true, connected };
+    })().then(sendResponse).catch(() => sendResponse({ ok: false, connected: false }));
+    return true;
   }
   if (message?.type === "fluxnet:scan-results") {
     void readDetectedResources()

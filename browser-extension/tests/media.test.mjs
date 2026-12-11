@@ -3871,6 +3871,496 @@ test("part 20: video-only filter excludes GIFs/images/segments and suppresses du
   assert.deepEqual(erased, [{ id: 42 }]);
 });
 
+test("part 22: first-click handoff retries once on dropped pipe and requires app ack", async () => {
+  const harness = await createBackgroundScriptHarness();
+  const { dispatchRuntimeMessage } = harness;
+
+  // Override sendNativeMessage to simulate a dropped pipe on the 1st sendDownload attempt,
+  // followed by a confirmed app ack on the automatic retry.
+  let sendDownloadAttempts = 0;
+  globalThis.chrome.runtime.sendNativeMessage = (_host, message, callback) => {
+    if (message?.action === "ping") {
+      setImmediate(() => callback({ ok: true, useBrowserLogin: false }));
+      return;
+    }
+    if (message?.action === "sendDownload") {
+      sendDownloadAttempts += 1;
+      if (sendDownloadAttempts === 1) {
+        globalThis.chrome.runtime.lastError = { message: "Native host has exited." };
+        setImmediate(() => {
+          callback(undefined);
+          globalThis.chrome.runtime.lastError = null;
+        });
+        return;
+      }
+      setImmediate(() => callback({ ok: true, handoffAck: true }));
+      return;
+    }
+    setImmediate(() => callback({ ok: true }));
+  };
+
+  const retryResult = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "p22-retry-1",
+    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    format: "website-video",
+    desiredQuality: "240",
+    pageTitle: "Me at the zoo",
+    pageUrl: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+  }, { tab: { id: 77, url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" } });
+
+  assert.equal(retryResult?.ok, true);
+  assert.equal(retryResult?.acked, true);
+  assert.equal(sendDownloadAttempts, 2, "must automatically retry once after dropped pipe");
+
+  // Now simulate app failing to acknowledge (handoffAck: false) on both attempts
+  let noAckAttempts = 0;
+  globalThis.chrome.runtime.sendNativeMessage = (_host, message, callback) => {
+    if (message?.action === "ping") {
+      setImmediate(() => callback({ ok: true, useBrowserLogin: false }));
+      return;
+    }
+    noAckAttempts += 1;
+    setImmediate(() => callback({ ok: true, handoffAck: false }));
+  };
+
+  const noAckResult = await dispatchRuntimeMessage({
+    type: "fluxnet:video-download",
+    handoffId: "p22-noack-1",
+    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    format: "website-video",
+    desiredQuality: "240",
+    pageTitle: "Me at the zoo",
+    pageUrl: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+  }, { tab: { id: 77, url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" } });
+
+  assert.equal(noAckResult?.ok, false);
+  assert.match(String(noAckResult?.error || ""), /FluxNet did not respond/i);
+  assert.equal(noAckAttempts, 2);
+});
+
+test("part 23: background re-injects open tabs on reload and content script takeover creates zero duplicate overlays", async () => {
+  const { isInjectableTabUrl, reinjectContentScriptsIntoOpenTabs } = await import("../background.js");
+
+  // 1. Restricted URLs are skipped; normal http/https pages are injectable
+  assert.equal(isInjectableTabUrl("https://www.youtube.com/watch?v=jNQXAC9IVRw"), true);
+  assert.equal(isInjectableTabUrl("http://example.com/video"), true);
+  assert.equal(isInjectableTabUrl("chrome://extensions"), false);
+  assert.equal(isInjectableTabUrl("edge://settings"), false);
+  assert.equal(isInjectableTabUrl("chrome-extension://clgiddogjgpjllmjgpffopnmighkmhae/popup.html"), false);
+  assert.equal(isInjectableTabUrl("https://chromewebstore.google.com/detail/xyz"), false);
+  assert.equal(isInjectableTabUrl("https://chrome.google.com/webstore/category/extensions"), false);
+
+  // 2. reinjectContentScriptsIntoOpenTabs injects eligible tabs and ignores per-tab errors
+  const executed = [];
+  const fakeChrome = {
+    tabs: {
+      async query() {
+        return [
+          { id: 1, url: "chrome://extensions" },
+          { id: 2, url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" },
+          { id: 3, url: "https://www.facebook.com/reel/123" },
+          { id: 4, url: "https://chromewebstore.google.com/detail/abc" },
+        ];
+      },
+    },
+    scripting: {
+      async executeScript(opts) {
+        executed.push(opts);
+        if (opts.target.tabId === 3) throw new Error("Tab discarded");
+      },
+    },
+  };
+  const injectedCount = await reinjectContentScriptsIntoOpenTabs(fakeChrome);
+  assert.equal(injectedCount, 1);
+  assert.deepEqual(
+    executed.map((e) => ({ tabId: e.target.tabId, files: e.files })),
+    [
+      { tabId: 2, files: ["video-sources.js", "download-gesture.js", "content.js"] },
+      { tabId: 3, files: ["video-sources.js", "download-gesture.js", "content.js"] },
+    ],
+  );
+
+  // 3. Re-injecting content.js into an already-injected tab takes over cleanly with zero duplicate overlays
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const videoSourcesCode = readFileSync(new URL("../video-sources.js", import.meta.url), "utf8");
+  const gestureCode = readFileSync(new URL("../download-gesture.js", import.meta.url), "utf8");
+  const contentCode = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+
+  class FakeElement {
+    constructor(tagName = "div") {
+      this.tagName = tagName.toUpperCase();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.children = [];
+      this.parentElement = null;
+      this.isConnected = true;
+      this._listeners = new Map();
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      child.isConnected = true;
+      this.children.push(child);
+      return child;
+    }
+    append(...nodes) {
+      nodes.forEach((node) => this.appendChild(node));
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+      this.isConnected = false;
+    }
+    attachShadow() {
+      const shadow = {
+        innerHTML: "",
+        querySelector: (sel) => {
+          const el = new FakeElement("button");
+          el.value = "";
+          el.options = [];
+          el.textContent = "";
+          el.disabled = false;
+          el.hidden = true;
+          el.replaceChildren = () => {};
+          el.querySelectorAll = () => [];
+          return el;
+        },
+        querySelectorAll: () => [],
+      };
+      return shadow;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev) {
+      for (const fn of [...(this._listeners.get(ev.type) || [])]) fn(ev);
+      return true;
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 };
+    }
+    getClientRects() {
+      return [this.getBoundingClientRect()];
+    }
+    getAttribute() { return ""; }
+    matches(sel) { return sel.toLowerCase() === this.tagName.toLowerCase(); }
+    closest() { return null; }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (sel === '[data-fluxnet-video-overlay="true"]' && child.dataset?.fluxnetVideoOverlay === "true") out.push(child);
+          if (sel === "video" && child.tagName === "VIDEO") out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+  class FakeVideoElement extends FakeElement {
+    constructor() {
+      super("video");
+      this.currentSrc = "blob:https://www.youtube.com/abc";
+      this.src = "";
+      this.videoWidth = 320;
+      this.videoHeight = 240;
+      this.readyState = 4;
+      this.duration = 19;
+    }
+  }
+
+  const root = new FakeElement("html");
+  const container = new FakeElement("div");
+  const video = new FakeVideoElement();
+  container.appendChild(video);
+  root.appendChild(container);
+
+  const docListeners = new Map();
+  const doc = {
+    documentElement: root,
+    body: root,
+    title: "Me at the zoo",
+    createElement: (tag) => new FakeElement(tag),
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    addEventListener: (t, fn) => {
+      if (!docListeners.has(t)) docListeners.set(t, new Set());
+      docListeners.get(t).add(fn);
+    },
+    removeEventListener: (t, fn) => { docListeners.get(t)?.delete(fn); },
+    dispatchEvent: (ev) => {
+      for (const fn of [...(docListeners.get(ev.type) || [])]) fn(ev);
+      return true;
+    },
+  };
+
+  let activeMutationObservers = 0;
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; }
+    observe() { activeMutationObservers += 1; }
+    disconnect() { activeMutationObservers -= 1; }
+  }
+  class FakeResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  const makeWorld = () => {
+    const win = {
+      document: doc,
+      Element: FakeElement,
+      HTMLVideoElement: FakeVideoElement,
+      HTMLSourceElement: class extends FakeElement {},
+      MutationObserver: FakeMutationObserver,
+      ResizeObserver: FakeResizeObserver,
+      CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
+      URL,
+      Set,
+      Map,
+      WeakSet,
+      WeakMap,
+      Promise,
+      console,
+      performance: { now: () => 1000, getEntriesByType: () => [], getEntriesByName: () => [] },
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { href: "https://www.youtube.com/watch?v=jNQXAC9IVRw", hostname: "www.youtube.com", pathname: "/watch", search: "?v=jNQXAC9IVRw" },
+      getComputedStyle: () => ({ position: "relative" }),
+      requestAnimationFrame: (fn) => fn(),
+      queueMicrotask: (fn) => fn(),
+      addEventListener() {},
+      removeEventListener() {},
+      chrome: {
+        runtime: {
+          id: "clgiddogjgpjllmjgpffopnmighkmhae",
+          sendMessage: async () => ({ ok: true, acked: true }),
+          onMessage: { addListener() {}, removeListener() {} },
+        },
+        storage: {
+          local: {
+            get: async () => ({ settings: { automaticVideoDetection: true, automaticDownloadDetection: true, videoOverlay: true, excludedDomains: [] } }),
+          },
+        },
+      },
+    };
+    win.window = win;
+    win.globalThis = win;
+    return vm.createContext(win);
+  };
+
+  // First injection (World 1)
+  const world1 = makeWorld();
+  vm.runInContext(videoSourcesCode, world1);
+  vm.runInContext(gestureCode, world1);
+  vm.runInContext(contentCode, world1);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doc.querySelectorAll('[data-fluxnet-video-overlay="true"]').length, 1, "1 overlay after initial inject");
+  assert.equal(activeMutationObservers, 1, "1 active observer after initial inject");
+
+  // Simulate extension reload: World 2 is a brand-new isolated world sharing the same DOM
+  const world2 = makeWorld();
+  vm.runInContext(videoSourcesCode, world2);
+  vm.runInContext(gestureCode, world2);
+  vm.runInContext(contentCode, world2);
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(doc.querySelectorAll('[data-fluxnet-video-overlay="true"]').length, 1, "still strictly 1 overlay after reload takeover");
+  assert.equal(activeMutationObservers, 1, "old observer disconnected; only 1 active observer remains");
+
+  // Also test same-world re-injection (must not throw SyntaxError or duplicate overlays)
+  vm.runInContext(videoSourcesCode, world2);
+  vm.runInContext(gestureCode, world2);
+  vm.runInContext(contentCode, world2);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doc.querySelectorAll('[data-fluxnet-video-overlay="true"]').length, 1, "still strictly 1 overlay after same-world re-injection");
+  assert.equal(activeMutationObservers, 1, "still strictly 1 active observer after same-world re-injection");
+});
+
+test("part 25: overlay button avoids overlapping player top-right controls and repositions when controls auto-hide", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const contentCode = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+  const videoSourcesCode = readFileSync(new URL("../video-sources.js", import.meta.url), "utf8");
+  const gestureCode = readFileSync(new URL("../download-gesture.js", import.meta.url), "utf8");
+
+  const noop = () => {};
+  const ctx = vm.createContext({
+    document: {
+      documentElement: { dataset: {}, append() {} },
+      body: {},
+      title: "",
+      createElement: () => ({ dataset: {}, style: {}, attachShadow: () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] }) }),
+      querySelectorAll: () => [],
+      addEventListener: noop,
+      removeEventListener: noop,
+      dispatchEvent: () => true,
+    },
+    Element: class {},
+    HTMLVideoElement: class {},
+    HTMLSourceElement: class {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CustomEvent: class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    URL, Set, Map, WeakSet, WeakMap, Promise, console,
+    innerWidth: 1280, innerHeight: 800,
+    performance: { now: () => 0, getEntriesByType: () => [], getEntriesByName: () => [] },
+    location: { href: "https://www.youtube.com/watch?v=jNQXAC9IVRw", hostname: "www.youtube.com", pathname: "/watch", search: "?v=jNQXAC9IVRw" },
+    requestAnimationFrame: noop,
+    queueMicrotask: noop,
+    addEventListener: noop,
+    removeEventListener: noop,
+    chrome: {
+      runtime: { sendMessage: async () => ({ ok: true }), onMessage: { addListener: noop, removeListener: noop } },
+      storage: { local: { get: async () => ({}) } },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(videoSourcesCode, ctx);
+  vm.runInContext(gestureCode, ctx);
+  vm.runInContext(contentCode, ctx);
+
+  const { computeOverlayViewportPosition } = ctx.FluxNetOverlayPlacement;
+  const videoRect = { left: 100, top: 60, right: 740, bottom: 420, width: 640, height: 360 };
+  const overlaps = (pos, c) =>
+    pos.left < c.right && pos.left + 28 > c.left && pos.top < c.bottom && pos.top + 28 > c.top;
+  const insideVideo = (pos) =>
+    pos.left >= videoRect.left + 8
+    && pos.left + 28 <= videoRect.right - 8
+    && pos.top >= videoRect.top + 8
+    && pos.top + 28 <= videoRect.bottom - 8;
+
+  // 1. Controls auto-hidden (no visible controls): sits at default top-right with 8px pad
+  const clearPos = computeOverlayViewportPosition(videoRect, []);
+  assert.equal(clearPos.left, 740 - 28 - 8);
+  assert.equal(clearPos.top, 60 + 8);
+  assert.equal(insideVideo(clearPos), true);
+
+  // 2. YouTube top-right ⋮ More actions button present: shifts left cleanly beside it
+  const ytMenu = { left: 696, top: 68, right: 732, bottom: 104 };
+  const ytPos = computeOverlayViewportPosition(videoRect, [ytMenu]);
+  assert.equal(overlaps(ytPos, ytMenu), false, "must not overlap YouTube ⋮ menu");
+  assert.equal(ytPos.left, ytMenu.left - 28 - 6);
+  assert.equal(ytPos.top, 68);
+  assert.equal(insideVideo(ytPos), true);
+
+  // 3. Facebook / Instagram Reels: two top-right controls (⋮ + Mute): shifts left past both
+  const fbControls = [
+    { left: 696, top: 68, right: 732, bottom: 104 },
+    { left: 652, top: 68, right: 688, bottom: 104 },
+  ];
+  const fbPos = computeOverlayViewportPosition(videoRect, fbControls);
+  for (const c of fbControls) {
+    assert.equal(overlaps(fbPos, c), false, "must not overlap any Facebook/Instagram control");
+  }
+  assert.equal(insideVideo(fbPos), true);
+
+  // 4. Crowded top bar across narrow Reel frame: drops below top controls, still strictly inside video
+  const narrowReel = { left: 100, top: 60, right: 320, bottom: 460, width: 220, height: 400 };
+  const crowdedTop = [
+    { left: 108, top: 68, right: 200, bottom: 100 },
+    { left: 204, top: 68, right: 312, bottom: 100 },
+  ];
+  const crowdedPos = computeOverlayViewportPosition(narrowReel, crowdedTop);
+  for (const c of crowdedTop) {
+    assert.equal(overlaps(crowdedPos, c), false, "must not overlap crowded top bar");
+  }
+  assert.ok(crowdedPos.top >= 100 + 6, "drops below top controls when entire top edge is occupied");
+  assert.ok(crowdedPos.left >= narrowReel.left + 8 && crowdedPos.left + 28 <= narrowReel.right - 8);
+});
+
+test("part 27 & 28: connect on first load, retry until app starts, reconnect after drop, and popup has no detected video list", async () => {
+  const { readFileSync } = await import("node:fs");
+
+  // 1. Part 28: popup.html & popup.js have NO "Detected video resources" list or "Send to FluxNet" cards
+  const popupHtml = readFileSync(new URL("../popup.html", import.meta.url), "utf8");
+  const popupJs = readFileSync(new URL("../popup.js", import.meta.url), "utf8");
+  assert.doesNotMatch(popupHtml, /Detected video resources/i);
+  assert.doesNotMatch(popupHtml, /id="resources"/i);
+  assert.doesNotMatch(popupJs, /Send to FluxNet/i);
+  assert.doesNotMatch(popupJs, /renderResources/i);
+  // Keeps header, live status, Scan button, and automatic detection copy
+  assert.match(popupHtml, /Download detection/);
+  assert.match(popupHtml, /Automatic media monitoring/);
+  assert.match(popupHtml, /id="connection"/);
+  assert.match(popupHtml, /id="scan"[^>]*>Scan this tab/);
+  assert.match(popupJs, /Connected to FluxNet/);
+  assert.match(popupJs, /FluxNet is not running/);
+
+  // 2. Part 27: connect-on-first-load, retry-until-app-starts, and reconnect-after-drop
+  const harness = await createBackgroundScriptHarness();
+  const { dispatchRuntimeMessage, localStore } = harness;
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(localStore.fluxnetConnected, true, "connects automatically on first load");
+
+  const createdAlarms = [];
+  globalThis.chrome.alarms.create = async (name, info) => {
+    createdAlarms.push({ name, info });
+  };
+  globalThis.chrome.alarms.clear = async () => true;
+
+  // 2a. Connect on first load (single-flight coalesces concurrent calls)
+  let appRunning = true;
+  let pingCalls = 0;
+  globalThis.chrome.runtime.sendNativeMessage = (_host, message, callback) => {
+    if (message?.action === "ping") {
+      pingCalls += 1;
+      if (appRunning) {
+        setImmediate(() => callback({ ok: true, useBrowserLogin: false }));
+      } else {
+        globalThis.chrome.runtime.lastError = { message: "Specified native messaging host not found." };
+        setImmediate(() => {
+          callback(undefined);
+          globalThis.chrome.runtime.lastError = null;
+        });
+      }
+      return;
+    }
+    setImmediate(() => callback({ ok: true, handoffAck: true }));
+  };
+
+  const [r1, r2] = await Promise.all([
+    dispatchRuntimeMessage({ type: "fluxnet:connection-status", refresh: true }),
+    dispatchRuntimeMessage({ type: "fluxnet:connection-status", refresh: true }),
+  ]);
+  assert.equal(r1?.connected, true);
+  assert.equal(r2?.connected, true);
+  assert.equal(pingCalls, 1, "concurrent startup calls must coalesce into 1 single-flight ping");
+  assert.equal(localStore.fluxnetConnected, true);
+  assert.ok(
+    createdAlarms.some((a) => a.name === "fluxnet-native-health-check" && a.info?.delayInMinutes <= 0.5),
+    "heartbeat alarm must be scheduled at <= 30s",
+  );
+
+  // 2b. App quits (connection drops) -> status flips false, reconnect alarm arms, never gives up after 6 attempts
+  appRunning = false;
+  for (let attempt = 0; attempt < 7; attempt += 1) {
+    const resp = await dispatchRuntimeMessage({ type: "fluxnet:connection-status", refresh: true });
+    assert.equal(resp?.connected, false);
+  }
+  assert.equal(localStore.fluxnetConnected, false);
+  assert.ok(localStore.reconnectAttempt >= 7, "retry loop must never stop after 6 attempts");
+  assert.ok(
+    createdAlarms.some((a) => a.name === "fluxnet-native-reconnect" && a.info?.delayInMinutes <= 0.5),
+    "reconnect alarm must stay armed for automatic recovery",
+  );
+
+  // 2c. App starts later -> next heartbeat/reconnect connects automatically without manual reload
+  appRunning = true;
+  const reconnected = await dispatchRuntimeMessage({ type: "fluxnet:connection-status", refresh: true });
+  assert.equal(reconnected?.connected, true);
+  assert.equal(localStore.fluxnetConnected, true);
+  assert.equal(localStore.reconnectAttempt, 0);
+});
+
 
 
 

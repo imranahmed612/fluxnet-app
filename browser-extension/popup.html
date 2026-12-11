@@ -11,14 +11,10 @@
       <header>
         <img class="brand-logo" src="icons/fluxnet-logo.png" alt="FluxNet">
         <div><h1>Download detection</h1><p>Automatic media monitoring</p></div>
-        <span id="connection" class="connection">Needs setup</span>
+        <span id="connection" class="connection disconnected">Checking…</span>
       </header>
       <button id="scan" class="primary">Scan this tab</button>
-      <p id="feedback" role="status">Automatic detection is active; scan remains available as a manual refresh. FluxNet connects automatically when available.</p>
-      <section>
-        <div class="section-title">Detected video resources</div>
-        <div id="resources" aria-live="polite"></div>
-      </section>
+      <p id="feedback" role="status">Connecting to FluxNet…</p>
       <details class="settings">
         <summary>Detection settings</summary>
         <label class="setting-check"><input id="automatic-video" type="checkbox"> Automatic video detection</label>

@@ -1,3 +1,4 @@
+(() => {
 const DIRECT_VIDEO_TYPES = new Set(["mp4", "webm"]);
 const STREAM_TYPES = new Map([["m3u8", "hls"], ["mpd", "dash"]]);
 const NON_VIDEO_EXTENSIONS = new Set([
@@ -16,10 +17,50 @@ let nextVideoElementId = 1;
 const confirmedVideoResources = new Map();
 const blobToMediaUrl = new Map();
 const FLUXNET_CONTENT_BUILD_ID = "phase-a1-diag-v3";
+const CONTENT_TAKEOVER_EVENT = "fluxnet:content-takeover";
+const CONTENT_INSTANCE_ID = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+  ? crypto.randomUUID()
+  : `fluxnet-content-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+let instanceDisposed = false;
+let resourcePerfObserver = null;
 let mseBridgeActive = false;
 let observedMseBuildId = "";
 let confirmedResourceSeq = 0;
 let nextHandoffSeq = 1;
+
+function isExtensionContextInvalidated(error) {
+  if (instanceDisposed) return true;
+  const msg = error instanceof Error ? error.message : String(error || "");
+  return /extension context invalidated|message port closed|context invalidated/i.test(msg);
+}
+
+function removeOrphanedOverlayHosts() {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+  try {
+    document.querySelectorAll('[data-fluxnet-video-overlay="true"]').forEach((host) => {
+      try { host.remove(); } catch { /* ignore */ }
+    });
+  } catch {
+    // ignore in minimal test harnesses
+  }
+}
+
+// Take over cleanly from any previous content-script instance (same isolated world OR invalidated old world).
+try {
+  if (typeof window !== "undefined" && typeof window.__fluxnetContentTeardown === "function") {
+    window.__fluxnetContentTeardown();
+  }
+} catch {
+  // ignore teardown error from prior instance
+}
+try {
+  if (typeof CustomEvent === "function" && typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
+    document.dispatchEvent(new CustomEvent(CONTENT_TAKEOVER_EVENT, { detail: { instanceId: CONTENT_INSTANCE_ID } }));
+  }
+} catch {
+  // ignore in non-DOM test harnesses
+}
+removeOrphanedOverlayHosts();
 
 function createHandoffId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -535,7 +576,7 @@ function isExcludedPage() {
 }
 
 function sendCandidate(url, metadata = {}) {
-  if (!settings.automaticVideoDetection || isExcludedPage()) return Promise.resolve(false);
+  if (instanceDisposed || !settings.automaticVideoDetection || isExcludedPage()) return Promise.resolve(false);
   const classified = classifyMediaUrl(url, metadata.mimeType || "", metadata.playableVideo === true);
   if (!classified) return Promise.resolve(false);
   if (sentCandidateUrls.has(classified.url)) return Promise.resolve(true);
@@ -564,6 +605,10 @@ function sendCandidate(url, metadata = {}) {
       return true;
     })
     .catch((error) => {
+      if (isExtensionContextInvalidated(error)) {
+        teardownInstance();
+        return false;
+      }
       registrationFailures.set(classified.url, error instanceof Error ? error.message : String(error));
       if (registrationFailures.size > 500) registrationFailures.delete(registrationFailures.keys().next().value);
       updateOverlaySourceRegistration(classified.url, false);
@@ -819,6 +864,150 @@ function resolveOverlayContainer(video) {
   return parent;
 }
 
+const OVERLAY_CONTROL_GAP = 6;
+const OVERLAY_COLLISION_MARGIN = 2;
+const PLAYER_CONTROL_SELECTOR = 'button, [role="button"], [role="menuitem"], a[role="button"], .ytp-button';
+
+function rectsOverlap(ax, ay, aSize, b, margin = OVERLAY_COLLISION_MARGIN) {
+  return (
+    ax < b.right + margin
+    && ax + aSize > b.left - margin
+    && ay < b.bottom + margin
+    && ay + aSize > b.top - margin
+  );
+}
+
+function computeOverlayViewportPosition(videoRect, controlRects, size = OVERLAY_BUTTON_SIZE, pad = OVERLAY_EDGE_PADDING, gap = OVERLAY_CONTROL_GAP) {
+  const minX = videoRect.left + pad;
+  const maxX = Math.max(minX, videoRect.right - size - pad);
+  const minY = videoRect.top + pad;
+  const maxY = Math.max(minY, videoRect.bottom - size - pad);
+
+  const controls = Array.isArray(controlRects) ? controlRects : [];
+  const blockingAt = (x, y) => controls.filter((c) => rectsOverlap(x, y, size, c));
+
+  // 1. Prefer top-right corner if clear
+  if (blockingAt(maxX, minY).length === 0) {
+    return { left: maxX, top: minY };
+  }
+
+  // 2. Shift left along top edge beside the blocking top-right controls
+  let x = maxX;
+  for (let steps = 0; steps < 12; steps += 1) {
+    const hits = blockingAt(x, minY);
+    if (hits.length === 0) {
+      return { left: x, top: minY };
+    }
+    const leftmostHit = Math.min(...hits.map((c) => c.left));
+    x = leftmostHit - size - gap;
+    if (x < minX) break;
+  }
+
+  // 3. Try top-left corner
+  if (blockingAt(minX, minY).length === 0) {
+    return { left: minX, top: minY };
+  }
+
+  // 4. Shift right from top-left to find a free gap along the top edge
+  x = minX;
+  for (let steps = 0; steps < 12; steps += 1) {
+    const hits = blockingAt(x, minY);
+    if (hits.length === 0) {
+      return { left: x, top: minY };
+    }
+    const rightmostHit = Math.max(...hits.map((c) => c.right));
+    x = rightmostHit + gap;
+    if (x > maxX) break;
+  }
+
+  // 5. Entire top edge is crowded — drop just below the top controls on the right or left
+  const topControls = controls.filter((c) => c.top < minY + size + gap);
+  if (topControls.length > 0) {
+    const belowY = Math.min(maxY, Math.max(...topControls.map((c) => c.bottom)) + gap);
+    if (blockingAt(maxX, belowY).length === 0) {
+      return { left: maxX, top: belowY };
+    }
+    if (blockingAt(minX, belowY).length === 0) {
+      return { left: minX, top: belowY };
+    }
+  }
+
+  // 6. Clamped fallback strictly inside video frame
+  return { left: maxX, top: minY };
+}
+
+function findPlayerChromeRoot(video, videoRect) {
+  let root = video.parentElement;
+  let best = root;
+  for (let depth = 0; depth < 5 && root && root !== document.body && root !== document.documentElement; depth += 1) {
+    if (typeof root.getBoundingClientRect === "function") {
+      const r = root.getBoundingClientRect();
+      if (r.width <= videoRect.width * 1.35 + 40 && r.height <= videoRect.height * 1.35 + 40) {
+        best = root;
+      } else {
+        break;
+      }
+    }
+    root = root.parentElement;
+  }
+  return best;
+}
+
+function isControlElementVisible(el) {
+  if (!el || !el.isConnected || el.hidden) return false;
+  if (typeof getComputedStyle === "function") {
+    try {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const opacity = parseFloat(style.opacity);
+      if (Number.isFinite(opacity) && opacity <= 0.05) return false;
+      // Check immediate parent container opacity too (YouTube hides .ytp-chrome-top via opacity: 0 on autohide)
+      let p = el.parentElement;
+      for (let d = 0; d < 3 && p && p !== document.body; d += 1) {
+        const ps = getComputedStyle(p);
+        if (ps.display === "none" || ps.visibility === "hidden") return false;
+        const po = parseFloat(ps.opacity);
+        if (Number.isFinite(po) && po <= 0.05) return false;
+        p = p.parentElement;
+      }
+    } catch {
+      // ignore in minimal mock DOM
+    }
+  }
+  return true;
+}
+
+function collectTopPlayerControls(video, videoRect) {
+  const playerRoot = findPlayerChromeRoot(video, videoRect);
+  if (!playerRoot || typeof playerRoot.querySelectorAll !== "function") return [];
+  const topBandBottom = videoRect.top + Math.min(96, videoRect.height * 0.45);
+  const controls = [];
+  let nodes;
+  try {
+    nodes = playerRoot.querySelectorAll(PLAYER_CONTROL_SELECTOR);
+  } catch {
+    return [];
+  }
+  for (const el of nodes) {
+    if (el === video || el.closest?.('[data-fluxnet-video-overlay="true"]')) continue;
+    if (!isControlElementVisible(el)) continue;
+    if (typeof el.getBoundingClientRect !== "function") continue;
+    const r = el.getBoundingClientRect();
+    // Ignore invisible/collapsed nodes and huge full-player click-to-play overlays
+    if (r.width < 8 || r.height < 8) continue;
+    if (r.width > videoRect.width * 0.65 || r.height > videoRect.height * 0.5) continue;
+    // Must overlap the video's horizontal span and upper control band
+    if (r.right <= videoRect.left || r.left >= videoRect.right) continue;
+    if (r.bottom <= videoRect.top || r.top >= topBandBottom) continue;
+    controls.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+  }
+  return controls;
+}
+
+if (typeof globalThis !== "undefined") {
+  globalThis.FluxNetOverlayPlacement = { computeOverlayViewportPosition };
+}
+
 function attachOverlayHost(video, host) {
   const container = resolveOverlayContainer(video);
   if (container) {
@@ -883,30 +1072,31 @@ function positionOverlays() {
     const width = OVERLAY_BUTTON_SIZE;
     const height = OVERLAY_BUTTON_SIZE;
     const pad = OVERLAY_EDGE_PADDING;
+    const playerControls = collectTopPlayerControls(video, rect);
+    const placed = computeOverlayViewportPosition(rect, playerControls, width, pad);
     if (overlay.container && typeof overlay.container.getBoundingClientRect === "function") {
       const containerRect = overlay.container.getBoundingClientRect();
-      const relLeft = rect.left - containerRect.left;
-      const relTop = rect.top - containerRect.top;
-      const minLeft = relLeft + pad;
-      const maxLeft = Math.max(minLeft, relLeft + rect.width - width - pad);
-      const minTop = relTop + pad;
-      const maxTop = Math.max(minTop, relTop + rect.height - height - pad);
-      overlay.host.style.left = `${Math.round(maxLeft)}px`;
-      overlay.host.style.top = `${Math.round(Math.min(maxTop, minTop))}px`;
+      const relLeft = placed.left - containerRect.left;
+      const relTop = placed.top - containerRect.top;
+      const minLeft = rect.left - containerRect.left + pad;
+      const maxLeft = Math.max(minLeft, rect.right - containerRect.left - width - pad);
+      const minTop = rect.top - containerRect.top + pad;
+      const maxTop = Math.max(minTop, rect.bottom - containerRect.top - height - pad);
+      overlay.host.style.left = `${Math.round(Math.min(maxLeft, Math.max(minLeft, relLeft)))}px`;
+      overlay.host.style.top = `${Math.round(Math.min(maxTop, Math.max(minTop, relTop)))}px`;
     } else {
-      const left = Math.max(rect.left + pad, rect.right - width - pad);
-      const top = Math.min(Math.max(rect.top + pad, rect.top), Math.max(rect.top, rect.bottom - height - pad));
-      overlay.host.style.left = `${Math.round(left)}px`;
-      overlay.host.style.top = `${Math.round(top)}px`;
+      overlay.host.style.left = `${Math.round(placed.left)}px`;
+      overlay.host.style.top = `${Math.round(placed.top)}px`;
     }
   }
 }
 
 function schedulePositionOverlays() {
-  if (positionQueued) return;
+  if (instanceDisposed || positionQueued) return;
   positionQueued = true;
   requestAnimationFrame(() => {
     positionQueued = false;
+    if (instanceDisposed) return;
     positionOverlays();
   });
 }
@@ -1089,15 +1279,36 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
       overlay.message = "Starting FluxNet handoff…";
       status.textContent = overlay.message;
       try {
-        const result = await chrome.runtime.sendMessage(lockedSelection);
-        if (!result?.ok) throw new Error(result?.error || "FluxNet did not accept the download.");
+        const sendPromise = chrome.runtime.sendMessage(lockedSelection);
+        let timeoutId = null;
+        const result = typeof setTimeout === "function"
+          ? await Promise.race([
+              sendPromise,
+              new Promise((_, reject) => {
+                timeoutId = setTimeout(
+                  () => reject(new Error("FluxNet did not respond — is the app running? Click to retry")),
+                  8000,
+                );
+              }),
+            ])
+          : await sendPromise;
+        if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);
+        if (!result?.ok || result?.acked === false) {
+          throw new Error(result?.error || "FluxNet did not respond — is the app running? Click to retry");
+        }
         overlay.downloadStarted = false;
         overlay.message = "Handoff sent to FluxNet. If you cancel the save dialog, click to retry.";
         status.textContent = overlay.message;
         download.disabled = !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted);
       } catch (error) {
+        if (isExtensionContextInvalidated(error)) {
+          teardownInstance();
+          return;
+        }
         const errorMessage = error instanceof Error ? error.message : String(error);
-        overlay.message = `FluxNet unavailable: ${errorMessage}. No download was started.`;
+        overlay.message = /did not respond/i.test(errorMessage)
+          ? errorMessage
+          : `FluxNet unavailable: ${errorMessage}. No download was started.`;
         status.textContent = overlay.message;
         overlay.downloadStarted = false;
         if (/selected video format is no longer available/i.test(errorMessage)) {
@@ -1222,7 +1433,7 @@ function isRealVideoElement(video, candidates, sources) {
 }
 
 function inspectVideo(video) {
-  if (!(video instanceof HTMLVideoElement) || !video.isConnected) return;
+  if (instanceDisposed || !(video instanceof HTMLVideoElement) || !video.isConnected) return;
   trackedVideos.add(video);
   if (!resizeObservedVideos.has(video)) {
     resizeObservedVideos.add(video);
@@ -1340,6 +1551,7 @@ function inspectVideo(video) {
 }
 
 function scanResources() {
+  if (instanceDisposed) return;
   for (const entry of performance.getEntriesByType("resource")) {
     const classified = classifyMediaUrl(entry.name);
     if (classified && !classified.downloadable && !classified.videoOnly) sendCandidate(entry.name);
@@ -1365,10 +1577,11 @@ function inspectAddedNode(node) {
 }
 
 function scheduleScan() {
-  if (refreshQueued) return;
+  if (instanceDisposed || refreshQueued) return;
   refreshQueued = true;
   queueMicrotask(() => {
     refreshQueued = false;
+    if (instanceDisposed) return;
     scanResources();
   });
 }
@@ -1394,19 +1607,21 @@ mutationObserver.observe(document.documentElement, {
 
 if ("PerformanceObserver" in window) {
   try {
-    const observer = new PerformanceObserver((list) => {
+    resourcePerfObserver = new PerformanceObserver((list) => {
+      if (instanceDisposed) return;
       for (const entry of list.getEntries()) {
         const classified = classifyMediaUrl(entry.name);
         if (classified && !classified.downloadable && !classified.videoOnly) sendCandidate(entry.name);
       }
     });
-    observer.observe({ type: "resource", buffered: true });
+    resourcePerfObserver.observe({ type: "resource", buffered: true });
   } catch (error) {
     console.debug("FluxNet resource timing observer unavailable:", error);
   }
 }
 
-document.addEventListener("click", (event) => {
+const onDocumentClick = (event) => {
+  if (instanceDisposed) return;
   if (event.button === 0 && event.target instanceof Element) {
     const clickedVideo = event.composedPath().find((node) => node instanceof HTMLVideoElement)
       || event.target.closest("video");
@@ -1429,18 +1644,26 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
-  void chrome.runtime.sendMessage({
-    type: "fluxnet:user-download-click",
-    gestureKind,
-    url: url.href,
-    filename: anchor.download || null,
-    allowNewTab: Boolean(anchor.target && !["_self", "_top"].includes(anchor.target.toLowerCase())),
-    pageTitle: document.title.slice(0, 512),
-    pageDomain: location.hostname.slice(0, 512),
-  }).catch((error) => console.debug("FluxNet could not record the user-clicked download link:", error));
-}, true);
+  try {
+    void chrome.runtime.sendMessage({
+      type: "fluxnet:user-download-click",
+      gestureKind,
+      url: url.href,
+      filename: anchor.download || null,
+      allowNewTab: Boolean(anchor.target && !["_self", "_top"].includes(anchor.target.toLowerCase())),
+      pageTitle: document.title.slice(0, 512),
+      pageDomain: location.hostname.slice(0, 512),
+    }).catch((error) => {
+      if (isExtensionContextInvalidated(error)) teardownInstance();
+    });
+  } catch (error) {
+    if (isExtensionContextInvalidated(error)) teardownInstance();
+  }
+};
+document.addEventListener("click", onDocumentClick, true);
 
-chrome.runtime.onMessage.addListener((message) => {
+const onRuntimeMessage = (message) => {
+  if (instanceDisposed) return;
   if (message?.type === "fluxnet:collect") {
     syncPageNavigationState();
     scheduleScan();
@@ -1498,7 +1721,25 @@ chrome.runtime.onMessage.addListener((message) => {
     if (!settings.videoOverlay) schedulePositionOverlays();
     else scheduleScan();
   }
-});
+};
+chrome.runtime.onMessage.addListener(onRuntimeMessage);
+
+let lastPointerRepositionAt = 0;
+const onPointerActivity = () => {
+  if (instanceDisposed || overlays.size === 0) return;
+  const now = typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+  if (now - lastPointerRepositionAt < 120) return;
+  lastPointerRepositionAt = now;
+  schedulePositionOverlays();
+};
+const onControlTransitionEnd = (event) => {
+  if (instanceDisposed || overlays.size === 0) return;
+  if (event?.propertyName === "opacity" || event?.propertyName === "transform" || event?.propertyName === "visibility") {
+    schedulePositionOverlays();
+  }
+};
 
 window.addEventListener("pageshow", scheduleScan);
 window.addEventListener("popstate", scheduleScan);
@@ -1506,10 +1747,13 @@ window.addEventListener("hashchange", scheduleScan);
 window.addEventListener("resize", schedulePositionOverlays, { passive: true });
 window.addEventListener("scroll", schedulePositionOverlays, { passive: true, capture: true });
 window.addEventListener("fullscreenchange", schedulePositionOverlays);
+document.addEventListener("pointermove", onPointerActivity, { passive: true });
+document.addEventListener("transitionend", onControlTransitionEnd, { passive: true });
 window.visualViewport?.addEventListener("resize", schedulePositionOverlays, { passive: true });
 window.visualViewport?.addEventListener("scroll", schedulePositionOverlays, { passive: true });
 
-document.addEventListener("fluxnet:mse-bridge-ready", (event) => {
+const onMseBridgeReady = (event) => {
+  if (instanceDisposed) return;
   mseBridgeActive = true;
   if (typeof event?.detail?.build === "string") {
     observedMseBuildId = event.detail.build;
@@ -1520,15 +1764,19 @@ document.addEventListener("fluxnet:mse-bridge-ready", (event) => {
     mseBuild: observedMseBuildId,
     buildMatch: observedMseBuildId === FLUXNET_CONTENT_BUILD_ID,
   });
-});
+};
+document.addEventListener("fluxnet:mse-bridge-ready", onMseBridgeReady);
 
-document.addEventListener("fluxnet:mse-diag-report", (event) => {
+const onMseDiagReport = (event) => {
+  if (instanceDisposed) return;
   if (event?.detail && typeof event.detail === "object") {
     contentDiag("pipeline-report", event.detail);
   }
-});
+};
+document.addEventListener("fluxnet:mse-diag-report", onMseDiagReport);
 
-document.addEventListener("fluxnet:mse-blob-reset", (event) => {
+const onMseBlobReset = (event) => {
+  if (instanceDisposed) return;
   mseBridgeActive = true;
   const detail = event?.detail;
   if (!detail || typeof detail.blobUrl !== "string") return;
@@ -1548,9 +1796,11 @@ document.addEventListener("fluxnet:mse-blob-reset", (event) => {
       updateSelector(overlay);
     }
   }
-});
+};
+document.addEventListener("fluxnet:mse-blob-reset", onMseBlobReset);
 
-document.addEventListener("fluxnet:mse-video-source", (event) => {
+const onMseVideoSource = (event) => {
+  if (instanceDisposed) return;
   mseBridgeActive = true;
   const detail = event?.detail;
   if (!detail || typeof detail.blobUrl !== "string" || typeof detail.mediaUrl !== "string") return;
@@ -1618,7 +1868,52 @@ document.addEventListener("fluxnet:mse-video-source", (event) => {
   }
   document.querySelectorAll("video").forEach(inspectVideo);
   attachConfirmedVideoResources();
-});
+};
+document.addEventListener("fluxnet:mse-video-source", onMseVideoSource);
+
+const onContentTakeover = (event) => {
+  if (event?.detail?.instanceId && event.detail.instanceId !== CONTENT_INSTANCE_ID) {
+    teardownInstance();
+  }
+};
+document.addEventListener(CONTENT_TAKEOVER_EVENT, onContentTakeover);
+
+function teardownInstance() {
+  if (instanceDisposed) return;
+  instanceDisposed = true;
+  try { mutationObserver.disconnect(); } catch { /* ignore */ }
+  try { videoResizeObserver.disconnect(); } catch { /* ignore */ }
+  try { resourcePerfObserver?.disconnect(); } catch { /* ignore */ }
+  try { document.removeEventListener("click", onDocumentClick, true); } catch { /* ignore */ }
+  try { document.removeEventListener("pointermove", onPointerActivity, { passive: true }); } catch { /* ignore */ }
+  try { document.removeEventListener("transitionend", onControlTransitionEnd, { passive: true }); } catch { /* ignore */ }
+  try { document.removeEventListener("fluxnet:mse-bridge-ready", onMseBridgeReady); } catch { /* ignore */ }
+  try { document.removeEventListener("fluxnet:mse-diag-report", onMseDiagReport); } catch { /* ignore */ }
+  try { document.removeEventListener("fluxnet:mse-blob-reset", onMseBlobReset); } catch { /* ignore */ }
+  try { document.removeEventListener("fluxnet:mse-video-source", onMseVideoSource); } catch { /* ignore */ }
+  try { document.removeEventListener(CONTENT_TAKEOVER_EVENT, onContentTakeover); } catch { /* ignore */ }
+  try { window.removeEventListener("pageshow", scheduleScan); } catch { /* ignore */ }
+  try { window.removeEventListener("popstate", scheduleScan); } catch { /* ignore */ }
+  try { window.removeEventListener("hashchange", scheduleScan); } catch { /* ignore */ }
+  try { window.removeEventListener("resize", schedulePositionOverlays, { passive: true }); } catch { /* ignore */ }
+  try { window.removeEventListener("scroll", schedulePositionOverlays, { passive: true, capture: true }); } catch { /* ignore */ }
+  try { window.removeEventListener("fullscreenchange", schedulePositionOverlays); } catch { /* ignore */ }
+  try { window.visualViewport?.removeEventListener("resize", schedulePositionOverlays, { passive: true }); } catch { /* ignore */ }
+  try { window.visualViewport?.removeEventListener("scroll", schedulePositionOverlays, { passive: true }); } catch { /* ignore */ }
+  try { chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage); } catch { /* ignore */ }
+  for (const overlay of overlays.values()) {
+    try { overlay.host?.remove(); } catch { /* ignore */ }
+  }
+  overlays.clear();
+  trackedVideos.clear();
+  if (typeof window !== "undefined" && window.__fluxnetContentTeardown === teardownInstance) {
+    try { delete window.__fluxnetContentTeardown; } catch { window.__fluxnetContentTeardown = null; }
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.__fluxnetContentTeardown = teardownInstance;
+}
 
 contentDiag("content-start", {
   build: FLUXNET_CONTENT_BUILD_ID,
@@ -1634,11 +1929,29 @@ try {
   // ignore in non-DOM test harnesses
 }
 
-void chrome.storage.local.get("settings").then(({ settings: saved }) => {
-  settings = normalizeSettings(saved);
-  scanResources();
-  void chrome.runtime.sendMessage({
-    type: "fluxnet:content-ready",
-    url: typeof location.href === "string" ? location.href : "",
-  }).catch(() => {});
-}).catch((error) => console.error("Could not load FluxNet detection settings:", error));
+try {
+  void chrome.storage.local.get("settings").then(({ settings: saved }) => {
+    if (instanceDisposed) return;
+    settings = normalizeSettings(saved);
+    scanResources();
+    try {
+      void chrome.runtime.sendMessage({
+        type: "fluxnet:content-ready",
+        url: typeof location.href === "string" ? location.href : "",
+      }).catch((error) => {
+        if (isExtensionContextInvalidated(error)) teardownInstance();
+      });
+    } catch (error) {
+      if (isExtensionContextInvalidated(error)) teardownInstance();
+    }
+  }).catch((error) => {
+    if (isExtensionContextInvalidated(error)) {
+      teardownInstance();
+      return;
+    }
+    console.error("Could not load FluxNet detection settings:", error);
+  });
+} catch (error) {
+  if (isExtensionContextInvalidated(error)) teardownInstance();
+}
+})();

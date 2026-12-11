@@ -1339,8 +1339,33 @@ function SettingsPage({
               </span>
               <input
                 type="checkbox"
+                data-testid="toggle-browser-login"
                 checked={settings.useBrowserLoginForDownloads ?? false}
-                onChange={(event) => onSettingsChange({ ...settings, useBrowserLoginForDownloads: event.currentTarget.checked })}
+                onChange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  const previous = settings.useBrowserLoginForDownloads ?? false;
+                  onSettingsChange({ ...settings, useBrowserLoginForDownloads: enabled });
+                  void (async () => {
+                    try {
+                      const persisted = await invoke<AppSettings>("get_app_settings");
+                      await invoke("save_app_settings", {
+                        value: { ...persisted, useBrowserLoginForDownloads: enabled },
+                      });
+                      setFeedback({
+                        kind: "success",
+                        message: enabled
+                          ? "Browser login for downloads enabled and saved."
+                          : "Browser login for downloads disabled and saved.",
+                      });
+                    } catch (error) {
+                      onSettingsChange({ ...settings, useBrowserLoginForDownloads: previous });
+                      setFeedback({
+                        kind: "error",
+                        message: `Could not save browser login setting: ${error instanceof Error ? error.message : String(error)}`,
+                      });
+                    }
+                  })();
+                }}
               />
             </label>
           </div>
@@ -4127,9 +4152,9 @@ function App() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<BrowserMediaPayload & { fallbackUrl?: string | null; videoOnly?: boolean; cookieToken?: string | null; desiredQuality?: string | null }>("browser-download-handoff", async (event) => {
+    void listen<BrowserMediaPayload & { handoffId?: string | null; fallbackUrl?: string | null; videoOnly?: boolean; cookieToken?: string | null; desiredQuality?: string | null }>("browser-download-handoff", async (event) => {
       const resource = event.payload;
-      await runBrowserHandoff.current(resource.url, async () => {
+      await runBrowserHandoff.current(resource, async () => {
         setBrowserHandoffError(null);
         const loginState = appSettings.useBrowserLoginForDownloads ? "ON" : "OFF";
         const cookiePresence = resource.cookieToken ? "present" : "absent";
@@ -4141,8 +4166,9 @@ function App() {
         try {
           const downloads = await invoke<DownloadEntry[]>("get_downloads");
           const existing = downloads.find((entry) => entry.url === resource.url
-            && ["queued", "downloading", "paused", "completed"].includes(entry.status));
+            && ["queued", "downloading", "paused"].includes(entry.status));
           if (existing) {
+            await invoke<void>("prepare_browser_download_dialog").catch(() => {});
             setActivePage("Download Manager");
             return true;
           }
@@ -4427,11 +4453,12 @@ function App() {
         return { ...current, [incoming.id]: incoming };
       });
       if (incoming.status === "completed" && prevStatus !== "completed") {
-        if (progressDialogIdRef.current === incoming.id) {
+        const trackedInMain = progressDialogIdRef.current === incoming.id;
+        if (trackedInMain) {
           setProgressDialogId(null);
-        }
-        if (showCompleteDialogRef.current) {
-          setCompletedDialogEntry(incoming);
+          if (showCompleteDialogRef.current) {
+            setCompletedDialogEntry(incoming);
+          }
         }
       }
     }).then((stop) => {

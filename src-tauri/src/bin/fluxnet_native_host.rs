@@ -68,7 +68,7 @@ fn main() {
             message_object
                 .get("action")
                 .and_then(serde_json::Value::as_str),
-            Some("ping" | "sendMedia" | "sendDownload" | "reportUnsupported")
+            Some("ping" | "preDiscover" | "sendMedia" | "sendDownload" | "reportUnsupported")
         ) {
             return Err("The browser action is not supported.".into());
         }

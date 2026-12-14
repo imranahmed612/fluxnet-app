@@ -30,6 +30,40 @@
   --theme-success: #45d6b1;
   --theme-warning: #e0a850;
   --theme-danger: #e47f73;
+
+  /* Part 37: Unified FluxNet button system tokens */
+  --btn-radius: 6px;
+  --btn-primary-bg: linear-gradient(115deg, rgba(42, 162, 186, 0.28), rgba(45, 114, 178, 0.24));
+  --btn-primary-bg-hover: linear-gradient(115deg, rgba(50, 182, 208, 0.4), rgba(56, 130, 198, 0.34));
+  --btn-primary-bg-active: linear-gradient(115deg, rgba(35, 140, 164, 0.36), rgba(40, 98, 156, 0.32));
+  --btn-primary-border: rgba(69, 214, 232, 0.38);
+  --btn-primary-border-hover: rgba(69, 214, 232, 0.68);
+  --btn-primary-text: #a5f3fc;
+
+  --btn-secondary-bg: rgba(18, 30, 49, 0.88);
+  --btn-secondary-bg-hover: rgba(26, 44, 70, 0.96);
+  --btn-secondary-bg-active: rgba(14, 24, 40, 0.96);
+  --btn-secondary-border: rgba(144, 166, 199, 0.24);
+  --btn-secondary-border-hover: rgba(69, 214, 232, 0.42);
+  --btn-secondary-text: #cedbe9;
+  --btn-secondary-text-hover: #eff6ff;
+
+  --btn-danger-bg: rgba(154, 48, 56, 0.24);
+  --btn-danger-bg-hover: rgba(178, 56, 66, 0.36);
+  --btn-danger-bg-active: rgba(138, 42, 50, 0.34);
+  --btn-danger-border: rgba(228, 127, 115, 0.36);
+  --btn-danger-border-hover: rgba(240, 148, 138, 0.62);
+  --btn-danger-text: #f7b4ad;
+
+  --btn-ghost-bg: rgba(16, 26, 42, 0.65);
+  --btn-ghost-bg-hover: rgba(34, 54, 82, 0.85);
+  --btn-ghost-bg-active: rgba(14, 22, 36, 0.92);
+  --btn-ghost-border: rgba(144, 166, 199, 0.2);
+  --btn-ghost-border-hover: rgba(69, 214, 232, 0.48);
+  --btn-ghost-text: #a4b5ca;
+  --btn-ghost-text-hover: #eef5ff;
+
+  --btn-focus-ring: 0 0 0 2px rgba(69, 214, 232, 0.35);
 }
 
 * {
@@ -4696,4 +4730,504 @@ html[data-color-scheme="light"] .quick-action {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* ==========================================================================
+   Part 37: Unified FluxNet Button System (Primary / Secondary / Danger / Ghost)
+   Single source of truth for main window, Settings, modals, and standalone dialogs.
+   ========================================================================== */
+
+.fn-btn,
+.fn-btn-primary,
+.fn-btn-secondary,
+.fn-btn-danger,
+.fn-btn-ghost,
+.secondary-button,
+.test-connection-button,
+.refresh-button,
+.speed-stop-button,
+.tray-first-use-notice button,
+.download-entry-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: var(--btn-radius);
+  font-family: inherit;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease,
+    transform 80ms ease,
+    opacity 140ms ease;
+}
+
+/* Primary variant (cyan accent) */
+.fn-btn-primary,
+.test-connection-button {
+  min-height: 32px;
+  padding: 7px 14px;
+  border: 1px solid var(--btn-primary-border);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  font-size: 12px;
+}
+
+.fn-btn-primary:hover:not(:disabled),
+.test-connection-button:hover:not(:disabled) {
+  border-color: var(--btn-primary-border-hover);
+  background: var(--btn-primary-bg-hover);
+  color: #d6fbff;
+}
+
+.fn-btn-primary:active:not(:disabled),
+.test-connection-button:active:not(:disabled) {
+  background: var(--btn-primary-bg-active);
+  transform: translateY(1px);
+}
+
+/* Secondary variant (neutral dark) */
+.fn-btn-secondary,
+.secondary-button {
+  min-height: 32px;
+  padding: 7px 13px;
+  border: 1px solid var(--btn-secondary-border);
+  background: var(--btn-secondary-bg);
+  color: var(--btn-secondary-text);
+  font-size: 12px;
+}
+
+.fn-btn-secondary:hover:not(:disabled),
+.secondary-button:hover:not(:disabled) {
+  border-color: var(--btn-secondary-border-hover);
+  background: var(--btn-secondary-bg-hover);
+  color: var(--btn-secondary-text-hover);
+}
+
+.fn-btn-secondary:active:not(:disabled),
+.secondary-button:active:not(:disabled) {
+  background: var(--btn-secondary-bg-active);
+  transform: translateY(1px);
+}
+
+/* Danger variant (destructive / cancel active transfer / stop test) */
+.fn-btn-danger,
+.speed-stop-button,
+.download-entry-actions button.fn-btn-danger {
+  min-height: 32px;
+  padding: 7px 13px;
+  border: 1px solid var(--btn-danger-border);
+  background: var(--btn-danger-bg);
+  color: var(--btn-danger-text);
+  font-size: 12px;
+}
+
+.fn-btn-danger:hover:not(:disabled),
+.speed-stop-button:hover:not(:disabled),
+.download-entry-actions button.fn-btn-danger:hover:not(:disabled) {
+  border-color: var(--btn-danger-border-hover);
+  background: var(--btn-danger-bg-hover);
+  color: #ffd7d3;
+}
+
+.fn-btn-danger:active:not(:disabled),
+.speed-stop-button:active:not(:disabled),
+.download-entry-actions button.fn-btn-danger:active:not(:disabled) {
+  background: var(--btn-danger-bg-active);
+  transform: translateY(1px);
+}
+
+/* Ghost / icon variant */
+.fn-btn-ghost,
+.fn-dialog-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--btn-ghost-border);
+  border-radius: var(--btn-radius);
+  background: var(--btn-ghost-bg);
+  color: var(--btn-ghost-text);
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 80ms ease;
+}
+
+.fn-btn-ghost:hover:not(:disabled),
+.fn-dialog-close:hover:not(:disabled) {
+  border-color: var(--btn-ghost-border-hover);
+  background: var(--btn-ghost-bg-hover);
+  color: var(--btn-ghost-text-hover);
+}
+
+.fn-btn-ghost:active:not(:disabled),
+.fn-dialog-close:active:not(:disabled) {
+  background: var(--btn-ghost-bg-active);
+  transform: translateY(1px);
+}
+
+/* Compact sizing for dialog actions, Browse button, and download list rows (keeps fixed dialog heights intact) */
+.fn-dialog-actions .test-connection-button,
+.fn-dialog-actions .secondary-button,
+.fn-dialog-actions .fn-btn-primary,
+.fn-dialog-actions .fn-btn-secondary,
+.fn-dialog-actions .fn-btn-danger {
+  min-width: auto;
+  min-height: 30px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.fn-compact-btn {
+  min-height: 30px;
+  padding: 5px 11px;
+  font-size: 12px;
+}
+
+.download-entry-actions button {
+  min-height: 26px;
+  padding: 4px 10px;
+  font-size: 11px;
+  border: 1px solid var(--btn-secondary-border);
+  background: var(--btn-secondary-bg);
+  color: var(--btn-secondary-text);
+}
+
+.download-entry-actions button:hover:not(:disabled) {
+  border-color: var(--btn-secondary-border-hover);
+  background: var(--btn-secondary-bg-hover);
+  color: var(--btn-secondary-text-hover);
+}
+
+.download-entry-actions button:active:not(:disabled),
+.refresh-button:active:not(:disabled),
+.tray-first-use-notice button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.download-feedback .secondary-button {
+  min-height: 26px;
+  padding: 4px 10px;
+  font-size: 11px;
+  margin-left: 10px;
+}
+
+/* Unified disabled state across every button variant — visibly dimmed, clearly non-clickable */
+.fn-btn:disabled,
+.fn-btn-primary:disabled,
+.fn-btn-secondary:disabled,
+.fn-btn-danger:disabled,
+.fn-btn-ghost:disabled,
+.secondary-button:disabled,
+.test-connection-button:disabled,
+.refresh-button:disabled,
+.speed-stop-button:disabled,
+.fn-dialog-close:disabled,
+.download-entry-actions button:disabled {
+  opacity: 0.42;
+  filter: grayscale(0.35);
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+/* Unified keyboard focus-visible ring */
+.fn-btn:focus-visible,
+.fn-btn-primary:focus-visible,
+.fn-btn-secondary:focus-visible,
+.fn-btn-danger:focus-visible,
+.fn-btn-ghost:focus-visible,
+.secondary-button:focus-visible,
+.test-connection-button:focus-visible,
+.refresh-button:focus-visible,
+.speed-stop-button:focus-visible,
+.fn-dialog-close:focus-visible,
+.download-entry-actions button:focus-visible,
+.tray-first-use-notice button:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+  box-shadow: var(--btn-focus-ring);
+}
+
+/* Light-mode overrides (also covering standalone dialog window outside .app-shell) */
+html[data-color-scheme="light"] {
+  --btn-primary-bg: linear-gradient(115deg, #0b8ba0, #166cb8);
+  --btn-primary-bg-hover: linear-gradient(115deg, #097a8d, #125da0);
+  --btn-primary-bg-active: linear-gradient(115deg, #07697a, #0e4e88);
+  --btn-primary-border: rgba(11, 139, 160, 0.55);
+  --btn-primary-border-hover: rgba(9, 122, 141, 0.8);
+  --btn-primary-text: #ffffff;
+
+  --btn-secondary-bg: #f1f5f9;
+  --btn-secondary-bg-hover: #e2e8f0;
+  --btn-secondary-bg-active: #cbd5e1;
+  --btn-secondary-border: rgba(15, 23, 42, 0.16);
+  --btn-secondary-border-hover: rgba(11, 139, 160, 0.45);
+  --btn-secondary-text: #1e293b;
+  --btn-secondary-text-hover: #0f172a;
+
+  --btn-danger-bg: #fef2f2;
+  --btn-danger-bg-hover: #fee2e2;
+  --btn-danger-bg-active: #fecaca;
+  --btn-danger-border: rgba(220, 38, 38, 0.35);
+  --btn-danger-border-hover: rgba(185, 28, 28, 0.55);
+  --btn-danger-text: #b91c1c;
+
+  --btn-ghost-bg: #f8fafc;
+  --btn-ghost-bg-hover: #e2e8f0;
+  --btn-ghost-bg-active: #cbd5e1;
+  --btn-ghost-border: rgba(15, 23, 42, 0.14);
+  --btn-ghost-border-hover: rgba(11, 139, 160, 0.5);
+  --btn-ghost-text: #475569;
+  --btn-ghost-text-hover: #0f172a;
+}
+
+/* ==========================================================================
+   Part 38: Live Connections Panel (inside Network Monitoring)
+   ========================================================================== */
+.live-connections-panel {
+  margin-top: 16px;
+}
+
+.live-connections-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.live-connections-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.live-connections-search {
+  width: 240px;
+  min-height: 32px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.live-connections-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.live-connections-summary > div {
+  padding: 10px 12px;
+  border: 1px solid var(--theme-border);
+  border-radius: 6px;
+  background: var(--theme-surface-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.live-connections-summary span {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--theme-text-muted);
+}
+
+.live-connections-summary strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--theme-text);
+}
+
+.live-connections-summary strong.is-live {
+  color: var(--theme-success);
+}
+
+.live-connections-summary strong.is-paused {
+  color: var(--theme-warning);
+}
+
+.live-connections-table-wrap {
+  max-height: 420px;
+  overflow: auto;
+  border: 1px solid var(--theme-border);
+  border-radius: 6px;
+  background: var(--theme-surface-inset);
+}
+
+.live-connections-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.live-connections-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--theme-surface-subtle);
+  border-bottom: 1px solid var(--theme-border);
+  text-align: left;
+  padding: 0;
+}
+
+.live-sort-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--theme-text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.live-sort-btn:hover {
+  color: var(--cyan);
+  background: rgba(69, 214, 232, 0.07);
+}
+
+.live-sort-btn:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.live-connections-table tbody td {
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(144, 166, 199, 0.08);
+  color: var(--theme-text);
+  vertical-align: middle;
+}
+
+.live-connections-table tbody tr:hover {
+  background: rgba(69, 214, 232, 0.05);
+}
+
+.live-connections-table tbody tr.is-newly-appeared {
+  background: rgba(69, 214, 232, 0.16);
+  transition: background 900ms ease;
+}
+
+.live-proc-name {
+  font-weight: 600;
+  color: var(--theme-text);
+  margin-right: 6px;
+}
+
+.live-proc-pid {
+  font-size: 10.5px;
+  color: var(--theme-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.live-mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.live-host {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--theme-text-secondary);
+}
+
+.live-proto-badge,
+.live-state-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.live-proto-badge.is-tcp {
+  background: rgba(69, 214, 232, 0.14);
+  color: var(--cyan);
+}
+
+.live-proto-badge.is-udp {
+  background: rgba(87, 153, 255, 0.16);
+  color: var(--blue);
+}
+
+.live-state-badge {
+  background: rgba(144, 166, 199, 0.14);
+  color: var(--theme-text-secondary);
+}
+
+.live-state-badge.is-established {
+  background: rgba(69, 214, 177, 0.16);
+  color: var(--theme-success);
+}
+
+.live-state-badge.is-listening {
+  background: rgba(69, 214, 232, 0.14);
+  color: var(--cyan);
+}
+
+.live-state-badge.is-time_wait,
+.live-state-badge.is-close_wait {
+  background: rgba(224, 168, 80, 0.16);
+  color: var(--theme-warning);
+}
+
+.live-connections-empty {
+  text-align: center;
+  padding: 20px 12px !important;
+  color: var(--theme-text-muted);
+}
+
+/* Part 39: Compact collapsible extension setup card inside Settings -> Browser integration */
+.settings-setup-details {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--theme-border);
+  border-radius: 6px;
+  background: var(--theme-surface-inset);
+}
+
+.settings-setup-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cyan);
+  user-select: none;
+}
+
+.settings-setup-details > summary:hover {
+  color: #a5f3fc;
+}
+
+.settings-setup-details[open] > summary {
+  margin-bottom: 10px;
+}
+
+/* Part 40: Embedded Speed Test panel inside Network Monitoring */
+.speed-test-embedded {
+  margin-top: 16px;
+}
+
+.speed-test-heading-split {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }

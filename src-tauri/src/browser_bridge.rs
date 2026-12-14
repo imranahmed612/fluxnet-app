@@ -886,6 +886,8 @@ fn handle_native_message(
             use_browser_login,
             handoff_ack: false,
         })
+    } else if message.action == "preDiscover" {
+        handle_pre_discover_message(message, app, use_browser_login)
     } else {
         handle_resource_message(message, bridge, app, use_browser_login)
     };
@@ -915,6 +917,39 @@ fn record_bridge_connection(
     }
     app.emit("browser-bridge-status", bridge.status())
         .map_err(|error| error.to_string())
+}
+
+fn handle_pre_discover_message(
+    message: NativeMessage,
+    app: &AppHandle,
+    use_browser_login: bool,
+) -> Result<NativeResponse, String> {
+    let mut resource = message.resource.ok_or_else(|| {
+        "The browser message did not include a media resource.".to_owned()
+    })?;
+    let normalized_url = crate::media::yt_dlp::validate_public_page_url(&resource.url)
+        .map_err(|error| error.to_string())?;
+    let incoming_cookies = resource.cookies.take();
+    let scoped_cookies = if use_browser_login {
+        incoming_cookies.and_then(|raw| {
+            let scoped = crate::media::yt_dlp::filter_cookies_for_url(raw, &normalized_url);
+            if scoped.is_empty() { None } else { Some(scoped) }
+        })
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    if let Some(manager) = app.try_state::<crate::download_manager::DownloadManager>() {
+        manager.spawn_pre_discovery(app.clone(), normalized_url, scoped_cookies);
+    }
+    #[cfg(not(windows))]
+    let _ = (app, normalized_url, scoped_cookies);
+    Ok(NativeResponse {
+        ok: true,
+        message: "Pre-discovery started.".into(),
+        use_browser_login,
+        handoff_ack: false,
+    })
 }
 
 fn handle_resource_message(

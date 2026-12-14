@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createBrowserHandoffRunner } from "./browserHandoff.mjs";
 import {
   buildWebsiteFormatSelection,
+  formatWebsiteDiscoveryError,
   resolveWebsiteContainerExtension,
   validateWebsiteDestinationPath,
   type VideoDiscovery,
@@ -46,14 +47,26 @@ type StandaloneAppSettings = {
 
 type DialogPhase =
   | { kind: "idle" }
-  | { kind: "preparing"; url: string }
-  | { kind: "error"; url: string; message: string }
-  | { kind: "file-info"; request: PendingFileInfoRequest }
+  | { kind: "file-info"; request: PendingFileInfoRequest; discovering: boolean; discoveryError: string | null; fallbackUrl?: string | null }
   | { kind: "progress"; entry: DialogDownloadEntry }
   | { kind: "complete"; entry: DialogDownloadEntry };
 
+function sanitizeImmediateFilename(rawTitle: string | null | undefined, rawFilename: string | null | undefined, ext: string): string {
+  const base = (rawFilename && rawFilename.trim()) || (rawTitle && rawTitle.trim()) || "download";
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120) || "download";
+  const stripped = cleaned.replace(/\.(mp4|webm|mp3|mkv|mov|m4v|m4a)$/i, "");
+  return `${stripped}.${ext}`;
+}
+
 export function StandaloneDownloadDialog() {
   const [phase, setPhase] = useState<DialogPhase>({ kind: "idle" });
+  const phaseRef = useRef<DialogPhase>(phase);
+  phaseRef.current = phase;
+
   const [settings, setSettings] = useState<StandaloneAppSettings>({
     defaultDownloadDirectory: null,
     categoryDownloadDirectories: {},
@@ -62,12 +75,25 @@ export function StandaloneDownloadDialog() {
   });
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const [systemDownloadDir, setSystemDownloadDir] = useState<string | null>(null);
+  const systemDownloadDirRef = useRef<string | null>(null);
+  systemDownloadDirRef.current = systemDownloadDir;
 
   const activeDownloadIdRef = useRef<string | null>(null);
+  const activeDiscoveryUrlRef = useRef<string | null>(null);
+  const activeDiscoverySeqRef = useRef<number>(0);
+  const pendingEarlyActionRef = useRef<{ mode: "start" | "later"; destination: string } | null>(null);
   const runHandoffRef = useRef(createBrowserHandoffRunner());
 
   const closeWindow = useCallback(async () => {
+    const discoveryUrl = activeDiscoveryUrlRef.current;
+    activeDiscoverySeqRef.current += 1;
+    activeDiscoveryUrlRef.current = null;
+    pendingEarlyActionRef.current = null;
     activeDownloadIdRef.current = null;
+    if (discoveryUrl) {
+      void invoke("cancel_website_discovery", { url: discoveryUrl }).catch(() => {});
+    }
     setPhase({ kind: "idle" });
     await invoke("close_download_dialog_window").catch(() => {});
   }, []);
@@ -95,151 +121,12 @@ export function StandaloneDownloadDialog() {
     await persistSettingsPatch({ showDownloadCompleteDialog: !dontShow });
   }, [persistSettingsPatch]);
 
-  const processHandoff = useCallback(async (resource: StandaloneHandoffResource) => {
-    await runHandoffRef.current(resource, async () => {
-      activeDownloadIdRef.current = null;
-      let latestSettings = settingsRef.current;
-      try {
-        latestSettings = await invoke<StandaloneAppSettings>("get_app_settings");
-        setSettings(latestSettings);
-        settingsRef.current = latestSettings;
-      } catch {
-        // use cached settings
-      }
-
-      setPhase({ kind: "preparing", url: resource.url });
-      await syncWindowSize(560, 210, "FluxNet — Preparing Download");
-      await invoke("show_download_dialog_window").catch(() => {});
-
-      try {
-        const downloads = await invoke<DialogDownloadEntry[]>("get_downloads");
-        const existing = downloads.find(
-          (entry) => entry.url === resource.url && ["queued", "downloading", "paused"].includes(entry.status),
-        );
-        if (existing) {
-          activeDownloadIdRef.current = existing.id;
-          setPhase({ kind: "progress", entry: existing });
-          await syncWindowSize(580, 410, `FluxNet — ${existing.filename}`);
-          return true;
-        }
-
-        if (resource.mediaType === "website-video") {
-          let discovered: VideoDiscovery | null = null;
-          let discoverErrorMessage: string | null = null;
-          try {
-            discovered = await invoke<VideoDiscovery>("discover_website_media", {
-              url: resource.url,
-              cookieToken: resource.cookieToken ?? null,
-            });
-          } catch (discoverError) {
-            discoverErrorMessage = discoverError instanceof Error
-              ? discoverError.message
-              : String(discoverError);
-          }
-
-          if (discovered) {
-            const selectionKey = resource.desiredQuality || "bestAvailable";
-            const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? "mp4";
-            const suggestedFilename = await invoke<string>("get_download_filename", {
-              url: resource.url,
-              pageTitle: discovered.title || resource.pageTitle,
-              pageDomain: resource.pageDomain,
-              mediaType: ext,
-              preferredFilename: resource.filename ?? null,
-              directory: latestSettings.defaultDownloadDirectory,
-            });
-            setPhase({
-              kind: "file-info",
-              request: {
-                kind: "website",
-                url: resource.url,
-                filename: suggestedFilename,
-                mimeType: ext === "mp3" ? "audio/mpeg" : `video/${ext}`,
-                fileSizeBytes: discovered.formats[0]?.fileSize ?? null,
-                websiteCatalog: discovered,
-                websiteFormatSelection: selectionKey,
-                cookieToken: resource.cookieToken ?? null,
-              },
-            });
-            await syncWindowSize(560, 395, "FluxNet — Download File Info");
-            await invoke("show_download_dialog_window").catch(() => {});
-            return true;
-          }
-
-          if (resource.fallbackUrl) {
-            const suggestedFilename = await invoke<string>("get_download_filename", {
-              url: resource.fallbackUrl,
-              pageTitle: resource.pageTitle,
-              pageDomain: resource.pageDomain,
-              mediaType: "mp4",
-              preferredFilename: resource.filename ?? null,
-              directory: latestSettings.defaultDownloadDirectory,
-            });
-            setPhase({
-              kind: "file-info",
-              request: {
-                kind: "direct",
-                url: resource.fallbackUrl,
-                filename: suggestedFilename,
-                mimeType: "video/mp4",
-                hlsPlaylist: null,
-              },
-            });
-            await syncWindowSize(560, 395, "FluxNet — Download File Info");
-            await invoke("show_download_dialog_window").catch(() => {});
-            return true;
-          }
-
-          const loginHint = latestSettings.useBrowserLoginForDownloads
-            ? "Make sure you are signed in to this site in Chrome and click Download again."
-            : "If this video requires login, turn ON Settings → Downloads → \"Use browser login for downloads\" and retry.";
-          setPhase({
-            kind: "error",
-            url: resource.url,
-            message: `FluxNet could not extract a downloadable video from this page (${discoverErrorMessage ?? "media unavailable or login-gated"}). ${loginHint}`,
-          });
-          await syncWindowSize(560, 240, "FluxNet — Download Unavailable");
-          return false;
-        }
-
-        const effectiveMediaType = resource.mediaType === "video-only" ? "mp4" : resource.mediaType;
-        const suggestedFilename = await invoke<string>("get_download_filename", {
-          url: resource.url,
-          pageTitle: resource.pageTitle,
-          pageDomain: resource.pageDomain,
-          mediaType: effectiveMediaType,
-          preferredFilename: resource.filename ?? null,
-          directory: latestSettings.defaultDownloadDirectory,
-        });
-        setPhase({
-          kind: "file-info",
-          request: {
-            kind: "direct",
-            url: resource.url,
-            filename: suggestedFilename,
-            mimeType: resource.mimeType ?? null,
-            fileSizeBytes: resource.totalBytes ?? resource.observedBytes ?? null,
-            hlsPlaylist: resource.hlsPlaylist ?? null,
-          },
-        });
-        await syncWindowSize(560, 395, "FluxNet — Download File Info");
-        await invoke("show_download_dialog_window").catch(() => {});
-        return true;
-      } catch (err) {
-        setPhase({
-          kind: "error",
-          url: resource.url,
-          message: err instanceof Error ? err.message : String(err),
-        });
-        await syncWindowSize(560, 240, "FluxNet — Download Error");
-        return false;
-      }
-    });
-  }, [syncWindowSize]);
-
-  const handleFileInfoSubmit = useCallback(async (mode: "start" | "later", destination: string) => {
-    if (phase.kind !== "file-info") return;
-    const req = phase.request;
+  const executeDownloadStart = useCallback(async (
+    req: PendingFileInfoRequest,
+    mode: "start" | "later",
+    destination: string,
+    fallbackUrl?: string | null,
+  ) => {
     let created: DialogDownloadEntry;
     if (req.kind === "website" && req.websiteCatalog) {
       const expectedExtension = resolveWebsiteContainerExtension(
@@ -258,8 +145,9 @@ export function StandaloneDownloadDialog() {
         cookieToken: req.cookieToken ?? null,
       });
     } else {
+      const directUrl = req.kind === "website" && fallbackUrl ? fallbackUrl : req.url;
       created = await invoke<DialogDownloadEntry>("start_download", {
-        url: req.url,
+        url: directUrl,
         destination,
         hlsPlaylist: req.hlsPlaylist ?? null,
       });
@@ -274,7 +162,226 @@ export function StandaloneDownloadDialog() {
     activeDownloadIdRef.current = created.id;
     setPhase({ kind: "progress", entry: created });
     await syncWindowSize(580, 410, `FluxNet — ${created.filename}`);
-  }, [phase, closeWindow, syncWindowSize]);
+  }, [closeWindow, syncWindowSize]);
+
+  const processHandoff = useCallback(async (resource: StandaloneHandoffResource) => {
+    await runHandoffRef.current(resource, async () => {
+      activeDownloadIdRef.current = null;
+      pendingEarlyActionRef.current = null;
+      const mySeq = ++activeDiscoverySeqRef.current;
+
+      let latestSettings = settingsRef.current;
+      try {
+        latestSettings = await invoke<StandaloneAppSettings>("get_app_settings");
+        setSettings(latestSettings);
+        settingsRef.current = latestSettings;
+      } catch {
+        // use cached settings
+      }
+      if (!latestSettings.defaultDownloadDirectory && !systemDownloadDirRef.current) {
+        try {
+          const sysDir = await invoke<string | null>("get_system_download_directory");
+          if (sysDir && sysDir.trim()) {
+            setSystemDownloadDir(sysDir.trim());
+            systemDownloadDirRef.current = sysDir.trim();
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        const downloads = await invoke<DialogDownloadEntry[]>("get_downloads");
+        const existing = downloads.find(
+          (entry) => entry.url === resource.url && ["queued", "downloading", "paused"].includes(entry.status),
+        );
+        if (existing) {
+          activeDownloadIdRef.current = existing.id;
+          setPhase({ kind: "progress", entry: existing });
+          await syncWindowSize(580, 410, `FluxNet — ${existing.filename}`);
+          await invoke("show_download_dialog_window").catch(() => {});
+          return true;
+        }
+      } catch {
+        // proceed to File Info
+      }
+
+      const isWebsite = resource.mediaType === "website-video";
+      const selectionKey = resource.desiredQuality || "bestAvailable";
+      const isMp3Selection = selectionKey.trim().toLowerCase() === "mp3"
+        || selectionKey.trim().toLowerCase() === "audiomp3";
+      const immediateExt = isWebsite
+        ? (isMp3Selection ? "mp3" : "mp4")
+        : (resource.mediaType === "video-only" ? "mp4" : (resource.mediaType || "mp4"));
+      const immediateFilename = sanitizeImmediateFilename(resource.pageTitle, resource.filename, immediateExt);
+
+      // Part 31: Open directly as File Info on Frame 1 — NO "Preparing download" window/state!
+      const initialRequest: PendingFileInfoRequest = {
+        kind: isWebsite ? "website" : "direct",
+        url: resource.url,
+        filename: immediateFilename,
+        mimeType: immediateExt === "mp3" ? "audio/mpeg" : (resource.mimeType ?? `video/${immediateExt}`),
+        fileSizeBytes: resource.totalBytes ?? resource.observedBytes ?? null,
+        hlsPlaylist: resource.hlsPlaylist ?? null,
+        websiteCatalog: null,
+        websiteFormatSelection: isWebsite ? selectionKey : null,
+        cookieToken: resource.cookieToken ?? null,
+      };
+
+      setPhase({
+        kind: "file-info",
+        request: initialRequest,
+        discovering: isWebsite,
+        discoveryError: null,
+        fallbackUrl: resource.fallbackUrl ?? null,
+      });
+      await syncWindowSize(560, 395, "FluxNet — Download File Info");
+      await invoke("show_download_dialog_window").catch(() => {});
+
+      // Non-blocking: for website-video, resolve discovery (reusing backend 5-min pre-discovery cache!)
+      if (isWebsite) {
+        activeDiscoveryUrlRef.current = resource.url;
+        void (async () => {
+          let discovered: VideoDiscovery | null = null;
+          let discoverErrorMessage: string | null = null;
+          try {
+            discovered = await invoke<VideoDiscovery>("discover_website_media", {
+              url: resource.url,
+              cookieToken: resource.cookieToken ?? null,
+            });
+          } catch (discoverError) {
+            discoverErrorMessage = discoverError instanceof Error
+              ? discoverError.message
+              : String(discoverError);
+          }
+
+          if (activeDiscoverySeqRef.current !== mySeq) return;
+          activeDiscoveryUrlRef.current = null;
+
+          if (discovered) {
+            const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? immediateExt;
+            const resolvedSize = discovered.formats[0]?.fileSize ?? null;
+            const updatedRequest: PendingFileInfoRequest = {
+              ...initialRequest,
+              mimeType: ext === "mp3" ? "audio/mpeg" : `video/${ext}`,
+              fileSizeBytes: resolvedSize,
+              websiteCatalog: discovered,
+              websiteFormatSelection: selectionKey,
+            };
+
+            const queuedAction = pendingEarlyActionRef.current;
+            pendingEarlyActionRef.current = null;
+            if (queuedAction) {
+              try {
+                await executeDownloadStart(updatedRequest, queuedAction.mode, queuedAction.destination, resource.fallbackUrl);
+                return;
+              } catch (startErr) {
+                setPhase({
+                  kind: "file-info",
+                  request: updatedRequest,
+                  discovering: false,
+                  discoveryError: startErr instanceof Error ? startErr.message : String(startErr),
+                  fallbackUrl: resource.fallbackUrl ?? null,
+                });
+                return;
+              }
+            }
+
+            setPhase((current) => (
+              current.kind === "file-info"
+                ? { ...current, request: updatedRequest, discovering: false, discoveryError: null }
+                : current
+            ));
+            return;
+          }
+
+          if (resource.fallbackUrl) {
+            const fallbackRequest: PendingFileInfoRequest = {
+              kind: "direct",
+              url: resource.fallbackUrl,
+              filename: immediateFilename,
+              mimeType: "video/mp4",
+              fileSizeBytes: initialRequest.fileSizeBytes,
+              hlsPlaylist: null,
+            };
+            const queuedAction = pendingEarlyActionRef.current;
+            pendingEarlyActionRef.current = null;
+            if (queuedAction) {
+              try {
+                await executeDownloadStart(fallbackRequest, queuedAction.mode, queuedAction.destination, resource.fallbackUrl);
+                return;
+              } catch (startErr) {
+                setPhase({
+                  kind: "file-info",
+                  request: fallbackRequest,
+                  discovering: false,
+                  discoveryError: startErr instanceof Error ? startErr.message : String(startErr),
+                });
+                return;
+              }
+            }
+            setPhase((current) => (
+              current.kind === "file-info"
+                ? { ...current, request: fallbackRequest, discovering: false, discoveryError: null }
+                : current
+            ));
+            return;
+          }
+
+          const errMsg = formatWebsiteDiscoveryError(
+            discoverErrorMessage,
+            latestSettings.useBrowserLoginForDownloads,
+          );
+          pendingEarlyActionRef.current = null;
+          setPhase((current) => (
+            current.kind === "file-info"
+              ? { ...current, discovering: false, discoveryError: errMsg }
+              : { kind: "file-info", request: initialRequest, discovering: false, discoveryError: errMsg }
+          ));
+        })();
+      }
+
+      return true;
+    });
+  }, [syncWindowSize, executeDownloadStart]);
+
+  const handleFileInfoSubmit = useCallback(async (mode: "start" | "later", destination: string) => {
+    const cur = phaseRef.current;
+    if (cur.kind !== "file-info") return;
+
+    // Part 31: If user clicks Start Download / Download Later BEFORE discovery completes,
+    // queue their intent and fire automatically the moment discovery finishes!
+    if (cur.request.kind === "website" && cur.discovering && !cur.request.websiteCatalog) {
+      pendingEarlyActionRef.current = { mode, destination };
+      if (mode === "start") {
+        // Show immediate progress transition in the same window while discovery completes
+        const filename = destination.split(/[\\/]/).pop() || cur.request.filename;
+        setPhase({
+          kind: "progress",
+          entry: {
+            id: "pending-discovery",
+            url: cur.request.url,
+            destination,
+            filename,
+            status: "queued",
+            totalBytes: cur.request.fileSizeBytes ?? null,
+            downloadedBytes: 0,
+            speedBytesPerSecond: 0,
+            elapsedMs: 0,
+            remainingSeconds: null,
+            error: null,
+            createdAtMs: Date.now(),
+            updatedAtMs: Date.now(),
+            attempts: 0,
+          },
+        });
+        await syncWindowSize(580, 410, `FluxNet — ${filename}`);
+      }
+      return;
+    }
+
+    await executeDownloadStart(cur.request, mode, destination, cur.fallbackUrl);
+  }, [executeDownloadStart, syncWindowSize]);
 
   useEffect(() => {
     let disposed = false;
@@ -302,7 +409,14 @@ export function StandaloneDownloadDialog() {
 
     void listen("standalone-dialog-reset", () => {
       if (!disposed) {
+        const discoveryUrl = activeDiscoveryUrlRef.current;
+        activeDiscoverySeqRef.current += 1;
+        activeDiscoveryUrlRef.current = null;
+        pendingEarlyActionRef.current = null;
         activeDownloadIdRef.current = null;
+        if (discoveryUrl) {
+          void invoke("cancel_website_discovery", { url: discoveryUrl }).catch(() => {});
+        }
         setPhase({ kind: "idle" });
       }
     }).then((stop) => {
@@ -335,7 +449,6 @@ export function StandaloneDownloadDialog() {
       else unlistenUpdate = stop;
     });
 
-    // Pull any pending handoff queued while this standalone window was cold-starting.
     void invoke<StandaloneHandoffResource | null>("take_pending_dialog_handoff")
       .then((pending) => {
         if (!disposed && pending) {
@@ -354,50 +467,13 @@ export function StandaloneDownloadDialog() {
 
   return (
     <div className="fn-standalone-root" data-testid="standalone-download-dialog-root">
-      {phase.kind === "preparing" && (
-        <div className="panel fn-dialog-card fn-dialog-fileinfo" data-testid="dialog-preparing">
-          <div className="fn-dialog-header">
-            <div>
-              <div className="eyebrow">FLUXNET DOWNLOAD</div>
-              <h2>Preparing download…</h2>
-            </div>
-          </div>
-          <div className="fn-dialog-body">
-            <p className="fn-dialog-muted">Inspecting media formats and file details:</p>
-            <div className="fn-mono-input fn-standalone-url">{phase.url}</div>
-          </div>
-          <div className="fn-dialog-actions">
-            <button className="secondary-button" type="button" onClick={() => void closeWindow()}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-
-      {phase.kind === "error" && (
-        <div className="panel fn-dialog-card fn-dialog-fileinfo" data-testid="dialog-error">
-          <div className="fn-dialog-header">
-            <div>
-              <div className="eyebrow">DOWNLOAD UNAVAILABLE</div>
-              <h2>Could not prepare download</h2>
-            </div>
-          </div>
-          <div className="fn-dialog-body">
-            <div className="download-entry-error fn-dialog-alert" role="alert">{phase.message}</div>
-          </div>
-          <div className="fn-dialog-actions">
-            <button className="secondary-button" type="button" onClick={() => void closeWindow()}>
-              Close
-            </button>
-          </div>
-        </div>
-      )}
-
       {phase.kind === "file-info" && (
         <DownloadFileInfoDialog
           request={phase.request}
-          defaultDownloadDirectory={settings.defaultDownloadDirectory}
+          defaultDownloadDirectory={settings.defaultDownloadDirectory || systemDownloadDir}
           categoryDirectories={settings.categoryDownloadDirectories ?? {}}
+          discovering={phase.discovering}
+          discoveryError={phase.discoveryError}
           onRememberCategoryPath={handleRememberCategoryPath}
           onStartDownload={(dest) => handleFileInfoSubmit("start", dest)}
           onDownloadLater={(dest) => handleFileInfoSubmit("later", dest)}
@@ -408,10 +484,12 @@ export function StandaloneDownloadDialog() {
       {phase.kind === "progress" && (
         <DownloadProgressDialog
           entry={phase.entry}
-          onPause={(id) => invoke("pause_download", { id })}
-          onResume={(id) => invoke("resume_download", { id })}
+          onPause={(id) => (id === "pending-discovery" ? Promise.resolve() : invoke("pause_download", { id }))}
+          onResume={(id) => (id === "pending-discovery" ? Promise.resolve() : invoke("resume_download", { id }))}
           onCancelDownload={async (id) => {
-            await invoke("cancel_download", { id });
+            if (id !== "pending-discovery") {
+              await invoke("cancel_download", { id });
+            }
             await closeWindow();
           }}
           onClose={() => void closeWindow()}

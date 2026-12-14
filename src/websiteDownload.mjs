@@ -166,3 +166,27 @@ export function canRetryDownloadDirectly(entry) {
   if (entry.status !== "failed" && entry.status !== "cancelled") return false;
   return !entry.websiteMedia;
 }
+
+const LOGIN_GATING_ERROR_RE =
+  /sign in|log\s*in|cookies|private video|age[- ]?restricted|members[- ]?only|authentication|confirm you['’]?re not a bot|login[- ]?gated|403\b/i;
+
+const FORMAT_UNAVAILABLE_ERROR_RE =
+  /requested format is not available|no video formats found|no muxed mp4 or webm format|no downloadable video format|format is not available/i;
+
+export function formatWebsiteDiscoveryError(rawError, browserLoginEnabled, cookiePresence = null) {
+  const detail = typeof rawError === "string" && rawError.trim()
+    ? rawError.trim()
+    : "media unavailable";
+  if (FORMAT_UNAVAILABLE_ERROR_RE.test(detail)) {
+    return `No compatible downloadable format was returned for this video (${detail}). Try another quality option or retry in a moment.`;
+  }
+  if (LOGIN_GATING_ERROR_RE.test(detail)) {
+    const loginHint = browserLoginEnabled
+      ? (cookiePresence
+          ? `Browser login is ON (cookies: ${cookiePresence}). Make sure you are signed in to this site in Chrome and click Download again.`
+          : "Make sure you are signed in to this site in Chrome and click Download again.")
+      : "If this video requires login, turn ON Settings → Downloads → \"Use browser login for downloads\" and retry.";
+    return `FluxNet could not extract a downloadable video from this page (${detail}). ${loginHint}`;
+  }
+  return `FluxNet could not retrieve downloadable video details from this page (${detail}).`;
+}

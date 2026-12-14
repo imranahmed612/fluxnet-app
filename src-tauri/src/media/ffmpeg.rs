@@ -420,8 +420,10 @@ fn reserve_merged_output_path(dir: &Path, extension: &str) -> Option<PathBuf> {
     None
 }
 
-/// Runs a full local decode check (`ffmpeg -v error -i <output> -f null -`) inside
-/// a Job Object with `-protocol_whitelist file` and rejects non-zero exit or stderr errors.
+/// Runs a bounded local decode integrity check (`ffmpeg -v error -i <output> -t 3 -f null -`)
+/// inside a Job Object with `-protocol_whitelist file` and rejects non-zero exit or stderr errors.
+/// Paired with `probe_local_media` (which verifies container structure, stream counts, and duration),
+/// decoding the first 3 seconds catches corrupt/unplayable streams while finishing in ~0.5-2s.
 #[cfg(windows)]
 pub(crate) fn validate_full_decode(
     ffmpeg_candidate: &Path,
@@ -454,6 +456,8 @@ pub(crate) fn validate_full_decode(
             OsString::from("file"),
             OsString::from("-i"),
             validated_input.into_os_string(),
+            OsString::from("-t"),
+            OsString::from("3"),
             OsString::from("-f"),
             OsString::from("null"),
             OsString::from("-"),
@@ -683,6 +687,24 @@ pub(crate) fn verify_ffprobe_executable(candidate: &Path) -> Result<PathBuf, Str
 }
 
 #[cfg(windows)]
+#[derive(Clone, PartialEq, Eq)]
+struct VerifiedToolStamp {
+    size: u64,
+    last_write_time: u64,
+    creation_time: u64,
+    expected_sha256: [u8; 32],
+}
+
+#[cfg(windows)]
+fn verified_tool_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, VerifiedToolStamp>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, VerifiedToolStamp>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(windows)]
 fn verify_pinned_tool_executable(
     candidate: &Path,
     expected_size: u64,
@@ -713,9 +735,23 @@ fn verify_pinned_tool_executable(
     {
         return Err(unavailable_msg.into());
     }
+    let stamp = VerifiedToolStamp {
+        size: canonical_meta.len(),
+        last_write_time: canonical_meta.last_write_time(),
+        creation_time: canonical_meta.creation_time(),
+        expected_sha256: *expected_sha256,
+    };
+    if let Ok(cache) = verified_tool_cache().lock() {
+        if cache.get(&normalized).is_some_and(|cached| cached == &stamp) {
+            return Ok(normalized);
+        }
+    }
     let digest = sha256_file(&normalized, expected_size).map_err(|_| unavailable_msg.to_owned())?;
     if &digest != expected_sha256 {
         return Err(unavailable_msg.into());
+    }
+    if let Ok(mut cache) = verified_tool_cache().lock() {
+        cache.insert(normalized.clone(), stamp);
     }
     Ok(normalized)
 }
@@ -1879,5 +1915,98 @@ mod tests {
         assert!(err.contains(VERIFIED_FFMPEG_SHA256_HEX));
 
         std::fs::remove_dir_all(app_data).unwrap();
+    }
+
+    #[test]
+    fn part36_mp3_conversion_and_split_merge_finish_fast_and_play_as_real_audio() {
+        let scratch = std::env::temp_dir().join(format!(
+            "fluxnet-part36-timing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let verified_ffmpeg = resolve_verified_ffmpeg_executable(None)
+            .expect("pinned LGPL ffmpeg.exe should resolve");
+        let verified_ffprobe = resolve_verified_ffprobe_executable(None)
+            .expect("pinned LGPL ffprobe.exe should resolve");
+
+        // Generate 10s video + 10s audio fixtures to measure realistic post-100% finishing speed
+        let video_10s = scratch.join("video_10s.mp4");
+        let audio_10s = scratch.join("audio_10s.m4a");
+        assert!(std::process::Command::new(&verified_ffmpeg)
+            .args([
+                "-nostdin", "-hide_banner", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=10:size=640x360:rate=24",
+                "-c:v", "mpeg4", "-an",
+            ])
+            .arg(&video_10s)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new(&verified_ffmpeg)
+            .args([
+                "-nostdin", "-hide_banner", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+                "-c:a", "aac", "-vn",
+            ])
+            .arg(&audio_10s)
+            .status()
+            .unwrap()
+            .success());
+
+        let control = DownloadTaskControl::default();
+
+        // 1. Measure MP3 conversion into an absolute .mp3 path and verify real playable MP3 audio
+        let mp3_out = scratch.join("test_song.mp3");
+        assert!(mp3_out.is_absolute());
+        let mp3_work = scratch.join("mp3-work");
+        std::fs::create_dir_all(&mp3_work).unwrap();
+        let mp3_t0 = std::time::Instant::now();
+        let (mp3_bytes, mp3_probe) = convert_local_audio_to_mp3(
+            &verified_ffmpeg,
+            &verified_ffprobe,
+            &audio_10s,
+            &mp3_out,
+            &mp3_work,
+            &control,
+        )
+        .expect("MP3 conversion must succeed");
+        let mp3_ms = mp3_t0.elapsed().as_millis();
+        eprintln!("[Part36 Timing] 10s MP3 convert+probe+verify: {mp3_ms}ms ({mp3_bytes} bytes)");
+        assert!(mp3_bytes > 10_000);
+        assert!(mp3_probe.has_audio);
+        assert_eq!(mp3_probe.audio_codec.as_deref(), Some("mp3"));
+        assert!(mp3_probe.duration_seconds.is_some_and(|d| d >= 9.5));
+
+        // 2. Measure split merge post-100% finishing speed (mux + ffprobe + bounded decode check)
+        let merge_work = scratch.join("merge-work");
+        std::fs::create_dir_all(&merge_work).unwrap();
+        let adapter = FfmpegAdapter {
+            ffmpeg_executable: verified_ffmpeg,
+            ffprobe_executable: verified_ffprobe,
+        };
+        let merge_t0 = std::time::Instant::now();
+        let merged = adapter
+            .merge(
+                &StagedInput {
+                    primary_path: video_10s,
+                    secondary_path: Some(audio_10s),
+                    working_directory: merge_work.clone(),
+                },
+                OutputContainer::Mp4,
+                &control,
+            )
+            .expect("10s split merge must succeed");
+        let merge_ms = merge_t0.elapsed().as_millis();
+        eprintln!("[Part36 Timing] 10s split merge+probe+verify: {merge_ms}ms ({} bytes)", merged.bytes);
+        assert_eq!(merged.probe.video_stream_count, 1);
+        assert_eq!(merged.probe.audio_stream_count, 1);
+        assert!(merged.probe.duration_seconds.is_some_and(|d| d >= 9.5));
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

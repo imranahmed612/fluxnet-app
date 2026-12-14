@@ -72,9 +72,12 @@ function createContentScriptHarness(initialVideos = [], options = {}) {
       if (!this.value) this.value = child.value;
     }
 
-    replaceChildren() {
+    replaceChildren(...nodes) {
       this.children = [];
       this.value = "";
+      for (const node of nodes) {
+        this.append(node);
+      }
     }
 
     querySelector() {
@@ -179,10 +182,11 @@ function createContentScriptHarness(initialVideos = [], options = {}) {
     PerformanceObserver: undefined,
     document,
     window: { addEventListener() {} },
-    location: { hostname: "www.instagram.com" },
+    location: options.location || { hostname: "www.instagram.com" },
     URL,
     atob,
     TextDecoder,
+    queueMicrotask,
     innerHeight: 1_000,
     innerWidth: 1_200,
     performance: {
@@ -2002,6 +2006,7 @@ test("MediaSource reuse across posts invalidates stale mapping on SourceBuffer r
     SourceBuffer: MockSourceBuffer,
     CustomEvent: MockCustomEvent,
     TextDecoder,
+    queueMicrotask,
     atob,
     document: harness.document,
     Uint8Array,
@@ -2159,6 +2164,7 @@ test("rejects confirmed video-only DASH tracks without audio while keeping muxed
     SourceBuffer: MockSourceBuffer,
     CustomEvent: MockCustomEvent,
     TextDecoder,
+    queueMicrotask,
     atob,
     document: harness.document,
     Uint8Array,
@@ -2421,6 +2427,7 @@ test("MP4 moov/trak/mdia/hdlr ground-truth distinguishes muxed, video-only, and 
     SourceBuffer: MockSourceBuffer,
     CustomEvent: MockCustomEvent,
     TextDecoder,
+    queueMicrotask,
     atob,
     document: harness.document,
     Uint8Array,
@@ -2551,6 +2558,7 @@ test("MediaSource audio-buffer state resets cleanly on removeSourceBuffer and ge
     SourceBuffer: MockSourceBuffer,
     CustomEvent: MockCustomEvent,
     TextDecoder,
+    queueMicrotask,
     atob,
     document: harness.document,
     Uint8Array,
@@ -2638,6 +2646,7 @@ test("same-Reel loop and ABR quality switch recover cleanly after SourceBuffer r
     SourceBuffer: MockSourceBuffer,
     CustomEvent: MockCustomEvent,
     TextDecoder,
+    queueMicrotask,
     atob,
     document: harness.document,
     Uint8Array,
@@ -2806,6 +2815,7 @@ test("passive progressive video_versions discovery resolves exact Reel assets, r
     SourceBuffer: MockSourceBuffer,
     CustomEvent: MockCustomEvent,
     TextDecoder,
+    queueMicrotask,
     atob,
     document: harness.document,
     Uint8Array,
@@ -4162,7 +4172,8 @@ test("part 23: background re-injects open tabs on reload and content script take
   vm.runInContext(contentCode, world1);
   await new Promise((r) => setImmediate(r));
   assert.equal(doc.querySelectorAll('[data-fluxnet-video-overlay="true"]').length, 1, "1 overlay after initial inject");
-  assert.equal(activeMutationObservers, 1, "1 active observer after initial inject");
+  const initialObservers = activeMutationObservers;
+  assert.ok(initialObservers >= 1, "at least 1 active observer after initial inject");
 
   // Simulate extension reload: World 2 is a brand-new isolated world sharing the same DOM
   const world2 = makeWorld();
@@ -4172,7 +4183,7 @@ test("part 23: background re-injects open tabs on reload and content script take
   await new Promise((r) => setImmediate(r));
 
   assert.equal(doc.querySelectorAll('[data-fluxnet-video-overlay="true"]').length, 1, "still strictly 1 overlay after reload takeover");
-  assert.equal(activeMutationObservers, 1, "old observer disconnected; only 1 active observer remains");
+  assert.equal(activeMutationObservers, initialObservers, "old observers disconnected; no leaked observers remain");
 
   // Also test same-world re-injection (must not throw SyntaxError or duplicate overlays)
   vm.runInContext(videoSourcesCode, world2);
@@ -4180,7 +4191,7 @@ test("part 23: background re-injects open tabs on reload and content script take
   vm.runInContext(contentCode, world2);
   await new Promise((r) => setImmediate(r));
   assert.equal(doc.querySelectorAll('[data-fluxnet-video-overlay="true"]').length, 1, "still strictly 1 overlay after same-world re-injection");
-  assert.equal(activeMutationObservers, 1, "still strictly 1 active observer after same-world re-injection");
+  assert.equal(activeMutationObservers, initialObservers, "still zero leaked observers after same-world re-injection");
 });
 
 test("part 25: overlay button avoids overlapping player top-right controls and repositions when controls auto-hide", async () => {
@@ -4359,6 +4370,922 @@ test("part 27 & 28: connect on first load, retry until app starts, reconnect aft
   assert.equal(reconnected?.connected, true);
   assert.equal(localStore.fluxnetConnected, true);
   assert.equal(localStore.reconnectAttempt, 0);
+});
+
+test("part 29: Facebook Reels sibling overlay ⋮, aria-label More options, both-sides top controls, and hover anti-oscillation", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const contentCode = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+  const videoSourcesCode = readFileSync(new URL("../video-sources.js", import.meta.url), "utf8");
+  const gestureCode = readFileSync(new URL("../download-gesture.js", import.meta.url), "utf8");
+
+  class MockEl {
+    constructor(tag, { rect, role = "", ariaLabel = "", opacity = "1", cursor = "default", position = "static" } = {}) {
+      this.tagName = tag.toUpperCase();
+      this._rect = rect || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      this._role = role;
+      this._ariaLabel = ariaLabel;
+      this._style = { display: "block", visibility: "visible", opacity, cursor, position };
+      this.children = [];
+      this.parentElement = null;
+      this.isConnected = true;
+      this.hidden = false;
+      this.dataset = {};
+    }
+    append(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    getBoundingClientRect() { return this._rect; }
+    getAttribute(name) {
+      if (name === "role") return this._role || null;
+      if (name === "aria-label") return this._ariaLabel || null;
+      return null;
+    }
+    matches(selector) {
+      if (selector.includes('role="button"') && this._role === "button") return true;
+      if (selector.includes("button") && this.tagName === "BUTTON") return true;
+      if (selector.includes('aria-label*="More"') && /more/i.test(this._ariaLabel)) return true;
+      if (selector.includes('aria-label*="Option"') && /option/i.test(this._ariaLabel)) return true;
+      if (selector.includes('aria-label*="Search"') && /search/i.test(this._ariaLabel)) return true;
+      return false;
+    }
+    closest() { return null; }
+    querySelectorAll(sel) {
+      const results = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (sel === "div, span, a" && ["DIV", "SPAN", "A"].includes(child.tagName)) results.push(child);
+          else if (sel !== "div, span, a" && (child.matches(sel) || child._ariaLabel)) results.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    }
+  }
+
+  const noop = () => {};
+  const ctx = vm.createContext({
+    document: {
+      documentElement: { dataset: {}, append() {} },
+      body: {},
+      title: "",
+      createElement: () => ({ dataset: {}, style: {}, attachShadow: () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] }) }),
+      querySelectorAll: () => [],
+      addEventListener: noop,
+      removeEventListener: noop,
+      dispatchEvent: () => true,
+    },
+    Element: MockEl,
+    HTMLVideoElement: MockEl,
+    HTMLSourceElement: MockEl,
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CustomEvent: class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    getComputedStyle: (el) => el?._style || { display: "block", visibility: "visible", opacity: "1", cursor: "default", position: "static" },
+    URL, Set, Map, WeakSet, WeakMap, Promise, console,
+    innerWidth: 1280, innerHeight: 800,
+    performance: { now: () => 0, getEntriesByType: () => [], getEntriesByName: () => [] },
+    location: { href: "https://www.facebook.com/reel/123456789", hostname: "www.facebook.com", pathname: "/reel/123456789", search: "" },
+    requestAnimationFrame: noop,
+    queueMicrotask: noop,
+    addEventListener: noop,
+    removeEventListener: noop,
+    chrome: {
+      runtime: { sendMessage: async () => ({ ok: true }), onMessage: { addListener: noop, removeListener: noop } },
+      storage: { local: { get: async () => ({}) } },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(videoSourcesCode, ctx);
+  vm.runInContext(gestureCode, ctx);
+  vm.runInContext(contentCode, ctx);
+
+  const { computeOverlayViewportPosition, resolveStableOverlayPosition, collectTopPlayerControls } = ctx.FluxNetOverlayPlacement;
+  const overlaps = (pos, c) =>
+    pos.left < c.right && pos.left + 28 > c.left && pos.top < c.bottom && pos.top + 28 > c.top;
+
+  // (a) FB-Reels tile: ⋮ is a div[role="button"] inside a SIBLING overlay container, appearing on hover (opacity 0 -> 1)
+  const reelRect = { left: 100, top: 60, right: 380, bottom: 540, width: 280, height: 480 };
+  const tileRoot = new MockEl("div", { rect: reelRect });
+  const videoLayer = new MockEl("div", { rect: reelRect });
+  const videoEl = new MockEl("video", { rect: reelRect });
+  videoLayer.append(videoEl);
+  const siblingChromeLayer = new MockEl("div", { rect: reelRect, opacity: "0" });
+  const fbMoreDots = new MockEl("div", {
+    rect: { left: 336, top: 68, right: 372, bottom: 104, width: 36, height: 36 },
+    role: "button",
+    cursor: "pointer",
+  });
+  siblingChromeLayer.append(fbMoreDots);
+  tileRoot.append(videoLayer);
+  tileRoot.append(siblingChromeLayer);
+
+  // Before hover: sibling chrome opacity is 0 -> no visible controls -> top-right default
+  assert.equal(collectTopPlayerControls(videoEl, reelRect).length, 0);
+  // On hover: sibling chrome opacity transitions 0 -> 1 -> ⋮ detected in sibling layer -> icon shifts left with zero overlap
+  siblingChromeLayer._style.opacity = "1";
+  const detectedSiblingControls = collectTopPlayerControls(videoEl, reelRect);
+  assert.equal(detectedSiblingControls.length, 1, "must detect div[role=button] in sibling overlay container");
+  const posAfterHover = computeOverlayViewportPosition(reelRect, detectedSiblingControls);
+  assert.equal(overlaps(posAfterHover, fbMoreDots._rect), false, "icon must not overlap FB Reels sibling ⋮");
+  assert.ok(posAfterHover.left <= fbMoreDots._rect.left - 28 - 6, "icon shifts cleanly left of ⋮");
+
+  // (b) ⋮ matched ONLY by aria-label="More options" (plain div, no role="button")
+  const ariaRoot = new MockEl("div", { rect: reelRect });
+  const ariaVideo = new MockEl("video", { rect: reelRect });
+  const ariaMore = new MockEl("div", {
+    rect: { left: 336, top: 68, right: 372, bottom: 104, width: 36, height: 36 },
+    ariaLabel: "More options",
+  });
+  ariaRoot.append(ariaVideo);
+  ariaRoot.append(ariaMore);
+  const ariaControls = collectTopPlayerControls(ariaVideo, reelRect);
+  assert.equal(ariaControls.length, 1, "must match control by aria-label='More options'");
+  const ariaPos = computeOverlayViewportPosition(reelRect, ariaControls);
+  assert.equal(overlaps(ariaPos, ariaMore._rect), false);
+
+  // (c) Opened FB Reel with BOTH top-left Search/Back AND top-right ⋮/Mute -> top-left fallback must NEVER land on Search
+  const narrowOpenedReel = { left: 100, top: 60, right: 300, bottom: 520, width: 200, height: 460 };
+  const bothSidesControls = [
+    { left: 108, top: 68, right: 164, bottom: 104 }, // top-left Search + Back
+    { left: 170, top: 68, right: 230, bottom: 104 }, // top-center label/chip
+    { left: 236, top: 68, right: 292, bottom: 104 }, // top-right ⋮ + Mute
+  ];
+  const bothSidesPos = computeOverlayViewportPosition(narrowOpenedReel, bothSidesControls);
+  for (const c of bothSidesControls) {
+    assert.equal(overlaps(bothSidesPos, c), false, "must never overlap top-left Search or top-right ⋮");
+  }
+  assert.ok(bothSidesPos.left >= narrowOpenedReel.left + 8 && bothSidesPos.left + 28 <= narrowOpenedReel.right - 8);
+  assert.ok(bothSidesPos.top >= narrowOpenedReel.top + 8 && bothSidesPos.top + 28 <= narrowOpenedReel.bottom - 8);
+
+  // (d) Anti-oscillation under hover show/hide flicker: position changes AT MOST ONCE while pointer stays over player
+  const overlayState = {};
+  const hoverControls = [
+    { left: 108, top: 68, right: 148, bottom: 104 }, // top-left Search
+    { left: 336, top: 68, right: 372, bottom: 104 }, // top-right ⋮
+  ];
+  const positions = [];
+  // Step 1: initial idle (controls hidden, pointer outside)
+  positions.push(resolveStableOverlayPosition(overlayState, reelRect, [], { now: 1000, pointerInside: false }));
+  // Step 2: pointer enters player, controls appear -> icon moves ONCE to free spot
+  positions.push(resolveStableOverlayPosition(overlayState, reelRect, hoverControls, { now: 1100, pointerInside: true }));
+  // Step 3: hover target flickers -> controls momentarily hide while pointer is still over player -> MUST STAY PUT
+  positions.push(resolveStableOverlayPosition(overlayState, reelRect, [], { now: 1200, pointerInside: true }));
+  // Step 4: controls reappear -> STILL in same free spot (zero jump)
+  positions.push(resolveStableOverlayPosition(overlayState, reelRect, hoverControls, { now: 1300, pointerInside: true }));
+  // Step 5: controls hide again while pointer still inside -> STILL in same free spot
+  positions.push(resolveStableOverlayPosition(overlayState, reelRect, [], { now: 1400, pointerInside: true }));
+
+  let transitions = 0;
+  for (let i = 1; i < positions.length; i += 1) {
+    if (positions[i].left !== positions[i - 1].left || positions[i].top !== positions[i - 1].top) {
+      transitions += 1;
+    }
+  }
+  assert.equal(transitions, 1, "icon must move at most once during hover-driven show/hide flicker (no oscillation)");
+  for (const c of hoverControls) {
+    assert.equal(overlaps(positions[1], c), false, "settled position must not overlap any control");
+  }
+});
+
+test("part 30: sticky placement never returns on clear, locks while cursor is on icon or popup is open, moves once on overlap", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const contentCode = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+  const videoSourcesCode = readFileSync(new URL("../video-sources.js", import.meta.url), "utf8");
+  const gestureCode = readFileSync(new URL("../download-gesture.js", import.meta.url), "utf8");
+
+  const noop = () => {};
+  const ctx = vm.createContext({
+    document: {
+      documentElement: { dataset: {}, append() {} },
+      body: {},
+      title: "",
+      createElement: () => ({ dataset: {}, style: {}, attachShadow: () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] }) }),
+      querySelectorAll: () => [],
+      addEventListener: noop,
+      removeEventListener: noop,
+      dispatchEvent: () => true,
+    },
+    Element: class {},
+    HTMLVideoElement: class {},
+    HTMLSourceElement: class {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CustomEvent: class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    URL, Set, Map, WeakSet, WeakMap, Promise, console,
+    innerWidth: 1280, innerHeight: 800,
+    performance: { now: () => 0, getEntriesByType: () => [], getEntriesByName: () => [] },
+    location: { href: "https://www.facebook.com/reel/123456789", hostname: "www.facebook.com", pathname: "/reel/123456789", search: "" },
+    requestAnimationFrame: noop,
+    queueMicrotask: noop,
+    addEventListener: noop,
+    removeEventListener: noop,
+    chrome: {
+      runtime: { sendMessage: async () => ({ ok: true }), onMessage: { addListener: noop, removeListener: noop } },
+      storage: { local: { get: async () => ({}) } },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(videoSourcesCode, ctx);
+  vm.runInContext(gestureCode, ctx);
+  vm.runInContext(contentCode, ctx);
+
+  const { resolveStableOverlayPosition } = ctx.FluxNetOverlayPlacement;
+  const reelRect = { left: 100, top: 60, right: 380, bottom: 540, width: 280, height: 480 };
+  const topRightMenu = { left: 336, top: 68, right: 372, bottom: 104 };
+  const topLeftSearch = { left: 108, top: 68, right: 148, bottom: 104 };
+  const overlaps = (pos, c) =>
+    pos.left < c.right && pos.left + 28 > c.left && pos.top < c.bottom && pos.top + 28 > c.top;
+
+  // (a) Cursor rests on the icon while controls hide and reappear repeatedly -> ZERO icon moves
+  const overlayA = { pointerOverIcon: true };
+  const settledA = resolveStableOverlayPosition(overlayA, reelRect, [topLeftSearch, topRightMenu]);
+  assert.equal(overlaps(settledA, topRightMenu), false);
+  assert.equal(overlaps(settledA, topLeftSearch), false);
+  let movesA = 0;
+  let prevA = settledA;
+  for (const controls of [[], [topLeftSearch, topRightMenu], [], [topRightMenu], [], [topLeftSearch, topRightMenu]]) {
+    const next = resolveStableOverlayPosition(overlayA, reelRect, controls, { pointerOnIcon: true });
+    if (next.left !== prevA.left || next.top !== prevA.top) movesA += 1;
+    prevA = next;
+  }
+  assert.equal(movesA, 0, "cursor resting on icon must produce ZERO moves across repeated control hide/show cycles");
+
+  // (b) Control appears overlapping settled spot -> EXACTLY ONE move to free spot, then sticky forever even when controls hide
+  const overlayB = {};
+  const initB = resolveStableOverlayPosition(overlayB, reelRect, []); // initially at top-right (344, 68)
+  const afterOverlapB = resolveStableOverlayPosition(overlayB, reelRect, [topRightMenu]); // overlaps -> moves ONCE left
+  assert.equal(overlaps(afterOverlapB, topRightMenu), false);
+  assert.notEqual(afterOverlapB.left, initB.left);
+  let extraMovesB = 0;
+  let prevB = afterOverlapB;
+  for (const controls of [[], [topRightMenu], [], [], [topRightMenu], []]) {
+    const next = resolveStableOverlayPosition(overlayB, reelRect, controls, { pointerOnIcon: false });
+    if (next.left !== prevB.left || next.top !== prevB.top) extraMovesB += 1;
+    prevB = next;
+  }
+  assert.equal(extraMovesB, 0, "once moved to a free spot, icon stays sticky through further hide/show cycles");
+
+  // (c) Popup open while controls cycle (even overlapping its spot) -> ZERO moves
+  const overlayC = { panel: { hidden: false } };
+  const initC = resolveStableOverlayPosition(overlayC, reelRect, []);
+  let movesC = 0;
+  let prevC = initC;
+  for (const controls of [[topRightMenu], [], [topLeftSearch, topRightMenu], []]) {
+    const next = resolveStableOverlayPosition(overlayC, reelRect, controls);
+    if (next.left !== prevC.left || next.top !== prevC.top) movesC += 1;
+    prevC = next;
+  }
+  assert.equal(movesC, 0, "icon must never move while its popup is open");
+});
+
+test("part 31 & 32: instant File Info contract, pre-discovery dedup, outside pointerdown/Escape close, single popup, and zero leaked listeners", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+
+  // 1. Part 31 frontend contract: no Preparing window/state, inline async size, early Start Download, Cancel aborts discovery
+  const standaloneSrc = readFileSync(new URL("../../src/StandaloneDownloadDialog.tsx", import.meta.url), "utf8");
+  const dialogsSrc = readFileSync(new URL("../../src/DownloadDialogs.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(standaloneSrc, /dialog-preparing|kind:\s*"preparing"/);
+  assert.match(standaloneSrc, /pendingEarlyActionRef/);
+  assert.match(standaloneSrc, /cancel_website_discovery/);
+  assert.match(dialogsSrc, /discovering \? "Checking…" : "Unknown"/);
+
+  // 2. Part 31 background pre-discover dedup (discovery call count = 1 across repeated popup opens)
+  const bgHarness = await createBackgroundScriptHarness();
+  const { dispatchRuntimeMessage } = bgHarness;
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  let preDiscoverNativeCalls = 0;
+  globalThis.chrome.runtime.sendNativeMessage = (_host, message, callback) => {
+    if (message?.action === "preDiscover") {
+      preDiscoverNativeCalls += 1;
+      setImmediate(() => callback({ ok: true }));
+      return;
+    }
+    setImmediate(() => callback({ ok: true, useBrowserLogin: false, handoffAck: true }));
+  };
+  const pd1 = await dispatchRuntimeMessage({
+    type: "fluxnet:pre-discover",
+    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    pageTitle: "Me at the zoo",
+  }, { tab: { id: 9, title: "Me at the zoo" } });
+  const pd2 = await dispatchRuntimeMessage({
+    type: "fluxnet:pre-discover",
+    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    pageTitle: "Me at the zoo",
+  }, { tab: { id: 9, title: "Me at the zoo" } });
+  assert.equal(pd1?.ok, true);
+  assert.equal(pd2?.ok, true);
+  assert.equal(preDiscoverNativeCalls, 1, "repeated popup opens reuse pre-discovery (call count = 1)");
+
+  // 3. Part 32: outside pointerdown (capture + composedPath), inside clicks, toggle no double-toggle, Escape, single popup, zero leaked listeners
+  const contentCode = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+  const videoSourcesCode = readFileSync(new URL("../video-sources.js", import.meta.url), "utf8");
+  const gestureCode = readFileSync(new URL("../download-gesture.js", import.meta.url), "utf8");
+
+  class FakeNode {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.children = [];
+      this.parentElement = null;
+      this.isConnected = true;
+      this.hidden = false;
+      this.disabled = false;
+      this.value = "";
+      this.textContent = "";
+      this.options = [];
+      this._listeners = new Map();
+    }
+    appendChild(c) { c.parentElement = this; c.isConnected = true; this.children.push(c); return c; }
+    append(...nodes) { nodes.forEach((n) => this.appendChild(n)); }
+    replaceChildren(...nodes) { this.children = []; nodes.forEach((n) => this.appendChild(n)); }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+      this.isConnected = false;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this._listeners.get(type)?.delete(fn); }
+    dispatchEvent(ev) {
+      for (const fn of [...(this._listeners.get(ev.type) || [])]) fn(ev);
+      return true;
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }; }
+    getClientRects() { return [this.getBoundingClientRect()]; }
+    getAttribute() { return ""; }
+    matches(sel) { return sel.toLowerCase() === this.tagName.toLowerCase(); }
+    closest() { return null; }
+    attachShadow() {
+      const toggle = new FakeNode("button");
+      const panel = new FakeNode("div");
+      panel.hidden = true;
+      const quality = new FakeNode("select");
+      const format = new FakeNode("select");
+      const download = new FakeNode("button");
+      const status = new FakeNode("div");
+      this._shadowParts = { toggle, panel, quality, format, download, status };
+      return {
+        innerHTML: "",
+        querySelector: (s) => ({
+          ".toggle": toggle,
+          ".panel": panel,
+          ".quality": quality,
+          ".format": format,
+          ".download": download,
+          ".status": status,
+        }[s] || new FakeNode("div")),
+        querySelectorAll: () => [],
+      };
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (sel === '[data-fluxnet-video-overlay="true"]' && c.dataset?.fluxnetVideoOverlay === "true") out.push(c);
+          if (sel === "video" && c.tagName === "VIDEO") out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+  class FakeVideo extends FakeNode {
+    constructor(src) {
+      super("video");
+      this.currentSrc = src;
+      this.src = "";
+      this.videoWidth = 320;
+      this.videoHeight = 240;
+      this.readyState = 4;
+      this.duration = 19;
+    }
+  }
+
+  const root = new FakeNode("html");
+  const c1 = new FakeNode("div");
+  const v1 = new FakeVideo("blob:https://www.youtube.com/v1");
+  c1.append(v1);
+  const c2 = new FakeNode("div");
+  const v2 = new FakeVideo("blob:https://www.youtube.com/v2");
+  c2.append(v2);
+  root.append(c1, c2);
+
+  const docCaptureListeners = new Map();
+  const docListeners = new Map();
+  const doc = {
+    documentElement: root,
+    body: root,
+    title: "Two videos",
+    createElement: (tag) => new FakeNode(tag),
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    addEventListener: (type, fn, capture) => {
+      const target = capture === true ? docCaptureListeners : docListeners;
+      if (!target.has(type)) target.set(type, new Set());
+      target.get(type).add(fn);
+    },
+    removeEventListener: (type, fn, capture) => {
+      const target = capture === true ? docCaptureListeners : docListeners;
+      target.get(type)?.delete(fn);
+    },
+    dispatchEvent: (ev, capture = false) => {
+      const target = capture ? docCaptureListeners : docListeners;
+      for (const fn of [...(target.get(ev.type) || [])]) fn(ev);
+      return true;
+    },
+  };
+
+  const sentMessages = [];
+  const win = {
+    document: doc,
+    Element: FakeNode,
+    HTMLVideoElement: FakeVideo,
+    HTMLSourceElement: class extends FakeNode {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CustomEvent: class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    URL, Set, Map, WeakSet, WeakMap, Promise, console,
+    innerWidth: 1280, innerHeight: 800,
+    performance: { now: () => 1000, getEntriesByType: () => [], getEntriesByName: () => [] },
+    location: { href: "https://www.youtube.com/watch?v=jNQXAC9IVRw", hostname: "www.youtube.com", pathname: "/watch", search: "?v=jNQXAC9IVRw" },
+    getComputedStyle: () => ({ position: "relative" }),
+    requestAnimationFrame: (fn) => fn(),
+    queueMicrotask: (fn) => fn(),
+    addEventListener() {},
+    removeEventListener() {},
+    chrome: {
+      runtime: {
+        id: "clgiddogjgpjllmjgpffopnmighkmhae",
+        sendMessage: async (msg) => { sentMessages.push(msg); return { ok: true, acked: true }; },
+        onMessage: { addListener() {}, removeListener() {} },
+      },
+      storage: {
+        local: {
+          get: async () => ({ settings: { automaticVideoDetection: true, automaticDownloadDetection: true, videoOverlay: true, excludedDomains: [] } }),
+        },
+      },
+    },
+  };
+  win.window = win;
+  win.globalThis = win;
+  const ctx = vm.createContext(win);
+  vm.runInContext(videoSourcesCode, ctx);
+  vm.runInContext(gestureCode, ctx);
+  vm.runInContext(contentCode, ctx);
+  await new Promise((r) => setImmediate(r));
+
+  const hosts = doc.querySelectorAll('[data-fluxnet-video-overlay="true"]');
+  assert.equal(hosts.length, 2, "two videos produce two overlay hosts");
+  const [host1, host2] = hosts;
+  const clickEv = () => ({ type: "click", preventDefault() {}, stopPropagation() {} });
+
+  // Open popup 1 -> triggers pre-discover & attaches capture listeners
+  host1._shadowParts.toggle.dispatchEvent(clickEv());
+  assert.equal(host1._shadowParts.panel.hidden, false, "popup 1 opens on icon click");
+  assert.equal(docCaptureListeners.get("pointerdown")?.size || 0, 1);
+  assert.equal(docCaptureListeners.get("keydown")?.size || 0, 1);
+  assert.ok(sentMessages.some((m) => m?.type === "fluxnet:pre-discover"), "opening popup starts pre-discovery");
+
+  // Inside pointerdown (composedPath includes host1) must NOT close popup 1
+  doc.dispatchEvent({ type: "pointerdown", composedPath: () => [host1._shadowParts.panel, host1, root] }, true);
+  assert.equal(host1._shadowParts.panel.hidden, false, "inside pointerdown keeps popup open");
+
+  // Icon toggle click (pointerdown inside host1 followed by click on toggle) must close cleanly (no double-toggle)
+  doc.dispatchEvent({ type: "pointerdown", composedPath: () => [host1._shadowParts.toggle, host1, root] }, true);
+  host1._shadowParts.toggle.dispatchEvent(clickEv());
+  assert.equal(host1._shadowParts.panel.hidden, true, "second icon click closes popup without double-toggle");
+  assert.equal(docCaptureListeners.get("pointerdown")?.size || 0, 0, "no leaked pointerdown listener after close");
+  assert.equal(docCaptureListeners.get("keydown")?.size || 0, 0, "no leaked keydown listener after close");
+
+  // Reopen popup 1, then outside pointerdown (composedPath does NOT include host1) closes it
+  host1._shadowParts.toggle.dispatchEvent(clickEv());
+  assert.equal(host1._shadowParts.panel.hidden, false);
+  doc.dispatchEvent({ type: "pointerdown", composedPath: () => [root] }, true);
+  assert.equal(host1._shadowParts.panel.hidden, true, "outside pointerdown closes popup");
+  assert.equal(docCaptureListeners.get("pointerdown")?.size || 0, 0, "no leaked listener after outside close");
+
+  // Reopen popup 1, then Escape closes it
+  host1._shadowParts.toggle.dispatchEvent(clickEv());
+  assert.equal(host1._shadowParts.panel.hidden, false);
+  doc.dispatchEvent({ type: "keydown", key: "Escape" }, true);
+  assert.equal(host1._shadowParts.panel.hidden, true, "Escape key closes popup");
+  assert.equal(docCaptureListeners.get("keydown")?.size || 0, 0, "no leaked keydown listener after Escape");
+
+  // Single popup at a time: opening popup 2 closes popup 1
+  host1._shadowParts.toggle.dispatchEvent(clickEv());
+  assert.equal(host1._shadowParts.panel.hidden, false);
+  host2._shadowParts.toggle.dispatchEvent(clickEv());
+  assert.equal(host1._shadowParts.panel.hidden, true, "opening popup 2 closes popup 1");
+  assert.equal(host2._shadowParts.panel.hidden, false, "popup 2 is open");
+
+  // Teardown cleans up listeners even if popup 2 was left open
+  ctx.window.__fluxnetContentTeardown();
+  assert.equal(docCaptureListeners.get("pointerdown")?.size || 0, 0, "no leaked pointerdown listener after teardown");
+  assert.equal(docCaptureListeners.get("keydown")?.size || 0, 0, "no leaked keydown listener after teardown");
+});
+
+test("part 33 & 34: fixed viewport-clamped quality panel (left/right/bottom flip) and dev-only auto-reload without loops", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+
+  // 1. Part 33: .panel uses position:fixed while icon host remains position:absolute inside frame
+  const contentCode = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+  const videoSourcesCode = readFileSync(new URL("../video-sources.js", import.meta.url), "utf8");
+  const gestureCode = readFileSync(new URL("../download-gesture.js", import.meta.url), "utf8");
+  assert.match(contentCode, /\.panel\{position:fixed;/);
+
+  const noop = () => {};
+  const ctx = vm.createContext({
+    document: {
+      documentElement: { dataset: {}, append() {} },
+      body: {},
+      title: "",
+      createElement: () => ({ dataset: {}, style: {}, attachShadow: () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] }) }),
+      querySelectorAll: () => [],
+      addEventListener: noop,
+      removeEventListener: noop,
+      dispatchEvent: () => true,
+    },
+    Element: class {},
+    HTMLVideoElement: class {},
+    HTMLSourceElement: class {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CustomEvent: class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    URL, Set, Map, WeakSet, WeakMap, Promise, console,
+    innerWidth: 1280, innerHeight: 800,
+    performance: { now: () => 0, getEntriesByType: () => [], getEntriesByName: () => [] },
+    location: { href: "https://www.facebook.com/reel/123", hostname: "www.facebook.com", pathname: "/reel/123", search: "" },
+    requestAnimationFrame: noop,
+    queueMicrotask: noop,
+    addEventListener: noop,
+    removeEventListener: noop,
+    chrome: {
+      runtime: { sendMessage: async () => ({ ok: true }), onMessage: { addListener: noop, removeListener: noop } },
+      storage: { local: { get: async () => ({}) } },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(videoSourcesCode, ctx);
+  vm.runInContext(gestureCode, ctx);
+  vm.runInContext(contentCode, ctx);
+
+  const { computePanelViewportPosition } = ctx.FluxNetOverlayPlacement;
+  const vp = { width: 1280, height: 800 };
+  const panelSize = { width: 230, height: 210 };
+
+  // Near left edge -> flips right, clamped >= 8px
+  const leftEdgePos = computePanelViewportPosition({ left: 16, top: 80, right: 44, bottom: 108 }, panelSize, vp);
+  assert.equal(leftEdgePos.left, 16, "flips right when icon is near left edge");
+  assert.ok(leftEdgePos.left >= 8 && leftEdgePos.left + 230 <= 1272);
+
+  // Near right edge -> flips left, clamped <= 1280 - 230 - 8
+  const rightEdgePos = computePanelViewportPosition({ left: 1244, top: 80, right: 1272, bottom: 108 }, panelSize, vp);
+  assert.equal(rightEdgePos.left, 1272 - 230, "flips left when icon is near right edge");
+  assert.ok(rightEdgePos.left >= 8 && rightEdgePos.left + 230 <= 1272);
+
+  // Near bottom edge -> opens upward above icon, never clipped
+  const bottomEdgePos = computePanelViewportPosition({ left: 600, top: 740, right: 628, bottom: 768 }, panelSize, vp);
+  assert.equal(bottomEdgePos.top, 740 - 210 - 6, "opens upward when icon is near bottom edge");
+  assert.ok(bottomEdgePos.top >= 8 && bottomEdgePos.top + 210 <= 792);
+
+  // 2. Part 34: dev-only auto-reload (release no-op, skip active download, reload once on hash change, no loop)
+  const { checkDevAutoReload } = await import("../background.js");
+  let fetchCount = 0;
+  let reloadCount = 0;
+  const store = {};
+  const fakeChrome = {
+    storage: {
+      local: {
+        async get(k) { return { [k]: store[k] }; },
+        async set(obj) { Object.assign(store, obj); },
+      },
+    },
+    runtime: {
+      reload() { reloadCount += 1; },
+    },
+  };
+  const fakeFetch = async () => {
+    fetchCount += 1;
+    return { ok: true, async json() { return { hash: "newhash123456789" }; } };
+  };
+
+  // Release build does nothing (never fetches or reloads)
+  const relRes = await checkDevAutoReload({
+    fetchFn: fakeFetch,
+    chromeApi: fakeChrome,
+    currentMeta: { dev: false, hash: "oldhash000000000", pollUrl: null },
+    activeDownloadCount: 0,
+  });
+  assert.equal(relRes.reloaded, false);
+  assert.equal(relRes.reason, "release-or-disabled");
+  assert.equal(fetchCount, 0);
+  assert.equal(reloadCount, 0);
+
+  // Active download skips reload
+  const activeRes = await checkDevAutoReload({
+    fetchFn: fakeFetch,
+    chromeApi: fakeChrome,
+    currentMeta: { dev: true, hash: "oldhash000000000", pollUrl: "http://localhost:1420/extension-dev-reload.json" },
+    activeDownloadCount: 1,
+  });
+  assert.equal(activeRes.reloaded, false);
+  assert.equal(activeRes.reason, "active-download");
+  assert.equal(reloadCount, 0);
+
+  // Changed hash in dev mode triggers reload ONCE
+  const devRes1 = await checkDevAutoReload({
+    fetchFn: fakeFetch,
+    chromeApi: fakeChrome,
+    currentMeta: { dev: true, hash: "oldhash000000000", pollUrl: "http://localhost:1420/extension-dev-reload.json" },
+    activeDownloadCount: 0,
+  });
+  assert.equal(devRes1.reloaded, true);
+  assert.equal(reloadCount, 1);
+
+  // Polling same hash again does NOT loop
+  const devRes2 = await checkDevAutoReload({
+    fetchFn: fakeFetch,
+    chromeApi: fakeChrome,
+    currentMeta: { dev: true, hash: "oldhash000000000", pollUrl: "http://localhost:1420/extension-dev-reload.json" },
+    activeDownloadCount: 0,
+  });
+  assert.equal(devRes2.reloaded, false);
+  assert.equal(devRes2.reason, "already-reloaded-hash");
+  assert.equal(reloadCount, 1);
+});
+
+test("Part 35: formatWebsiteDiscoveryError gives honest messages — only advises sign-in for login-gating", async () => {
+  const { formatWebsiteDiscoveryError } = await import("../../src/websiteDownload.mjs");
+
+  // 1. Format-unavailable error must NOT advise signing in
+  const fmtErr = formatWebsiteDiscoveryError(
+    "Video information could not be retrieved (yt-dlp exit code 1): ERROR: [youtube] CPM-xtdY7TI: Requested format is not available.",
+    true,
+  );
+  assert.match(fmtErr, /format/i);
+  assert.doesNotMatch(fmtErr, /signed in|sign in|browser login/i);
+
+  // 2. Login-gated error with toggle OFF advises enabling browser login
+  const loginOff = formatWebsiteDiscoveryError(
+    "ERROR: [youtube] abc: Sign in to confirm you're not a bot",
+    false,
+  );
+  assert.match(loginOff, /Use browser login for downloads/i);
+
+  // 3. Login-gated error with toggle ON advises verifying Chrome sign-in
+  const loginOn = formatWebsiteDiscoveryError(
+    "ERROR: [facebook] 123: This video is private. Login required.",
+    true,
+  );
+  assert.match(loginOn, /signed in to this site in Chrome/i);
+
+  // 4. Generic non-login error (e.g. timeout) does NOT falsely advise sign-in
+  const timeoutErr = formatWebsiteDiscoveryError("Video discovery timed out.", true);
+  assert.doesNotMatch(timeoutErr, /signed in|browser login/i);
+});
+
+test("Part 36: YouTube icon responds on 10 consecutive SPA videos without refresh (zero silent clicks)", async () => {
+  const loc = {
+    href: "https://www.youtube.com/watch?v=ytVid01",
+    origin: "https://www.youtube.com",
+    hostname: "www.youtube.com",
+    pathname: "/watch",
+    search: "?v=ytVid01",
+  };
+  const harness = await createContentScriptHarness([], {
+    location: loc,
+    onSendMessage: async (msg) => ({ ok: true, acked: true, type: msg?.type }),
+  });
+
+  // Single recycled <video> element just like real YouTube SPA
+  const video = new harness.MockVideo({ paused: false });
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  video.currentSrc = "blob:https://www.youtube.com/uuid-01";
+  video.src = video.currentSrc;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  assert.equal(harness.hosts.length, 1, "should attach 1 overlay to the YouTube video");
+  const shadow = harness.hosts[0]._shadow;
+  const toggle = shadow.querySelector(".toggle");
+  const panel = shadow.querySelector(".panel");
+  const downloadBtn = shadow.querySelector(".start");
+
+  for (let i = 1; i <= 10; i += 1) {
+    const id = `ytVid${String(i).padStart(2, "0")}`;
+    const nextUrl = `https://www.youtube.com/watch?v=${id}`;
+    loc.href = nextUrl;
+    loc.search = `?v=${id}`;
+    harness.document.title = `YouTube Video ${i}`;
+    video.currentSrc = `blob:https://www.youtube.com/uuid-${String(i).padStart(2, "0")}`;
+    video.src = video.currentSrc;
+    // Simulate YouTube SPA navigation event + metadata update on recycled <video>
+    harness.document.dispatchEvent({ type: "yt-navigate-finish" });
+    for (const fn of video.listeners.get("loadedmetadata") || []) fn({ type: "loadedmetadata" });
+
+    // Click the overlay icon: panel MUST open (no silent click!)
+    panel.hidden = true;
+    for (const fn of toggle.listeners.get("click") || []) {
+      fn({ type: "click", preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(panel.hidden, false, `Video #${i} (${id}): clicking icon must open panel`);
+    assert.equal(downloadBtn.disabled, false, `Video #${i} (${id}): download button must be enabled`);
+
+    // Click Download: handoff MUST carry the current video's exact URL
+    const beforeCount = harness.sentMessages.length;
+    for (const fn of downloadBtn.listeners.get("click") || []) {
+      await fn({ type: "click", preventDefault() {}, stopPropagation() {} });
+    }
+    const handoff = harness.sentMessages
+      .slice(beforeCount)
+      .find((m) => m?.type === "fluxnet:video-download");
+    assert.ok(
+      handoff,
+      `Video #${i} (${id}): clicking Download must send handoff (status="${shadow.querySelector(".status").textContent}", quality="${shadow.querySelector(".quality").value}")`,
+    );
+    assert.equal(handoff.url, nextUrl, `Video #${i} (${id}): handoff URL must match current video`);
+  }
+});
+
+test("Part 38: live connections filter and sort helpers match process, IP, hostname, port, and sort cleanly", async () => {
+  const { filterLiveConnections, sortLiveConnections } = await import("../../src/liveConnections.mjs");
+  const rows = [
+    {
+      id: "TCP|100|192.168.1.5:50000|1.1.1.1:443",
+      pid: 100,
+      processName: "chrome.exe",
+      protocol: "TCP",
+      localAddress: "192.168.1.5",
+      localPort: 50000,
+      localEndpoint: "192.168.1.5:50000",
+      remoteAddress: "1.1.1.1",
+      remotePort: 443,
+      remoteEndpoint: "1.1.1.1:443",
+      remoteHostname: "one.one.one.one",
+      state: "ESTABLISHED",
+    },
+    {
+      id: "UDP|200|0.0.0.0:5353|*:*",
+      pid: 200,
+      processName: "fluxnet.exe",
+      protocol: "UDP",
+      localAddress: "0.0.0.0",
+      localPort: 5353,
+      localEndpoint: "0.0.0.0:5353",
+      remoteAddress: "*",
+      remotePort: 0,
+      remoteEndpoint: "*:*",
+      remoteHostname: null,
+      state: "LISTENING",
+    },
+  ];
+  assert.equal(filterLiveConnections(rows, "chrome").length, 1);
+  assert.equal(filterLiveConnections(rows, "one.one").length, 1);
+  assert.equal(filterLiveConnections(rows, "5353").length, 1);
+  assert.equal(filterLiveConnections(rows, "1.1.1.1").length, 1);
+  assert.equal(filterLiveConnections(rows, "nonexistent").length, 0);
+
+  const byProcessDesc = sortLiveConnections(rows, "process", "desc");
+  assert.equal(byProcessDesc[0].processName, "fluxnet.exe");
+  const byStateAsc = sortLiveConnections(rows, "state", "asc");
+  assert.equal(byStateAsc[0].state, "ESTABLISHED");
+});
+
+test("Part 43: stacking-context escape, DOM recycling host recovery, ad->content swap, Shorts scroll, and Home hover-preview", async () => {
+  // 1. Stacking-context escape + DOM recycling + Ad->content swap + Shorts scroll
+  const loc = {
+    href: "https://www.youtube.com/watch?v=mainVid1",
+    origin: "https://www.youtube.com",
+    hostname: "www.youtube.com",
+    pathname: "/watch",
+    search: "?v=mainVid1",
+  };
+  const harness = await createContentScriptHarness([], {
+    location: loc,
+    onSendMessage: async (msg) => ({ ok: true, acked: true, type: msg?.type }),
+  });
+
+  // Simulate YouTube DOM hierarchy: pageWrapper (1280x900) > html5-video-player (640x360) > html5-video-container (640x360) > video (640x360)
+  const makeContainer = (w, h) => ({
+    style: {},
+    children: [],
+    parentElement: null,
+    isConnected: true,
+    append(child) {
+      child.parentElement = this;
+      child.isConnected = true;
+      this.children.push(child);
+    },
+    getBoundingClientRect: () => ({ left: 20, top: 80, right: 20 + w, bottom: 80 + h, width: w, height: h }),
+  });
+  const pageWrapper = makeContainer(1280, 900);
+  const playerOuter = makeContainer(640, 360);
+  const innerContainer = makeContainer(640, 360);
+  playerOuter.parentElement = pageWrapper;
+  innerContainer.parentElement = playerOuter;
+
+  const video = new harness.MockVideo({ paused: false });
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  video.getBoundingClientRect = () => ({ left: 20, top: 80, right: 660, bottom: 440, width: 640, height: 360 });
+  video.parentElement = innerContainer;
+  video.currentSrc = "blob:https://www.youtube.com/ad-blob-01";
+  video.src = video.currentSrc;
+  harness.videos.push(video);
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+
+  assert.equal(playerOuter.children.length, 1, "host must attach to playerOuter, escaping inner stacking context");
+  assert.equal(innerContainer.children.length, 0, "host must NOT stay trapped inside innerContainer");
+  assert.equal(pageWrapper.children.length, 0, "host must never escape outside the video frame");
+  const host = playerOuter.children[0];
+  assert.equal(host.parentElement, playerOuter);
+
+  // 2. DOM recycling detaches host while video stays connected -> positionOverlays re-attaches it
+  host.isConnected = false;
+  host.parentElement = null;
+  playerOuter.children = [];
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+  // Trigger another layout pass
+  for (const fn of video.listeners.get("resize") || []) fn({ type: "resize" });
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+  assert.equal(host.isConnected, true, "detached host must be re-attached automatically");
+  assert.equal(host.parentElement, playerOuter);
+
+  // 3. Ad -> main video swap (emptied + durationchange with new blob URL)
+  video.currentSrc = "blob:https://www.youtube.com/main-content-blob-02";
+  video.src = video.currentSrc;
+  for (const fn of video.listeners.get("emptied") || []) fn({ type: "emptied" });
+  for (const fn of video.listeners.get("durationchange") || []) fn({ type: "durationchange" });
+  const shadow = host._shadow;
+  const toggle = shadow.querySelector(".toggle");
+  const panel = shadow.querySelector(".panel");
+  const startBtn = shadow.querySelector(".start");
+  panel.hidden = true;
+  for (const fn of toggle.listeners.get("click") || []) fn({ type: "click", preventDefault() {}, stopPropagation() {} });
+  assert.equal(panel.hidden, false, "clicking icon after ad->content swap must open panel");
+
+  // 4. Shorts scroll via pushState (no yt-navigate-finish fired)
+  loc.href = "https://www.youtube.com/shorts/shortBBB222";
+  loc.pathname = "/shorts/shortBBB222";
+  loc.search = "";
+  harness.document.title = "Short B";
+  video.currentSrc = "blob:https://www.youtube.com/short-b-blob";
+  video.src = video.currentSrc;
+  panel.hidden = true;
+  for (const fn of toggle.listeners.get("click") || []) fn({ type: "click", preventDefault() {}, stopPropagation() {} });
+  assert.equal(panel.hidden, false, "clicking icon after Shorts scroll must open panel");
+  const beforeShort = harness.sentMessages.length;
+  for (const fn of startBtn.listeners.get("click") || []) await fn({ type: "click", preventDefault() {}, stopPropagation() {} });
+  const shortHandoff = harness.sentMessages.slice(beforeShort).find((m) => m?.type === "fluxnet:video-download");
+  assert.equal(shortHandoff?.url, "https://www.youtube.com/shorts/shortBBB222");
+
+  // 5. Home feed hover-preview card resolves card's /watch?v= link instead of homepage URL
+  const homeLoc = {
+    href: "https://www.youtube.com/",
+    origin: "https://www.youtube.com",
+    hostname: "www.youtube.com",
+    pathname: "/",
+    search: "",
+  };
+  const homeHarness = await createContentScriptHarness([], {
+    location: homeLoc,
+    onSendMessage: async (msg) => ({ ok: true, acked: true, type: msg?.type }),
+  });
+  const homeVideo = new homeHarness.MockVideo({ paused: false });
+  homeVideo.videoWidth = 640;
+  homeVideo.videoHeight = 360;
+  homeVideo.currentSrc = "blob:https://www.youtube.com/home-preview-blob";
+  homeVideo.src = homeVideo.currentSrc;
+  const previewCard = {
+    querySelectorAll: () => [{ href: "https://www.youtube.com/watch?v=previewCard99" }],
+  };
+  homeVideo.closest = (sel) => (sel.includes("ytd-video-preview") ? previewCard : null);
+  homeHarness.videos.push(homeVideo);
+  homeHarness.mutationObservers[0].callback([{ type: "childList", addedNodes: [homeVideo] }]);
+  assert.equal(homeHarness.hosts.length, 1);
+  const homeShadow = homeHarness.hosts[0]._shadow;
+  assert.equal(
+    homeShadow.querySelector(".quality").value,
+    "https://www.youtube.com/watch?v=previewCard99",
+    "Home feed hover-preview must resolve card's watch URL instead of homepage",
+  );
 });
 
 

@@ -461,6 +461,29 @@ pub fn get_app_settings(
     settings.get()
 }
 
+/// Returns the user's existing OS Downloads directory (absolute path) so the
+/// File Info dialog always opens with a valid absolute save path even before
+/// the user configures a custom default directory or clicks Browse.
+#[tauri::command]
+pub fn get_system_download_directory(app: tauri::AppHandle) -> Option<String> {
+    if let Ok(dir) = app.path().download_dir() {
+        if dir.is_dir() {
+            return Some(dir.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let home = std::path::PathBuf::from(profile);
+        let candidate = home.join("Downloads");
+        if candidate.is_dir() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+        if home.is_dir() {
+            return Some(home.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub fn validate_app_settings(value: AppSettings) -> Result<(), String> {
     validate_app_settings_value(&value)

@@ -182,7 +182,7 @@ const candidateRegistrations = new Map();
 const registrationFailures = new Map();
 const downloadGestureTracker = globalThis.FluxNetDownloadGesture.createDownloadGestureTracker();
 let currentPageKey = typeof location.href === "string"
-  ? `${location.origin || ""}${location.pathname || ""}`
+  ? `${location.origin || ""}${location.pathname || ""}${location.search || ""}`
   : "";
 
 function getVideoId(video) {
@@ -194,8 +194,54 @@ function getVideoId(video) {
 
 function getCurrentPageKey() {
   return typeof location.href === "string"
-    ? `${location.origin || ""}${location.pathname || ""}`
+    ? `${location.origin || ""}${location.pathname || ""}${location.search || ""}`
     : "";
+}
+
+function refreshWebsiteVideoOverlay(overlay, { closeIfUrlChanged = true } = {}) {
+  if (!overlay?.websiteVideo || !overlay.video?.isConnected) return false;
+  const context = extractVideoContext(overlay.video);
+  const liveUrl = context.pageUrl && /^https?:\/\//i.test(context.pageUrl) ? context.pageUrl : overlay.url;
+  const liveSrc = overlay.video.currentSrc || overlay.video.src || "";
+  const urlChanged = Boolean(liveUrl && liveUrl !== overlay.url);
+  const srcChanged = liveSrc !== overlay.boundBlobSrc || Boolean(overlay.sourceReset);
+  const liveWidth = overlay.video.videoWidth || null;
+  const liveHeight = overlay.video.videoHeight || null;
+  const dimsChanged = Boolean(liveHeight && liveHeight !== overlay.height);
+  if (!urlChanged && !srcChanged && !dimsChanged) return false;
+
+  if (urlChanged && closeIfUrlChanged && activeOpenOverlay === overlay) {
+    closeOverlayPanel(overlay);
+  }
+  if (urlChanged) {
+    overlay.url = liveUrl;
+    overlay.width = liveWidth;
+    overlay.height = liveHeight;
+    overlay.downloadStarted = false;
+    overlay.message = "Video detected. Choose a quality and click Download.";
+    overlay.availableSources = [{
+      url: liveUrl,
+      sourceId: `website-video:${liveUrl}`,
+      mediaType: "website-video",
+      width: liveWidth,
+      height: liveHeight,
+      registered: true,
+    }];
+  } else {
+    if (liveWidth) overlay.width = liveWidth;
+    if (liveHeight) overlay.height = liveHeight;
+    for (const src of overlay.availableSources || []) {
+      if (src.mediaType === "website-video") {
+        src.width = overlay.width;
+        src.height = overlay.height;
+      }
+    }
+  }
+  overlay.boundBlobSrc = liveSrc;
+  overlay.sourceReset = false;
+  if (overlay.download) overlay.download.disabled = false;
+  updateSelector(overlay);
+  return true;
 }
 
 function syncPageNavigationState() {
@@ -207,6 +253,13 @@ function syncPageNavigationState() {
   for (const [url, resource] of confirmedVideoResources.entries()) {
     if (!resource.attachedVideo || !resource.attachedVideo.isConnected) {
       confirmedVideoResources.delete(url);
+    }
+  }
+  // Part 36: Refresh recycled website-video overlays (e.g. YouTube SPA watch?v=A -> watch?v=B)
+  // so the overlay immediately points to the new video and never goes silent.
+  for (const overlay of overlays.values()) {
+    if (overlay.websiteVideo) {
+      refreshWebsiteVideoOverlay(overlay, { closeIfUrlChanged: true });
     }
   }
 }
@@ -298,6 +351,31 @@ function extractVideoContext(video) {
         }
       }
     }
+    // Generic video-card permalink extraction for inline/hover previews on listing pages
+    // (e.g. YouTube Home feed, Search results, Channel grid, Shorts cards)
+    if ((currentHost === "youtube.com" || currentHost.endsWith(".youtube.com"))
+      && typeof video?.closest === "function") {
+      const locPath = String(location?.pathname || "").toLowerCase();
+      const onWatchOrShort = locPath === "/watch" || locPath.startsWith("/shorts/");
+      if (!onWatchOrShort) {
+        const card = video.closest(
+          "ytd-video-preview, ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-reel-video-renderer, article",
+        );
+        if (card && typeof card.querySelectorAll === "function") {
+          for (const link of card.querySelectorAll('a[href*="/watch?v="], a[href*="/shorts/"]')) {
+            try {
+              const parsed = new URL(link.href || link.getAttribute?.("href") || "", pageUrl || undefined);
+              if (["http:", "https:"].includes(parsed.protocol)) {
+                pageUrl = parsed.href;
+                break;
+              }
+            } catch {
+              // ignore malformed href
+            }
+          }
+        }
+      }
+    }
   } catch {
     // ignore DOM traversal errors
   }
@@ -344,8 +422,14 @@ function playerCandidates() {
   for (const [video, overlay] of overlays.entries()) {
     const liveSrc = video.currentSrc || video.src || "";
     if (video.isConnected && overlay.boundBlobSrc && liveSrc && overlay.boundBlobSrc !== liveSrc) {
+      if (overlay.websiteVideo) {
+        // Website-video overlays (e.g. YouTube ad->content swap or SPA video change)
+        // rebind in place instead of destroying the overlay host.
+        refreshWebsiteVideoOverlay(overlay, { closeIfUrlChanged: true });
+        continue;
+      }
       // Instagram recycled this <video> element for a different blob stream.
-      overlay.host.remove();
+      overlay.host.remove?.();
       overlays.delete(video);
       for (const [url, resource] of confirmedVideoResources.entries()) {
         if (resource.attachedVideo === video) confirmedVideoResources.delete(url);
@@ -849,24 +933,195 @@ function resolveOverlayContainer(video) {
   if (!parent || parent === document.body || parent === document.documentElement) {
     return null;
   }
+  // Part 43: Walk up past inner low-z-index stacking-context wrappers (e.g. .html5-video-container
+  // with z-index:10) to the video's own player wrapper (e.g. .html5-video-player) while staying
+  // strictly bounded to the video's frame so sibling player overlays never swallow clicks.
+  let best = parent;
+  const videoRect = typeof video.getBoundingClientRect === "function"
+    ? video.getBoundingClientRect()
+    : null;
+  if (videoRect && videoRect.width >= 80 && videoRect.height >= 50) {
+    let cur = parent.parentElement;
+    for (let depth = 0; depth < 4 && cur && cur !== document.body && cur !== document.documentElement; depth += 1) {
+      if (typeof cur.getBoundingClientRect === "function") {
+        const cr = cur.getBoundingClientRect();
+        const fitsVideoFrame = cr.width >= videoRect.width - 8
+          && cr.height >= videoRect.height - 8
+          && cr.width <= videoRect.width * 1.15 + 24
+          && cr.height <= videoRect.height * 1.2 + 48;
+        if (fitsVideoFrame) {
+          best = cur;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+      cur = cur.parentElement;
+    }
+  }
   if (typeof getComputedStyle === "function") {
     try {
-      const pos = getComputedStyle(parent).position;
+      const pos = getComputedStyle(best).position;
       if (!pos || pos === "static") {
-        parent.style.position = "relative";
+        best.style.position = "relative";
       }
     } catch {
       // ignore computed style errors
     }
-  } else if (parent.style && !parent.style.position) {
-    parent.style.position = "relative";
+  } else if (best.style && !best.style.position) {
+    best.style.position = "relative";
   }
-  return parent;
+  return best;
 }
 
 const OVERLAY_CONTROL_GAP = 6;
 const OVERLAY_COLLISION_MARGIN = 2;
-const PLAYER_CONTROL_SELECTOR = 'button, [role="button"], [role="menuitem"], a[role="button"], .ytp-button';
+const OVERLAY_Z_INDEX = 2147483640;
+const OVERLAY_LAYOUT_CHANGE_PX = 24;
+const PLAYER_CONTROL_SELECTOR = [
+  "button",
+  '[role="button"]',
+  '[role="menuitem"]',
+  'a[role="button"]',
+  ".ytp-button",
+  '[tabindex="0"]',
+  '[aria-label*="More" i]',
+  '[aria-label*="Option" i]',
+  '[aria-label*="Menu" i]',
+  '[aria-label*="Search" i]',
+  '[aria-label*="Back" i]',
+  '[aria-label*="Close" i]',
+  '[aria-label*="Mute" i]',
+  '[aria-label*="Unmute" i]',
+  '[aria-label*="Audio" i]',
+  '[aria-label*="Setting" i]',
+  "svg",
+].join(", ");
+
+let lastPointerPos = null;
+const playerChromeObservers = new Map();
+let activeOpenOverlay = null;
+
+function onPopupOutsidePointerDown(event) {
+  if (instanceDisposed || !activeOpenOverlay) return;
+  const path = typeof event?.composedPath === "function" ? event.composedPath() : [];
+  if (path.includes(activeOpenOverlay.host)) return;
+  closeOverlayPanel(activeOpenOverlay);
+}
+
+function onPopupEscapeKey(event) {
+  if (instanceDisposed || !activeOpenOverlay) return;
+  if (event?.key === "Escape") {
+    closeOverlayPanel(activeOpenOverlay);
+  }
+}
+
+function closeOverlayPanel(overlay) {
+  if (!overlay) return;
+  if (overlay.panel) overlay.panel.hidden = true;
+  overlay.pointerOverIcon = false;
+  if (activeOpenOverlay === overlay) {
+    activeOpenOverlay = null;
+    try { document.removeEventListener("pointerdown", onPopupOutsidePointerDown, true); } catch { /* ignore */ }
+    try { document.removeEventListener("keydown", onPopupEscapeKey, true); } catch { /* ignore */ }
+  }
+}
+
+function triggerPreDiscoveryForOverlay(overlay) {
+  if (instanceDisposed || !overlay) return;
+  const selected = overlay.availableSources?.find((item) => item.url === overlay.quality?.value)
+    || overlay.availableSources?.[0];
+  const candidateUrl = selected?.mediaType === "website-video"
+    ? selected.url
+    : (overlay.websiteVideo ? overlay.url : null);
+  if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) return;
+  try {
+    void chrome.runtime.sendMessage({
+      type: "fluxnet:pre-discover",
+      url: candidateUrl,
+      pageTitle: document.title || "",
+    }).catch((error) => {
+      if (isExtensionContextInvalidated(error)) teardownInstance();
+    });
+  } catch (error) {
+    if (isExtensionContextInvalidated(error)) teardownInstance();
+  }
+}
+
+const PANEL_VIEWPORT_MARGIN = 8;
+const PANEL_ICON_GAP = 6;
+const PANEL_DEFAULT_WIDTH = 230;
+const PANEL_DEFAULT_HEIGHT = 210;
+
+function computePanelViewportPosition(
+  iconRect,
+  panelSize = {},
+  viewport = {},
+  margin = PANEL_VIEWPORT_MARGIN,
+  gap = PANEL_ICON_GAP,
+) {
+  const vw = Number.isFinite(viewport.width) && viewport.width > 0
+    ? viewport.width
+    : (typeof innerWidth === "number" && innerWidth > 0 ? innerWidth : 1280);
+  const vh = Number.isFinite(viewport.height) && viewport.height > 0
+    ? viewport.height
+    : (typeof innerHeight === "number" && innerHeight > 0 ? innerHeight : 800);
+  const pw = Number.isFinite(panelSize.width) && panelSize.width > 0 ? panelSize.width : PANEL_DEFAULT_WIDTH;
+  const ph = Number.isFinite(panelSize.height) && panelSize.height > 0 ? panelSize.height : PANEL_DEFAULT_HEIGHT;
+
+  // Horizontal: default right-aligned to icon; flip right if near left edge, flip left if near right edge
+  let left = iconRect.right - pw;
+  if (left < margin) {
+    left = iconRect.left;
+  }
+  if (left + pw > vw - margin) {
+    left = iconRect.right - pw;
+  }
+  left = Math.max(margin, Math.min(vw - pw - margin, left));
+
+  // Vertical: default below icon; flip upward if near bottom edge
+  let top = iconRect.bottom + gap;
+  if (top + ph > vh - margin) {
+    top = iconRect.top - ph - gap;
+  }
+  top = Math.max(margin, Math.min(vh - ph - margin, top));
+
+  return { left: Math.round(left), top: Math.round(top) };
+}
+
+function positionOpenPanel(overlay) {
+  if (!overlay?.panel || overlay.panel.hidden) return;
+  const anchor = overlay.toggle || overlay.host;
+  if (!anchor || typeof anchor.getBoundingClientRect !== "function") return;
+  const iconRect = anchor.getBoundingClientRect();
+  const panelRect = typeof overlay.panel.getBoundingClientRect === "function"
+    ? overlay.panel.getBoundingClientRect()
+    : { width: PANEL_DEFAULT_WIDTH, height: PANEL_DEFAULT_HEIGHT };
+  const pos = computePanelViewportPosition(
+    iconRect,
+    { width: panelRect.width || PANEL_DEFAULT_WIDTH, height: panelRect.height || PANEL_DEFAULT_HEIGHT },
+    { width: innerWidth, height: innerHeight },
+  );
+  overlay.panel.style.left = `${pos.left}px`;
+  overlay.panel.style.top = `${pos.top}px`;
+}
+
+function openOverlayPanel(overlay) {
+  if (instanceDisposed || !overlay || !overlay.panel) return;
+  if (activeOpenOverlay && activeOpenOverlay !== overlay) {
+    closeOverlayPanel(activeOpenOverlay);
+  }
+  overlay.panel.hidden = false;
+  positionOpenPanel(overlay);
+  if (activeOpenOverlay !== overlay) {
+    activeOpenOverlay = overlay;
+    try { document.addEventListener("pointerdown", onPopupOutsidePointerDown, true); } catch { /* ignore */ }
+    try { document.addEventListener("keydown", onPopupEscapeKey, true); } catch { /* ignore */ }
+  }
+  retrySelectedSourceRegistration(overlay);
+  triggerPreDiscoveryForOverlay(overlay);
+}
 
 function rectsOverlap(ax, ay, aSize, b, margin = OVERLAY_COLLISION_MARGIN) {
   return (
@@ -874,6 +1129,16 @@ function rectsOverlap(ax, ay, aSize, b, margin = OVERLAY_COLLISION_MARGIN) {
     && ax + aSize > b.left - margin
     && ay < b.bottom + margin
     && ay + aSize > b.top - margin
+  );
+}
+
+function isPointerInsideRect(rect, pointer = lastPointerPos) {
+  if (!pointer || !rect) return false;
+  return (
+    pointer.x >= rect.left
+    && pointer.x <= rect.right
+    && pointer.y >= rect.top
+    && pointer.y <= rect.bottom
   );
 }
 
@@ -886,14 +1151,14 @@ function computeOverlayViewportPosition(videoRect, controlRects, size = OVERLAY_
   const controls = Array.isArray(controlRects) ? controlRects : [];
   const blockingAt = (x, y) => controls.filter((c) => rectsOverlap(x, y, size, c));
 
-  // 1. Prefer top-right corner if clear
+  // 1. Prefer top-right corner if completely clear of all controls
   if (blockingAt(maxX, minY).length === 0) {
     return { left: maxX, top: minY };
   }
 
-  // 2. Shift left along top edge beside the blocking top-right controls
+  // 2. Shift left along top edge beside the blocking top-right controls (never landing on top-left controls)
   let x = maxX;
-  for (let steps = 0; steps < 12; steps += 1) {
+  for (let steps = 0; steps < 16; steps += 1) {
     const hits = blockingAt(x, minY);
     if (hits.length === 0) {
       return { left: x, top: minY };
@@ -903,14 +1168,14 @@ function computeOverlayViewportPosition(videoRect, controlRects, size = OVERLAY_
     if (x < minX) break;
   }
 
-  // 3. Try top-left corner
+  // 3. Try top-left corner ONLY if clear of top-left controls (e.g. Search / Back)
   if (blockingAt(minX, minY).length === 0) {
     return { left: minX, top: minY };
   }
 
-  // 4. Shift right from top-left to find a free gap along the top edge
+  // 4. Shift right from top-left to find a genuinely free gap along the top edge
   x = minX;
-  for (let steps = 0; steps < 12; steps += 1) {
+  for (let steps = 0; steps < 16; steps += 1) {
     const hits = blockingAt(x, minY);
     if (hits.length === 0) {
       return { left: x, top: minY };
@@ -920,12 +1185,20 @@ function computeOverlayViewportPosition(videoRect, controlRects, size = OVERLAY_
     if (x > maxX) break;
   }
 
-  // 5. Entire top edge is crowded — drop just below the top controls on the right or left
+  // 5. Entire top edge is occupied (e.g. controls on both top-left and top-right in a narrow Reel) —
+  // drop just below the top-strip controls and pick the first non-overlapping spot (right, shifted-left, or left).
   const topControls = controls.filter((c) => c.top < minY + size + gap);
   if (topControls.length > 0) {
     const belowY = Math.min(maxY, Math.max(...topControls.map((c) => c.bottom)) + gap);
     if (blockingAt(maxX, belowY).length === 0) {
       return { left: maxX, top: belowY };
+    }
+    let bx = maxX;
+    for (let steps = 0; steps < 12; steps += 1) {
+      const hits = blockingAt(bx, belowY);
+      if (hits.length === 0) return { left: bx, top: belowY };
+      bx = Math.min(...hits.map((c) => c.left)) - size - gap;
+      if (bx < minX) break;
     }
     if (blockingAt(minX, belowY).length === 0) {
       return { left: minX, top: belowY };
@@ -936,15 +1209,68 @@ function computeOverlayViewportPosition(videoRect, controlRects, size = OVERLAY_
   return { left: maxX, top: minY };
 }
 
+function resolveStableOverlayPosition(overlay, videoRect, controlRects, options = {}) {
+  const size = options.size ?? OVERLAY_BUTTON_SIZE;
+  const pad = options.pad ?? OVERLAY_EDGE_PADDING;
+  const gap = options.gap ?? OVERLAY_CONTROL_GAP;
+
+  const controls = Array.isArray(controlRects) ? controlRects : [];
+  const minRelX = pad;
+  const maxRelX = Math.max(minRelX, videoRect.width - size - pad);
+  const minRelY = pad;
+  const maxRelY = Math.max(minRelY, videoRect.height - size - pad);
+
+  const layoutChanged = Boolean(
+    overlay?.lastVideoSize
+    && (Math.abs(overlay.lastVideoSize.width - videoRect.width) > OVERLAY_LAYOUT_CHANGE_PX
+      || Math.abs(overlay.lastVideoSize.height - videoRect.height) > OVERLAY_LAYOUT_CHANGE_PX),
+  );
+
+  if (overlay && overlay.placedRel) {
+    const curRelX = Math.min(maxRelX, Math.max(minRelX, overlay.placedRel.left));
+    const curRelY = Math.min(maxRelY, Math.max(minRelY, overlay.placedRel.top));
+    const curAbsX = videoRect.left + curRelX;
+    const curAbsY = videoRect.top + curRelY;
+
+    // Never move while the pointer is resting on the icon itself or while its popup is open.
+    const iconRect = { left: curAbsX, top: curAbsY, right: curAbsX + size, bottom: curAbsY + size };
+    const pointerOnIcon = options.pointerOnIcon ?? Boolean(overlay.pointerOverIcon || isPointerInsideRect(iconRect));
+    const popupOpen = options.popupOpen ?? Boolean(overlay.panel && overlay.panel.hidden === false);
+    if ((pointerOnIcon || popupOpen) && !layoutChanged) {
+      return { left: curAbsX, top: curAbsY };
+    }
+
+    // Sticky placement: once settled in a free spot, NEVER move back just because controls hid
+    // or the preferred corner became clear. Only move if a visible control actually overlaps the
+    // current spot or the video layout itself resized.
+    const curBlocked = controls.some((c) => rectsOverlap(curAbsX, curAbsY, size, c));
+    if (!curBlocked && !layoutChanged) {
+      return { left: curAbsX, top: curAbsY };
+    }
+  }
+
+  const next = computeOverlayViewportPosition(videoRect, controls, size, pad, gap);
+  if (overlay) {
+    overlay.placedRel = {
+      left: Math.min(maxRelX, Math.max(minRelX, next.left - videoRect.left)),
+      top: Math.min(maxRelY, Math.max(minRelY, next.top - videoRect.top)),
+    };
+    overlay.lastVideoSize = { width: videoRect.width, height: videoRect.height };
+  }
+  return next;
+}
+
 function findPlayerChromeRoot(video, videoRect) {
   let root = video.parentElement;
   let best = root;
-  for (let depth = 0; depth < 5 && root && root !== document.body && root !== document.documentElement; depth += 1) {
+  const maxW = Math.max(videoRect.width * 1.6 + 80, videoRect.width + 160);
+  const maxH = Math.max(videoRect.height * 1.6 + 80, videoRect.height + 160);
+  for (let depth = 0; depth < 9 && root && root !== document.body && root !== document.documentElement; depth += 1) {
     if (typeof root.getBoundingClientRect === "function") {
       const r = root.getBoundingClientRect();
-      if (r.width <= videoRect.width * 1.35 + 40 && r.height <= videoRect.height * 1.35 + 40) {
+      if (r.width > 0 && r.height > 0 && r.width <= maxW && r.height <= maxH) {
         best = root;
-      } else {
+      } else if (r.width > maxW * 1.5 || r.height > maxH * 1.5) {
         break;
       }
     }
@@ -955,15 +1281,19 @@ function findPlayerChromeRoot(video, videoRect) {
 
 function isControlElementVisible(el) {
   if (!el || !el.isConnected || el.hidden) return false;
+  if (typeof el.getAttribute === "function" && el.getAttribute("aria-hidden") === "true") {
+    // Allow svg icons inside visible buttons, skip explicitly aria-hidden standalone nodes unless inside a button
+    if (!el.closest?.('button, [role="button"], [role="menuitem"], [aria-label]')) return false;
+  }
   if (typeof getComputedStyle === "function") {
     try {
       const style = getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden") return false;
       const opacity = parseFloat(style.opacity);
       if (Number.isFinite(opacity) && opacity <= 0.05) return false;
-      // Check immediate parent container opacity too (YouTube hides .ytp-chrome-top via opacity: 0 on autohide)
+      // Check ancestor containers (Facebook Reels & YouTube fade entire chrome wrappers via opacity: 0)
       let p = el.parentElement;
-      for (let d = 0; d < 3 && p && p !== document.body; d += 1) {
+      for (let d = 0; d < 5 && p && p !== document.body; d += 1) {
         const ps = getComputedStyle(p);
         if (ps.display === "none" || ps.visibility === "hidden") return false;
         const po = parseFloat(ps.opacity);
@@ -977,46 +1307,158 @@ function isControlElementVisible(el) {
   return true;
 }
 
+function isLikelyControlElement(el, style) {
+  if (!el) return false;
+  if (el.matches?.('button, [role="button"], [role="menuitem"], a[role="button"], .ytp-button, [tabindex="0"]')) {
+    return true;
+  }
+  const label = typeof el.getAttribute === "function" ? (el.getAttribute("aria-label") || "") : "";
+  if (/(more|option|menu|search|back|close|mute|unmute|audio|setting)/i.test(label)) {
+    return true;
+  }
+  if (style && style.cursor === "pointer") {
+    return true;
+  }
+  if (el.tagName === "SVG" || el.tagName === "svg") {
+    const parent = el.parentElement;
+    if (parent && (parent.matches?.('[role="button"], button, a, [tabindex]') || (typeof getComputedStyle === "function" && getComputedStyle(parent)?.cursor === "pointer"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function collectTopPlayerControls(video, videoRect) {
   const playerRoot = findPlayerChromeRoot(video, videoRect);
-  if (!playerRoot || typeof playerRoot.querySelectorAll !== "function") return [];
-  const topBandBottom = videoRect.top + Math.min(96, videoRect.height * 0.45);
+  if (!playerRoot) return [];
+  const topBandBottom = videoRect.top + Math.min(112, videoRect.height * 0.45);
   const controls = [];
-  let nodes;
-  try {
-    nodes = playerRoot.querySelectorAll(PLAYER_CONTROL_SELECTOR);
-  } catch {
-    return [];
+  const seen = new Set();
+
+  const scanRoot = (rootNode) => {
+    if (!rootNode || typeof rootNode.querySelectorAll !== "function") return;
+    let nodes;
+    try {
+      nodes = rootNode.querySelectorAll(PLAYER_CONTROL_SELECTOR);
+    } catch {
+      return;
+    }
+    for (const el of nodes) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (el === video || el.closest?.('[data-fluxnet-video-overlay="true"]')) continue;
+      if (!isControlElementVisible(el)) continue;
+      if (typeof el.getBoundingClientRect !== "function") continue;
+      const r = el.getBoundingClientRect();
+      // Ignore collapsed nodes and huge full-player click-to-play overlays
+      if (r.width < 8 || r.height < 8) continue;
+      if (r.width > videoRect.width * 0.65 || r.height > videoRect.height * 0.45) continue;
+      // Must intersect the video's horizontal span and upper control band (covers BOTH top-left and top-right)
+      if (r.right <= videoRect.left || r.left >= videoRect.right) continue;
+      if (r.bottom <= videoRect.top || r.top >= topBandBottom) continue;
+      let style = null;
+      if (typeof getComputedStyle === "function") {
+        try { style = getComputedStyle(el); } catch { /* ignore */ }
+      }
+      if (!isLikelyControlElement(el, style)) continue;
+      controls.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+    }
+    // Also check direct/shallow absolutely-positioned clickable elements in the top strip
+    try {
+      const divCandidates = rootNode.querySelectorAll("div, span, a");
+      const maxCheck = Math.min(divCandidates.length, 120);
+      for (let i = 0; i < maxCheck; i += 1) {
+        const el = divCandidates[i];
+        if (seen.has(el) || el === video || el.closest?.('[data-fluxnet-video-overlay="true"]')) continue;
+        if (typeof el.getBoundingClientRect !== "function") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 14 || r.height < 14 || r.width > 96 || r.height > 72) continue;
+        if (r.right <= videoRect.left || r.left >= videoRect.right) continue;
+        if (r.bottom <= videoRect.top || r.top >= topBandBottom) continue;
+        if (!isControlElementVisible(el)) continue;
+        let style = null;
+        if (typeof getComputedStyle === "function") {
+          try { style = getComputedStyle(el); } catch { /* ignore */ }
+        }
+        if (style && (style.cursor === "pointer" || style.position === "absolute" || style.position === "fixed") && isLikelyControlElement(el, style)) {
+          seen.add(el);
+          controls.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+        }
+      }
+    } catch {
+      // ignore in minimal mock DOM
+    }
+  };
+
+  scanRoot(playerRoot);
+  // Also scan sibling overlay layers of playerRoot that overlap the video frame (e.g. Facebook Reels tile chrome)
+  const grandParent = playerRoot.parentElement;
+  if (grandParent && grandParent !== document.body && grandParent !== document.documentElement && grandParent.children) {
+    for (const sibling of grandParent.children) {
+      if (sibling === playerRoot || sibling.matches?.('[data-fluxnet-video-overlay="true"]')) continue;
+      if (typeof sibling.getBoundingClientRect === "function") {
+        const sr = sibling.getBoundingClientRect();
+        if (sr.width <= 0 || sr.height <= 0) continue;
+        if (sr.right <= videoRect.left || sr.left >= videoRect.right || sr.bottom <= videoRect.top || sr.top >= topBandBottom) continue;
+      }
+      scanRoot(sibling);
+    }
   }
-  for (const el of nodes) {
-    if (el === video || el.closest?.('[data-fluxnet-video-overlay="true"]')) continue;
-    if (!isControlElementVisible(el)) continue;
-    if (typeof el.getBoundingClientRect !== "function") continue;
-    const r = el.getBoundingClientRect();
-    // Ignore invisible/collapsed nodes and huge full-player click-to-play overlays
-    if (r.width < 8 || r.height < 8) continue;
-    if (r.width > videoRect.width * 0.65 || r.height > videoRect.height * 0.5) continue;
-    // Must overlap the video's horizontal span and upper control band
-    if (r.right <= videoRect.left || r.left >= videoRect.right) continue;
-    if (r.bottom <= videoRect.top || r.top >= topBandBottom) continue;
-    controls.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
-  }
+
   return controls;
 }
 
+function ensurePlayerChromeObserver(video, videoRect) {
+  if (instanceDisposed || typeof MutationObserver !== "function") return;
+  const root = findPlayerChromeRoot(video, videoRect);
+  const observeTarget = (root?.parentElement && root.parentElement !== document.body && root.parentElement !== document.documentElement)
+    ? root.parentElement
+    : root;
+  if (!observeTarget || playerChromeObservers.has(observeTarget)) return;
+  let debounceTimer = null;
+  const observer = new MutationObserver(() => {
+    if (instanceDisposed) return;
+    if (debounceTimer !== null && typeof clearTimeout === "function") clearTimeout(debounceTimer);
+    if (typeof setTimeout === "function") {
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        schedulePositionOverlays();
+      }, 60);
+    } else {
+      schedulePositionOverlays();
+    }
+  });
+  try {
+    observer.observe(observeTarget, {
+      attributes: true,
+      attributeFilter: ["class", "style", "hidden", "aria-hidden"],
+      childList: true,
+      subtree: true,
+    });
+    playerChromeObservers.set(observeTarget, { observer, clearTimer: () => { if (debounceTimer !== null && typeof clearTimeout === "function") clearTimeout(debounceTimer); } });
+  } catch {
+    // ignore in minimal mock DOM
+  }
+}
+
 if (typeof globalThis !== "undefined") {
-  globalThis.FluxNetOverlayPlacement = { computeOverlayViewportPosition };
+  globalThis.FluxNetOverlayPlacement = {
+    computeOverlayViewportPosition,
+    resolveStableOverlayPosition,
+    collectTopPlayerControls,
+    computePanelViewportPosition,
+  };
 }
 
 function attachOverlayHost(video, host) {
   const container = resolveOverlayContainer(video);
   if (container) {
-    host.style.cssText = "position:absolute;z-index:20;pointer-events:none;width:28px;height:28px";
+    host.style.cssText = `position:absolute;z-index:${OVERLAY_Z_INDEX};pointer-events:none;width:28px;height:28px`;
     container.append(host);
     return container;
   }
   // Fallback only for headless/mock environments where <video> has no parent container
-  host.style.cssText = "position:absolute;z-index:20;pointer-events:none;width:28px;height:28px";
+  host.style.cssText = `position:absolute;z-index:${OVERLAY_Z_INDEX};pointer-events:none;width:28px;height:28px`;
   document.documentElement.append(host);
   return null;
 }
@@ -1044,6 +1486,7 @@ function positionOverlays() {
     })).filter(({ rect }) => rect.width > 0 && rect.height > 0),
   }));
   /* DEV_DIAGNOSTICS_END */
+  syncPageNavigationState();
   for (const video of trackedVideos) {
     if (!video.isConnected) {
       trackedVideos.delete(video);
@@ -1060,7 +1503,11 @@ function positionOverlays() {
       overlays.delete(video);
       continue;
     }
-    if (overlay.container !== video.parentElement && video.parentElement && video.parentElement !== document.body && video.parentElement !== document.documentElement) {
+    const targetContainer = resolveOverlayContainer(video);
+    if (
+      (targetContainer && (overlay.container !== targetContainer || overlay.host.isConnected === false || (overlay.host.parentElement && overlay.host.parentElement !== targetContainer)))
+      || (!targetContainer && overlay.host.isConnected === false)
+    ) {
       overlay.container = attachOverlayHost(video, overlay.host);
     }
     const rect = video.getBoundingClientRect();
@@ -1072,8 +1519,9 @@ function positionOverlays() {
     const width = OVERLAY_BUTTON_SIZE;
     const height = OVERLAY_BUTTON_SIZE;
     const pad = OVERLAY_EDGE_PADDING;
+    ensurePlayerChromeObserver(video, rect);
     const playerControls = collectTopPlayerControls(video, rect);
-    const placed = computeOverlayViewportPosition(rect, playerControls, width, pad);
+    const placed = resolveStableOverlayPosition(overlay, rect, playerControls, { size: width, pad });
     if (overlay.container && typeof overlay.container.getBoundingClientRect === "function") {
       const containerRect = overlay.container.getBoundingClientRect();
       const relLeft = placed.left - containerRect.left;
@@ -1087,6 +1535,9 @@ function positionOverlays() {
     } else {
       overlay.host.style.left = `${Math.round(placed.left)}px`;
       overlay.host.style.top = `${Math.round(placed.top)}px`;
+    }
+    if (overlay.panel && !overlay.panel.hidden) {
+      positionOpenPanel(overlay);
     }
   }
 }
@@ -1135,17 +1586,22 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
       <style>
         :host{font:12px "Segoe UI",sans-serif;color:#e5f6f7}
         button,select{font:inherit}
-        .toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid #45c5cf;border-radius:7px;background:#0b1521d9;color:#d9fbfc;box-shadow:0 2px 8px #0007;cursor:pointer;pointer-events:auto}
-        .toggle:hover{background:#12313a}
+        .toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid #45c5cf;border-radius:7px;background:#0b1521d9;color:#d9fbfc;box-shadow:0 2px 8px #0007;cursor:pointer;pointer-events:auto;transition:background 140ms ease,border-color 140ms ease,transform 80ms ease}
+        .toggle:hover{background:#12313a;border-color:#7beaf2}
+        .toggle:active{transform:translateY(1px)}
+        .toggle:focus-visible{outline:2px solid #53d2df;outline-offset:2px}
         .toggle svg{width:15px;height:15px;fill:none;stroke:#67e3e5;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-        .panel{position:absolute;top:34px;right:0;width:230px;padding:11px;border:1px solid #294452;border-radius:9px;background:#0b111cf5;box-shadow:0 8px 28px #000b;pointer-events:auto}
+        .panel{position:fixed;top:0;left:0;width:230px;box-sizing:border-box;z-index:2147483645;padding:11px;border:1px solid #294452;border-radius:9px;background:#0b111cf5;box-shadow:0 8px 28px #000b;pointer-events:auto}
         .panel[hidden]{display:none}
         .brand{margin-bottom:8px;color:#67e3e5;font-size:11px;font-weight:700;letter-spacing:.04em}
         label{display:block;margin:8px 0 4px;color:#aab8c8;font-size:10px}
         select{width:100%;padding:6px;border:1px solid #35485b;border-radius:5px;background:#101b29;color:#e5f6f7}
         .status{margin:8px 0;color:#aab8c8;font-size:10px;line-height:1.4}
-        .start{width:100%;padding:7px;border:0;border-radius:5px;background:#36b8c2;color:#04161a;font-weight:700;cursor:pointer}
-        .start:disabled{opacity:.55;cursor:not-allowed}
+        .start{width:100%;padding:7px 10px;border:1px solid rgba(103,227,229,.45);border-radius:6px;background:#36b8c2;color:#04161a;font-weight:700;cursor:pointer;transition:background 140ms ease,border-color 140ms ease,transform 80ms ease,opacity 140ms ease}
+        .start:hover:not(:disabled){background:#4fd0da;border-color:#84eff7}
+        .start:active:not(:disabled){background:#2aa2ac;transform:translateY(1px)}
+        .start:focus-visible{outline:2px solid #67e3e5;outline-offset:2px}
+        .start:disabled{opacity:.42;filter:grayscale(.3);cursor:not-allowed;transform:none}
       </style>
       <button class="toggle" type="button" aria-label="Download with FluxNet" title="Download with FluxNet">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 14v3h14v-3"/></svg>
@@ -1164,6 +1620,8 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     const initialContext = extractVideoContext(video);
     overlay = {
       host,
+      panel,
+      toggle,
       video,
       videoId: getVideoId(video),
       boundBlobSrc: video.currentSrc || video.src || "",
@@ -1186,15 +1644,44 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
       status,
       download,
     };
+    toggle.addEventListener("pointerenter", () => {
+      overlay.pointerOverIcon = true;
+    });
+    toggle.addEventListener("pointerleave", () => {
+      overlay.pointerOverIcon = false;
+    });
+    panel.addEventListener("pointerenter", () => {
+      overlay.pointerOverIcon = true;
+    });
+    panel.addEventListener("pointerleave", () => {
+      overlay.pointerOverIcon = false;
+    });
+    toggle.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+    });
+    toggle.addEventListener("mousedown", (event) => {
+      event.stopPropagation();
+    });
     toggle.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      panel.hidden = !panel.hidden;
-      if (!panel.hidden) retrySelectedSourceRegistration(overlay);
+      syncPageNavigationState();
+      if (overlay.websiteVideo) {
+        refreshWebsiteVideoOverlay(overlay, { closeIfUrlChanged: false });
+      }
+      if (panel.hidden) {
+        openOverlayPanel(overlay);
+      } else {
+        closeOverlayPanel(overlay);
+      }
     });
     download.addEventListener("click", async (event) => {
       event.preventDefault();
       event.stopPropagation();
+      if (overlay.websiteVideo) {
+        syncPageNavigationState();
+        refreshWebsiteVideoOverlay(overlay, { closeIfUrlChanged: false });
+      }
       if (download.disabled) return;
       if (!overlay.video?.isConnected || getVideoId(overlay.video) !== overlay.videoId) {
         overlay.message = "The selected video element is no longer active. Reopen FluxNet on this post to retry.";
@@ -1203,7 +1690,7 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
         return;
       }
       const liveSrc = overlay.video.currentSrc || overlay.video.src || "";
-      if (overlay.boundBlobSrc !== liveSrc || overlay.sourceReset) {
+      if (!overlay.websiteVideo && (overlay.boundBlobSrc !== liveSrc || overlay.sourceReset)) {
         overlay.message = "The video stream changed while scrolling. Reopen FluxNet on this post to retry.";
         status.textContent = overlay.message;
         download.disabled = true;
@@ -1441,7 +1928,7 @@ function inspectVideo(video) {
   }
   if (!watchedVideos.has(video)) {
     watchedVideos.add(video);
-    for (const eventName of ["loadedmetadata", "loadeddata", "playing", "resize"]) {
+    for (const eventName of ["loadedmetadata", "loadeddata", "playing", "resize", "emptied", "durationchange"]) {
       video.addEventListener(eventName, () => {
         inspectVideo(video);
         schedulePositionOverlays();
@@ -1504,18 +1991,10 @@ function inspectVideo(video) {
           manifestStatus: "Video detected. Choose a quality and click Download.",
         });
       }
-    } else if (overlays.has(video) && video.videoHeight > 0) {
+    } else if (overlays.has(video)) {
       const existing = overlays.get(video);
-      if (existing?.websiteVideo && existing.height !== video.videoHeight) {
-        existing.width = video.videoWidth || existing.width;
-        existing.height = video.videoHeight;
-        for (const src of existing.availableSources || []) {
-          if (src.mediaType === "website-video") {
-            src.width = existing.width;
-            src.height = existing.height;
-          }
-        }
-        updateSelector(existing);
+      if (existing?.websiteVideo) {
+        refreshWebsiteVideoOverlay(existing, { closeIfUrlChanged: true });
       }
     }
     return;
@@ -1552,6 +2031,7 @@ function inspectVideo(video) {
 
 function scanResources() {
   if (instanceDisposed) return;
+  syncPageNavigationState();
   for (const entry of performance.getEntriesByType("resource")) {
     const classified = classifyMediaUrl(entry.name);
     if (classified && !classified.downloadable && !classified.videoOnly) sendCandidate(entry.name);
@@ -1725,8 +2205,11 @@ const onRuntimeMessage = (message) => {
 chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
 let lastPointerRepositionAt = 0;
-const onPointerActivity = () => {
+const onPointerActivity = (event) => {
   if (instanceDisposed || overlays.size === 0) return;
+  if (event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+    lastPointerPos = { x: event.clientX, y: event.clientY };
+  }
   const now = typeof performance !== "undefined" && typeof performance.now === "function"
     ? performance.now()
     : Date.now();
@@ -1741,9 +2224,18 @@ const onControlTransitionEnd = (event) => {
   }
 };
 
-window.addEventListener("pageshow", scheduleScan);
-window.addEventListener("popstate", scheduleScan);
-window.addEventListener("hashchange", scheduleScan);
+const onSpaNavigate = () => {
+  if (instanceDisposed) return;
+  syncPageNavigationState();
+  scheduleScan();
+};
+window.addEventListener("pageshow", onSpaNavigate);
+window.addEventListener("popstate", onSpaNavigate);
+window.addEventListener("hashchange", onSpaNavigate);
+window.addEventListener("yt-navigate-finish", onSpaNavigate);
+window.addEventListener("yt-page-data-updated", onSpaNavigate);
+document.addEventListener("yt-navigate-finish", onSpaNavigate);
+document.addEventListener("yt-page-data-updated", onSpaNavigate);
 window.addEventListener("resize", schedulePositionOverlays, { passive: true });
 window.addEventListener("scroll", schedulePositionOverlays, { passive: true, capture: true });
 window.addEventListener("fullscreenchange", schedulePositionOverlays);
@@ -1881,9 +2373,20 @@ document.addEventListener(CONTENT_TAKEOVER_EVENT, onContentTakeover);
 function teardownInstance() {
   if (instanceDisposed) return;
   instanceDisposed = true;
+  if (activeOpenOverlay) {
+    closeOverlayPanel(activeOpenOverlay);
+  } else {
+    try { document.removeEventListener("pointerdown", onPopupOutsidePointerDown, true); } catch { /* ignore */ }
+    try { document.removeEventListener("keydown", onPopupEscapeKey, true); } catch { /* ignore */ }
+  }
   try { mutationObserver.disconnect(); } catch { /* ignore */ }
   try { videoResizeObserver.disconnect(); } catch { /* ignore */ }
   try { resourcePerfObserver?.disconnect(); } catch { /* ignore */ }
+  for (const entry of playerChromeObservers.values()) {
+    try { entry.clearTimer(); } catch { /* ignore */ }
+    try { entry.observer.disconnect(); } catch { /* ignore */ }
+  }
+  playerChromeObservers.clear();
   try { document.removeEventListener("click", onDocumentClick, true); } catch { /* ignore */ }
   try { document.removeEventListener("pointermove", onPointerActivity, { passive: true }); } catch { /* ignore */ }
   try { document.removeEventListener("transitionend", onControlTransitionEnd, { passive: true }); } catch { /* ignore */ }
@@ -1892,9 +2395,13 @@ function teardownInstance() {
   try { document.removeEventListener("fluxnet:mse-blob-reset", onMseBlobReset); } catch { /* ignore */ }
   try { document.removeEventListener("fluxnet:mse-video-source", onMseVideoSource); } catch { /* ignore */ }
   try { document.removeEventListener(CONTENT_TAKEOVER_EVENT, onContentTakeover); } catch { /* ignore */ }
-  try { window.removeEventListener("pageshow", scheduleScan); } catch { /* ignore */ }
-  try { window.removeEventListener("popstate", scheduleScan); } catch { /* ignore */ }
-  try { window.removeEventListener("hashchange", scheduleScan); } catch { /* ignore */ }
+  try { window.removeEventListener("pageshow", onSpaNavigate); } catch { /* ignore */ }
+  try { window.removeEventListener("popstate", onSpaNavigate); } catch { /* ignore */ }
+  try { window.removeEventListener("hashchange", onSpaNavigate); } catch { /* ignore */ }
+  try { window.removeEventListener("yt-navigate-finish", onSpaNavigate); } catch { /* ignore */ }
+  try { window.removeEventListener("yt-page-data-updated", onSpaNavigate); } catch { /* ignore */ }
+  try { document.removeEventListener("yt-navigate-finish", onSpaNavigate); } catch { /* ignore */ }
+  try { document.removeEventListener("yt-page-data-updated", onSpaNavigate); } catch { /* ignore */ }
   try { window.removeEventListener("resize", schedulePositionOverlays, { passive: true }); } catch { /* ignore */ }
   try { window.removeEventListener("scroll", schedulePositionOverlays, { passive: true, capture: true }); } catch { /* ignore */ }
   try { window.removeEventListener("fullscreenchange", schedulePositionOverlays); } catch { /* ignore */ }

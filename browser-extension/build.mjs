@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -79,10 +80,33 @@ export async function buildExtension(outputDirectory = defaultOutputDirectory) {
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   const now = new Date();
   await utimes(manifestPath, now, now);
-  for (const file of manifestFiles(manifest)) {
+
+  // Part 34: compute deterministic build hash over the built extension files
+  const hasher = createHash("sha256");
+  hasher.update(await readFile(manifestPath));
+  const filesToHash = manifestFiles(manifest).sort();
+  for (const file of filesToHash) {
     const filePath = path.join(output, file);
-    await readFile(filePath);
+    const bytes = await readFile(filePath);
+    hasher.update(file);
+    hasher.update(bytes);
     await utimes(filePath, now, now);
+  }
+  const buildHash = hasher.digest("hex").slice(0, 16);
+  const isRelease = process.env.NODE_ENV === "production" || process.argv.includes("--release");
+  const devMeta = isRelease
+    ? { dev: false, hash: buildHash, pollUrl: null }
+    : { dev: true, hash: buildHash, pollUrl: "http://localhost:1420/extension-dev-reload.json" };
+  await writeFile(path.join(output, "dev-build-meta.json"), `${JSON.stringify(devMeta, null, 2)}\n`);
+
+  // Write the dev-server manifest JSON so background.js can auto-reload in dev mode without manual reloads
+  if (isDefaultOutput && !isRelease) {
+    const publicDir = path.join(repositoryRoot, "public");
+    await mkdir(publicDir, { recursive: true });
+    await writeFile(
+      path.join(publicDir, "extension-dev-reload.json"),
+      `${JSON.stringify({ hash: buildHash, builtAt: now.getTime() }, null, 2)}\n`,
+    );
   }
   return output;
 }

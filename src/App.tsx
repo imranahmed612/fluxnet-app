@@ -12,6 +12,7 @@ import {
   formatDiscoveredFormatDetails,
   formatWebsiteMediaBadge,
   resolveWebsiteContainerExtension,
+  formatWebsiteDiscoveryError,
   validateWebsiteDestinationPath,
   validateWebsitePageUrl,
   type VideoDiscovery,
@@ -26,6 +27,7 @@ import {
   type DownloadSegmentInfo,
   type PendingFileInfoRequest,
 } from "./DownloadDialogs";
+import { LiveConnectionsPanel } from "./LiveConnectionsPanel";
 import "./App.css";
 
 type IconName =
@@ -305,11 +307,9 @@ type IconProps = {
 const navigation: { label: string; icon: IconName }[] = [
   { label: "Dashboard", icon: "dashboard" },
   { label: "Network Interfaces", icon: "interfaces" },
-  { label: "Speed Test", icon: "speed" },
   { label: "BDIX Analysis", icon: "analysis" },
-  { label: "Network Quality", icon: "monitor" },
+  { label: "Network Monitoring", icon: "monitor" },
   { label: "Download Manager", icon: "download" },
-  { label: "Video Detection", icon: "video" },
   { label: "Settings", icon: "settings" },
 ];
 
@@ -761,7 +761,16 @@ function QuickActions({ onNavigate }: { onNavigate: (page: string) => void }) {
     <section className="panel quick-panel">
       <div className="eyebrow">TOOLS</div>
       <h2>Quick access</h2>
-      <button className="quick-action" onClick={() => onNavigate("Speed Test")} type="button">
+      <button
+        className="quick-action"
+        onClick={() => {
+          onNavigate("Network Monitoring");
+          window.setTimeout(() => {
+            document.getElementById("network-speed-test-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 60);
+        }}
+        type="button"
+      >
         <span className="quick-action-icon"><Icon name="speed" size={18} /></span>
         <span><strong>Run a speed test</strong><small>Measure your connection performance</small></span>
         <Icon name="chevron" size={17} />
@@ -917,7 +926,6 @@ function SettingsPage({
   onSettingsChange,
   settingsLoaded,
   loadError,
-  onNavigate,
   updaterConfigured,
   installedVersion,
   updateStatus,
@@ -935,7 +943,6 @@ function SettingsPage({
   onSettingsChange: (settings: AppSettings) => void;
   settingsLoaded: boolean;
   loadError: string | null;
-  onNavigate: (page: string) => void;
   updaterConfigured: boolean | null;
   installedVersion: string | null;
   updateStatus: UpdateStatus;
@@ -1448,8 +1455,19 @@ function SettingsPage({
         </div>
         <div className="settings-browser-actions">
           <button className="secondary-button" type="button" onClick={() => void refreshBrowserStatus()}>Refresh connection status</button>
-          <button className="secondary-button" type="button" onClick={() => onNavigate("Video Detection")}>Troubleshoot / setup</button>
         </div>
+        <details className="settings-setup-details">
+          <summary>Extension setup &amp; troubleshooting steps</summary>
+          <ol className="video-setup-steps">
+            <li>Build the native host with <code>cargo build --manifest-path src-tauri\Cargo.toml --release --bin fluxnet_native_host</code>.</li>
+            <li>Load <code>browser-extension\</code> as an unpacked extension from <code>chrome://extensions</code> or <code>edge://extensions</code> with Developer mode enabled.</li>
+            <li>Run <code>browser-extension\install-native-host.ps1 -HostExePath src-tauri\target\release\fluxnet_native_host.exe -Browser Both</code>.</li>
+            <li>Keep FluxNet open; the extension connects automatically and retries when the app becomes available.</li>
+          </ol>
+          <p className="settings-note">
+            Automatic video detection, player overlays, file-type filters, and domain exclusions are managed directly in the Chrome/Edge extension popup.
+          </p>
+        </details>
         <p className="settings-note">The extension connects automatically and retries when FluxNet becomes available; no pairing code is required. Refresh rereads the Windows host registration and recent authenticated extension handshake. “Connected” means a valid Native Messaging request was received within the last 150 seconds. Native Messaging itself is not a persistent connection. No cookies or authorization data are shared.</p>
       </section>
 
@@ -1483,13 +1501,7 @@ function SettingsPage({
             </select>
           </label>
         </div>
-        <p className="settings-note">Monitoring interval and ping timeout are applied to Network Quality probes. Packet loss is always measured from probe outcomes and cannot be disabled separately.</p>
-      </section>
-
-      <section className="panel settings-section">
-        <div className="panel-heading"><div><div className="eyebrow">CHROMIUM EXTENSION</div><h2>Video detection & notifications</h2></div></div>
-        <p className="settings-note">Automatic video detection, browser download prompts, player overlays, file-type filters, domain exclusions, and extension notification behavior are stored by Chrome/Edge in the extension. They cannot be changed from the desktop app. Open Video Detection to see connection status and setup guidance, then manage these options in the extension popup.</p>
-        <button className="secondary-button" type="button" onClick={() => onNavigate("Video Detection")}>Open Video Detection</button>
+        <p className="settings-note">Monitoring interval and ping timeout are applied to Network Monitoring probes. Packet loss is always measured from probe outcomes and cannot be disabled separately.</p>
       </section>
 
       <section className="panel settings-section">
@@ -1504,7 +1516,7 @@ function SettingsPage({
             <input type="checkbox" checked={downloadSettings?.notifyOnFailure ?? false} onChange={(event) => updateDownloadSettings({ notifyOnFailure: event.currentTarget.checked })} />
           </label>
           <div className="settings-choice settings-readonly">
-            <span><strong>Network alerts</strong><small>Uses the Network Quality failure threshold and cooldown above.</small></span>
+            <span><strong>Network alerts</strong><small>Uses the Network Monitoring failure threshold and cooldown above.</small></span>
             <span>{settings.networkAlertsEnabled ? "Enabled" : "Disabled"}</span>
           </div>
         </div>
@@ -1801,8 +1813,10 @@ function QualityLatencyChart({ probes }: { probes: QualityProbe[] }) {
 
 function NetworkQualityPage({
   onAppSettingsChange,
+  speedTestPanel,
 }: {
   onAppSettingsChange: (settings: AppSettings) => void;
+  speedTestPanel?: ReactNode;
 }) {
   const [target, setTarget] = useState("1.1.1.1");
   const [intervalSeconds, setIntervalSeconds] = useState(1);
@@ -1891,7 +1905,7 @@ function NetworkQualityPage({
       setStatus(snapshot.running ? "running" : snapshot.history.length > 0 ? "stopped" : "idle");
     }).catch((listenerError: unknown) => {
       if (isMounted.current) {
-        setError(`Could not restore Network Quality Monitor state: ${listenerError instanceof Error ? listenerError.message : String(listenerError)}`);
+        setError(`Could not restore Network Monitoring state: ${listenerError instanceof Error ? listenerError.message : String(listenerError)}`);
       }
     });
 
@@ -1917,7 +1931,7 @@ function NetworkQualityPage({
       })
       .then(() => invoke("configure_quality_alerts", alertSettings))
       .catch((configurationError: unknown) => {
-        setError(`Could not configure and persist Network Quality alerts: ${configurationError instanceof Error ? configurationError.message : String(configurationError)}`);
+        setError(`Could not configure and persist Network Monitoring alerts: ${configurationError instanceof Error ? configurationError.message : String(configurationError)}`);
       });
   }, [alertSettings, alertSettingsLoaded, onAppSettingsChange]);
 
@@ -2069,7 +2083,7 @@ function NetworkQualityPage({
       <header className="page-header">
         <div>
           <div className="eyebrow">NETWORK TOOLS</div>
-          <h1>Network Quality Monitor</h1>
+          <h1>Network Monitoring</h1>
           <p className="page-subtitle">Track real ICMP latency and packet loss over time.</p>
         </div>
         <div className="header-meta">
@@ -2250,6 +2264,8 @@ function NetworkQualityPage({
           </div>
         )}
       </section>
+      <LiveConnectionsPanel />
+      {speedTestPanel}
       <p className="quality-caveat">
         Quality ratings are configurable heuristics based on the latest 60 outcomes (average successful-probe latency and packet loss), not universal internet-quality standards. ICMP results can be affected by filtering and the selected target; they are not download/upload speeds and do not verify BDIX status.
       </p>
@@ -2598,25 +2614,19 @@ function SpeedTestPage({
     : (progress?.percent ?? 0) / 2;
 
   return (
-    <div className="speed-test-page">
-      <header className="page-header">
-        <div>
-          <div className="eyebrow">NETWORK TOOLS</div>
-          <h1>Speed test</h1>
-          <p className="page-subtitle">Measure real throughput using a trusted test server you configure.</p>
-        </div>
-        <div className="header-meta speed-test-meta">
-          <div className="live-indicator"><span /> ON-DEMAND TEST</div>
-          <div className="updated-label">No tests run in the background</div>
-        </div>
-      </header>
-
+    <div id="network-speed-test-panel" className="speed-test-page speed-test-embedded">
       <section className="panel speed-test-panel">
-        <div className="speed-test-heading">
-          <div className="speed-test-icon"><Icon name="speed" size={23} /></div>
-          <div>
-            <div className="eyebrow">CONFIGURE TEST SERVER</div>
-            <h2>Choose your endpoint</h2>
+        <div className="speed-test-heading speed-test-heading-split">
+          <div className="speed-test-heading">
+            <div className="speed-test-icon"><Icon name="speed" size={23} /></div>
+            <div>
+              <div className="eyebrow">ON-DEMAND THROUGHPUT TEST</div>
+              <h2>Speed test</h2>
+            </div>
+          </div>
+          <div className="header-meta speed-test-meta">
+            <div className="live-indicator"><span /> ON-DEMAND TEST</div>
+            <div className="updated-label">No tests run in the background</div>
           </div>
         </div>
         <p className="speed-test-copy">
@@ -2922,307 +2932,6 @@ type HlsPlaylist = {
 };
 
 type BrowserMediaPayload = Omit<BrowserMediaResource, "queueState" | "message">;
-
-function browserMediaIdentity(resource: Pick<BrowserMediaPayload, "url" | "mediaType">): string {
-  try {
-    const url = new URL(resource.url);
-    url.hash = "";
-    const hostname = url.hostname.toLowerCase();
-    if (hostname === "cdninstagram.com" || hostname.endsWith(".cdninstagram.com")
-      || hostname === "fbcdn.net" || hostname.endsWith(".fbcdn.net")) {
-      url.search = "";
-    }
-    return `${resource.mediaType}\n${url.href}`;
-  } catch {
-    return `${resource.mediaType}\n${resource.url}`;
-  }
-}
-
-function mapBrowserMediaResource(
-  payload: BrowserMediaPayload,
-  downloads: DownloadEntry[],
-): BrowserMediaResource {
-  const unsupported = payload.mediaType === "dash"
-    || (payload.mediaType === "hls" && !payload.hlsPlaylist)
-    || payload.mediaType === "unsupported-video";
-  const initial: BrowserMediaResource = {
-    ...payload,
-    queueState: unsupported ? "unsupported" : "detected",
-    message: payload.mediaType === "hls" && payload.hlsPlaylist
-      ? "Finite HLS fMP4 playlist validated. FluxNet will download the declared initialization and segments."
-      : payload.mediaType === "unsupported-video"
-      ? "The browser is playing this video, but FluxNet cannot safely download its format."
-      : unsupported ? "Manifest detected; segment merging is unavailable, so FluxNet cannot create a complete video file." : null,
-  };
-  if (unsupported) return initial;
-  const entry = downloads.find((download) => download.url === payload.url);
-  if (!entry) return initial;
-  if (entry.status === "completed") {
-    return { ...initial, queueState: "completed", message: "Download completed." };
-  }
-  if (entry.status === "cancelled") {
-    return { ...initial, queueState: "detected", message: "Previous download was cancelled." };
-  }
-  if (entry.status === "failed") {
-    const message = entry.error ?? "The download failed.";
-    const expired = /\b(401|403|404)\b|expired|authentication|unauthorized|forbidden/i.test(message);
-    return {
-      ...initial,
-      queueState: expired ? "expired" : "error",
-      message: expired
-        ? "The server rejected this link; it may be expired or require browser authentication. FluxNet does not reuse browser credentials."
-        : message,
-    };
-  }
-  return { ...initial, queueState: "queued", message: `Download ${entry.status}.` };
-}
-
-function VideoDetectionPage({ defaultDownloadDirectory }: { defaultDownloadDirectory: string | null }) {
-  const [bridge, setBridge] = useState<BrowserBridgeStatus | null>(null);
-  const [resources, setResources] = useState<BrowserMediaResource[]>([]);
-  const [feedback, setFeedback] = useState<{
-    kind: "success" | "cancelled" | "error";
-    message: string;
-  } | null>(null);
-  const [pendingUrl, setPendingUrl] = useState<string | null>(null);
-  const reportFeedback = (message: string, kind: "success" | "cancelled" | "error" = "success") => {
-    setFeedback({ kind, message });
-  };
-
-  useEffect(() => {
-    let disposed = false;
-    let stopStatus: (() => void) | undefined;
-    let stopMedia: (() => void) | undefined;
-    let stopDownloads: (() => void) | undefined;
-    void invoke<BrowserBridgeStatus>("get_browser_bridge_status")
-      .then((status) => {
-        if (!disposed) setBridge(status);
-      })
-      .catch((statusError: unknown) => {
-        if (!disposed) reportFeedback(`Browser bridge unavailable: ${statusError instanceof Error ? statusError.message : String(statusError)}`, "error");
-      });
-    void listen<BrowserBridgeStatus>("browser-bridge-status", (event) => {
-      setBridge(event.payload);
-    }).then((stop) => {
-      if (disposed) stop();
-      else stopStatus = stop;
-    }).catch((listenError: unknown) => {
-      reportFeedback(`Could not listen for browser connection status: ${listenError instanceof Error ? listenError.message : String(listenError)}`, "error");
-    });
-    void listen<BrowserMediaPayload>(
-      "browser-media-detected",
-      (event) => {
-        const resource = event.payload;
-        setResources((current) => {
-          const identity = browserMediaIdentity(resource);
-          const existing = current.find((item) => browserMediaIdentity(item) === identity);
-          if (existing) {
-            if (resource.receivedAtMs < existing.receivedAtMs) return current;
-            const refreshed = mapBrowserMediaResource(resource, []);
-            const preserveQueueState = existing.url === resource.url
-              || existing.queueState === "queued"
-              || existing.queueState === "completed"
-              || existing.queueState === "unsupported";
-            return current.map((item) => item === existing
-              ? preserveQueueState
-                ? { ...refreshed, queueState: existing.queueState, message: existing.message }
-                : refreshed
-              : item);
-          }
-          return [mapBrowserMediaResource(resource, []), ...current].slice(0, 100);
-        });
-        reportFeedback(resource.filename
-          ? "A browser download handoff arrived. Choose a destination to add it to the FluxNet queue."
-          : "A selected media link arrived from the extension. Review it before choosing a download destination.");
-      },
-    ).then((stop) => {
-      if (disposed) stop();
-      else {
-        stopMedia = stop;
-        void Promise.all([
-          invoke<BrowserMediaPayload[]>("get_browser_media_resources"),
-          invoke<DownloadEntry[]>("get_downloads"),
-        ]).then(([mediaResources, downloads]) => {
-          if (disposed) return;
-          setResources((current) => {
-            const existing = new Set(current.map(browserMediaIdentity));
-            const restored = mediaResources
-              .filter((resource) => !existing.has(browserMediaIdentity(resource)))
-              .map((resource) => mapBrowserMediaResource(resource, downloads));
-            return [...current, ...restored].slice(0, 100);
-          });
-        }).catch((snapshotError: unknown) => {
-          reportFeedback(`Could not restore detected media: ${snapshotError instanceof Error ? snapshotError.message : String(snapshotError)}`, "error");
-        });
-      }
-    }).catch((listenError: unknown) => {
-      reportFeedback(`Could not receive media from the browser: ${listenError instanceof Error ? listenError.message : String(listenError)}`, "error");
-    });
-    void listen<DownloadEntry>("download-manager-update", (event) => {
-      const entry = event.payload;
-      setResources((current) => current.map((resource) => {
-        if (resource.url !== entry.url) return resource;
-        return mapBrowserMediaResource(resource, [entry]);
-      }));
-    }).then((stop) => {
-      if (disposed) stop();
-      else stopDownloads = stop;
-    }).catch((listenError: unknown) => {
-      reportFeedback(`Could not monitor queued browser downloads: ${listenError instanceof Error ? listenError.message : String(listenError)}`, "error");
-    });
-    return () => {
-      disposed = true;
-      stopStatus?.();
-      stopMedia?.();
-      stopDownloads?.();
-    };
-  }, []);
-
-  const queueResource = useCallback(async (resource: BrowserMediaResource) => {
-    setPendingUrl(resource.url);
-    try {
-      const filename = await invoke<string>("get_download_filename", {
-        url: resource.url,
-        pageTitle: resource.pageTitle,
-        pageDomain: resource.pageDomain,
-        mediaType: resource.mediaType,
-        preferredFilename: resource.filename,
-        directory: defaultDownloadDirectory,
-      });
-      const defaultPath = defaultDownloadDirectory
-        ? `${defaultDownloadDirectory.replace(/[\\/]$/, "")}\\${filename}`
-        : filename;
-      const destination = await save({ title: "Save detected media", defaultPath });
-      if (!destination) {
-        reportFeedback("Canceled; no file was downloaded.", "cancelled");
-        return;
-      }
-      await invoke<DownloadEntry>("start_download", {
-        url: resource.url,
-        destination,
-        hlsPlaylist: resource.hlsPlaylist ?? null,
-      });
-      setResources((current) => current.map((item) => item.url === resource.url
-        ? { ...item, queueState: "queued", message: "Added to the Download Manager." }
-        : item));
-      reportFeedback("Selected browser resource was added to the Download Manager.");
-    } catch (queueError) {
-      const message = queueError instanceof Error ? queueError.message : String(queueError);
-      const expired = /\b(401|403|404)\b|expired|authentication|unauthorized|forbidden/i.test(message);
-      setResources((current) => current.map((item) => item.url === resource.url
-        ? { ...item, queueState: expired ? "expired" : "error", message }
-        : item));
-      reportFeedback(expired
-        ? "The server rejected this link. It may have expired or require browser authentication; FluxNet does not reuse browser credentials."
-        : `Could not queue this media: ${message}`, "error");
-    } finally {
-      setPendingUrl(null);
-    }
-  }, [defaultDownloadDirectory]);
-
-  const statusLabel = bridge?.connectionStatus === "connected"
-    ? `Connected · ${bridge.lastHandshakeAtMs ? `${Math.max(0, Math.floor((Date.now() - bridge.lastHandshakeAtMs) / 1000))}s ago` : "recent handshake"}`
-    : bridge?.connectionStatus === "disconnected"
-      ? "Disconnected"
-      : "Awaiting connection";
-
-  return (
-    <div className="page video-page">
-      <header className="page-header">
-        <div>
-          <div className="eyebrow">BROWSER INTEGRATION</div>
-          <h1>Video Detection</h1>
-          <p>Review automatically detected video and browser download resources. Nothing enters FluxNet's queue without your confirmation.</p>
-        </div>
-        <span className={`video-connection is-${bridge?.connectionStatus ?? "awaitingPairing"}`} role="status">
-          <span />{statusLabel}
-        </span>
-      </header>
-
-      <section className="panel video-setup-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">SECURE EXTENSION HANDOFF</div>
-            <h2>Connect Chrome or Edge</h2>
-          </div>
-        </div>
-        <ol className="video-setup-steps">
-          <li>Build the native host with <code>cargo build --manifest-path src-tauri\Cargo.toml --release --bin fluxnet_native_host</code>.</li>
-          <li>Load <code>browser-extension\</code> as an unpacked extension from <code>chrome://extensions</code> or <code>edge://extensions</code> with Developer mode enabled.</li>
-          <li>Run <code>browser-extension\install-native-host.ps1 -HostExePath src-tauri\target\release\fluxnet_native_host.exe -Browser Both</code>.</li>
-          <li>Keep FluxNet open; the extension connects automatically and retries when the app becomes available.</li>
-        </ol>
-        <p className="video-setup-note">Native Messaging is Windows-only in this version. The extension's stable ID is allowlisted by the per-user Native Messaging host; no pairing code is required. “Connected” means a valid Native Messaging request was received within the last 150 seconds; the host does not keep a persistent connection.</p>
-      </section>
-
-      {feedback && (
-        <div className={`download-feedback is-${feedback.kind}`} role={feedback.kind === "error" ? "alert" : "status"}>
-          {feedback.message}
-        </div>
-      )}
-
-      <section className="panel video-resources-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">SELECTED BROWSER RESOURCES</div>
-            <h2>Detected resources <span className="download-history-count">{resources.length}</span></h2>
-          </div>
-          <button className="secondary-button" type="button" onClick={() => {
-            void invoke("clear_browser_media_resources")
-              .then(() => {
-                setResources([]);
-                reportFeedback("Detected media list cleared.");
-              })
-              .catch((clearError: unknown) => reportFeedback(
-                `Could not clear detected media: ${clearError instanceof Error ? clearError.message : String(clearError)}`,
-                "error",
-              ));
-          }}>Clear list</button>
-        </div>
-        {resources.length === 0 ? (
-          <div className="download-empty-state">
-            <Icon name="video" size={24} />
-            <strong>No resources sent yet</strong>
-            <span>Browse normally; the extension detects supported video resources. Downloads start only after you choose them in the player overlay. Manual scanning remains available.</span>
-          </div>
-        ) : (
-          <div className="video-resource-list">
-            {resources.map((resource) => (
-              <article className="video-resource" key={resource.url}>
-                <div className="video-resource-heading">
-                  <strong>{resource.pageTitle || resource.pageDomain || "Browser media"}</strong>
-                  <span className={`video-resource-state is-${resource.queueState}`}>
-                    {resource.queueState === "queued" ? "Queued" : resource.queueState === "completed" ? "Completed" : resource.queueState === "unsupported" ? (resource.mediaType === "unsupported-video" ? "Unsupported video format" : "Unsupported manifest") : resource.queueState === "expired" ? "Expired / access required" : resource.queueState === "error" ? "Error" : "Detected"}
-                  </span>
-                </div>
-                <code className="video-resource-url">{displayDownloadUrl(resource.url)}</code>
-                <div className="video-resource-meta">
-                  <span>{resource.mediaType.toUpperCase()}</span>
-                  {resource.filename && <span>{resource.filename}</span>}
-                  {resource.mimeType && <span>{resource.mimeType}</span>}
-                  {resource.totalBytes !== null && resource.totalBytes !== undefined && <span>{formatDownloadBytes(resource.totalBytes)}</span>}
-                  {resource.width && resource.height && <span>{resource.width} × {resource.height}</span>}
-                  {resource.observedBytes !== null && <span>Observed transfer: {formatDownloadBytes(resource.observedBytes)}</span>}
-                  <span>{new Date(resource.receivedAtMs).toLocaleString()}</span>
-                </div>
-                {resource.message && <p className="video-resource-message">{resource.message}</p>}
-                {resource.queueState === "detected" && (
-                  <button className="test-connection-button" type="button"
-                    disabled={pendingUrl !== null}
-                    onClick={() => void queueResource(resource)}>
-                    <Icon name="download" size={15} />
-                    {pendingUrl === resource.url ? "Opening save dialog…" : "Choose destination & queue"}
-                  </button>
-                )}
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
-      <p className="video-caveat">Finite, complete, unencrypted HLS fMP4 playlists are supported only when they declare initialization data and an ordered segment list. DASH manifests remain unsupported for download. No cookies, passwords, authorization headers, browser history, DRM, or login restrictions are bypassed. A listed resource can expire or require authentication; FluxNet downloads without browser credentials.</p>
-    </div>
-  );
-}
 
 function DownloadManagerPage({
   defaultDownloadDirectory,
@@ -3859,25 +3568,26 @@ function DownloadManagerPage({
                   {entry.error && <div className="download-entry-error" role="alert">{entry.error}</div>}
                   <div className="download-entry-actions">
                     {entry.status === "downloading" && (
-                      <button type="button" onClick={() => void runAction(() => invoke("pause_download", { id: entry.id }))}>Pause</button>
+                      <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("pause_download", { id: entry.id }))}>Pause</button>
                     )}
                     {entry.status === "paused" && (
-                      <button type="button" onClick={() => void runAction(() => invoke("resume_download", { id: entry.id }))}>Resume</button>
+                      <button className="fn-btn-primary" type="button" onClick={() => void runAction(() => invoke("resume_download", { id: entry.id }))}>Resume</button>
                     )}
                     {["queued", "downloading", "paused"].includes(entry.status) && (
                       <>
-                        <button type="button" onClick={() => onOpenProgressDialog(entry.id)}>Progress</button>
-                        <button type="button" onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}>Cancel</button>
+                        <button className="fn-btn-secondary" type="button" onClick={() => onOpenProgressDialog(entry.id)}>Progress</button>
+                        <button className="fn-btn-danger" type="button" onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}>Cancel</button>
                       </>
                     )}
                     {canRetryDownloadDirectly(entry) && (
                       <>
-                        <button type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: false }))}>Retry / Resume</button>
-                        <button type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: true }))}>Restart</button>
+                        <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: false }))}>Retry / Resume</button>
+                        <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: true }))}>Restart</button>
                       </>
                     )}
                     {(entry.status === "failed" || entry.status === "cancelled") && entry.websiteMedia && (
                       <button
+                        className="fn-btn-secondary"
                         type="button"
                         onClick={() => {
                           setWebsiteUrl(entry.url);
@@ -3891,7 +3601,7 @@ function DownloadManagerPage({
                       </button>
                     )}
                     {entry.status === "completed" && (
-                      <button type="button" onClick={() => void runAction(() => invoke("open_download_containing_folder", { id: entry.id }))}>Open containing folder</button>
+                      <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("open_download_containing_folder", { id: entry.id }))}>Open containing folder</button>
                     )}
                     <span>Attempt {entry.attempts} · {new Date(entry.updatedAtMs).toLocaleString()}</span>
                   </div>
@@ -4162,7 +3872,7 @@ function App() {
         setBrowserHandoffNotice(
           `Handoff received (${receivedAt}): ${resource.url} · format: ${resource.mediaType} · browser login: ${loginState} · cookies: ${cookiePresence}`,
         );
-        setActivePage("Video Detection");
+        setActivePage("Download Manager");
         try {
           const downloads = await invoke<DownloadEntry[]>("get_downloads");
           const existing = downloads.find((entry) => entry.url === resource.url
@@ -4241,14 +3951,15 @@ function App() {
               return true;
             }
 
-            const loginHint = appSettings.useBrowserLoginForDownloads
-              ? "Browser login is ON (cookies: " + cookiePresence + ")."
-              : "Login-gated video? Turn ON Settings -> Downloads -> 'Use browser login for downloads' and retry.";
             setBrowserHandoffError(
-              `FluxNet could not extract a downloadable video from this page (${discoverErrorMessage ?? "media unavailable or login-gated"}). ${loginHint}`,
+              formatWebsiteDiscoveryError(
+                discoverErrorMessage,
+                appSettings.useBrowserLoginForDownloads,
+                cookiePresence,
+              ),
             );
             await invoke<void>("prepare_browser_download_dialog").catch(() => {});
-            setActivePage("Video Detection");
+            setActivePage("Download Manager");
             return false;
           }
 
@@ -4276,7 +3987,7 @@ function App() {
           const detail = handoffError instanceof Error ? handoffError.message : String(handoffError);
           console.error("Could not queue the accepted browser download:", handoffError);
           setBrowserHandoffError(`FluxNet could not queue this item (${detail}). Your original browser download continues.`);
-          setActivePage("Video Detection");
+          setActivePage("Download Manager");
           return false;
         }
       });
@@ -4596,6 +4307,7 @@ function App() {
               <span>Closing this window hides FluxNet; it does not exit the app. Use the tray menu’s “Exit FluxNet” action to stop monitoring and quit.</span>
             </div>
             <button
+              className="secondary-button"
               type="button"
               onClick={() => {
                 localStorage.setItem("fluxnet.tray-notice-dismissed", "true");
@@ -4649,48 +4361,48 @@ function App() {
               storageError={bdixServerList.error}
               onStorageError={(storageError) => setBdixServerList((current) => ({ ...current, error: storageError }))}
             />
-          ) : activePage === "Speed Test" ? (
-            <SpeedTestPage
-              provider={speedTestProvider}
-              onProviderChange={(provider) => {
-                setSpeedTestProvider(provider);
-                setTrustedEndpoint(false);
-                setSpeedTestResult(null);
-                setSpeedTestError(null);
-                setSpeedTestWasStopped(false);
-              }}
-              endpoint={speedEndpoint}
-              onEndpointChange={setSpeedEndpoint}
-              trustedEndpoint={trustedEndpoint}
-              onTrustedEndpointChange={setTrustedEndpoint}
-              isRunning={isSpeedTestRunning}
-              progress={speedTestProgress}
-              elapsedMs={speedTestElapsedMs}
-              result={speedTestResult}
-              error={speedTestError}
-              wasStopped={speedTestWasStopped}
-              onStart={() => void startSpeedTest()}
-              onStop={() => void stopSpeedTest()}
-              onProgress={updateSpeedTestProgress}
-              onProgressError={reportProgressError}
+          ) : activePage === "Network Monitoring" ? (
+            <NetworkQualityPage
+              onAppSettingsChange={setAppSettings}
+              speedTestPanel={(
+                <SpeedTestPage
+                  provider={speedTestProvider}
+                  onProviderChange={(provider) => {
+                    setSpeedTestProvider(provider);
+                    setTrustedEndpoint(false);
+                    setSpeedTestResult(null);
+                    setSpeedTestError(null);
+                    setSpeedTestWasStopped(false);
+                  }}
+                  endpoint={speedEndpoint}
+                  onEndpointChange={setSpeedEndpoint}
+                  trustedEndpoint={trustedEndpoint}
+                  onTrustedEndpointChange={setTrustedEndpoint}
+                  isRunning={isSpeedTestRunning}
+                  progress={speedTestProgress}
+                  elapsedMs={speedTestElapsedMs}
+                  result={speedTestResult}
+                  error={speedTestError}
+                  wasStopped={speedTestWasStopped}
+                  onStart={() => void startSpeedTest()}
+                  onStop={() => void stopSpeedTest()}
+                  onProgress={updateSpeedTestProgress}
+                  onProgressError={reportProgressError}
+                />
+              )}
             />
-          ) : activePage === "Network Quality" ? (
-            <NetworkQualityPage onAppSettingsChange={setAppSettings} />
           ) : activePage === "Download Manager" ? (
             <DownloadManagerPage
               defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
               onOpenFileInfoDialog={(req) => setPendingFileInfo(req)}
               onOpenProgressDialog={(id) => setProgressDialogId(id)}
             />
-          ) : activePage === "Video Detection" ? (
-            <VideoDetectionPage defaultDownloadDirectory={appSettings.defaultDownloadDirectory} />
           ) : activePage === "Settings" ? (
             <SettingsPage
               settings={appSettings}
               onSettingsChange={setAppSettings}
               settingsLoaded={appSettingsLoaded}
               loadError={settingsBootstrapError}
-              onNavigate={setActivePage}
               updaterConfigured={updaterConfigured}
               installedVersion={installedVersion}
               updateStatus={updateStatus}

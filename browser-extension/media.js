@@ -1034,7 +1034,7 @@ export function validateDownloadMessage(message) {
 }
 
 export function createNativeMessage(action, pairingCodeOrResource, legacyResource) {
-  if (!["sendMedia", "sendDownload", "reportUnsupported"].includes(action)) throw new Error("Unsupported Native Messaging action.");
+  if (!["sendMedia", "sendDownload", "reportUnsupported", "preDiscover"].includes(action)) throw new Error("Unsupported Native Messaging action.");
   if (legacyResource !== undefined) {
     if (!/^[0-9a-f]{32}$/i.test(pairingCodeOrResource)) throw new Error("Invalid FluxNet pairing code.");
     return { action, pairingCode: pairingCodeOrResource, resource: legacyResource };

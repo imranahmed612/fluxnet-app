@@ -241,16 +241,29 @@ async fn run_ytdlp_download_worker(
     }
 
     let started = Instant::now();
+    let first_byte_logged = Arc::new(AtomicBool::new(false));
     let app_for_progress = app.cloned();
     let state_for_progress = Arc::clone(state);
     let id_for_progress = id.to_owned();
     let control_for_progress = Arc::clone(control);
     let process_control = Arc::clone(control);
     let destination_for_worker = destination.clone();
+    let first_byte_logged_cb = Arc::clone(&first_byte_logged);
     let progress =
         std::sync::Arc::new(move |value: crate::media::yt_dlp::VideoDownloadProgress| {
             if control_for_progress.is_cancelled() || control_for_progress.is_pause_requested() {
                 return;
+            }
+            if value.downloaded_bytes > 0
+                && !first_byte_logged_cb.swap(true, Ordering::AcqRel)
+            {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[FluxNet][start-timing] first_byte_ms={} bytes={} total={:?}",
+                    started.elapsed().as_millis(),
+                    value.downloaded_bytes,
+                    value.total_bytes
+                );
             }
             let elapsed_ms = base_elapsed_ms
                 .saturating_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
@@ -263,7 +276,7 @@ async fn run_ytdlp_download_worker(
                         return Ok(());
                     }
                     entry.downloaded_bytes = value.downloaded_bytes;
-                    entry.total_bytes = value.total_bytes;
+                    entry.total_bytes = value.total_bytes.or(entry.total_bytes);
                     entry.speed_bytes_per_second = value.speed_bytes_per_second.unwrap_or(0.0);
                     entry.elapsed_ms = elapsed_ms;
                     entry.remaining_seconds = value.eta_seconds;
@@ -289,13 +302,26 @@ async fn run_ytdlp_download_worker(
             .map_err(|_| "The video download worker could not finish.".to_owned())?
         }
         crate::media::yt_dlp::DownloadPlan::Split(split) => {
-            let ffmpeg_exe = crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
-                app_for_split.as_ref(),
-            )?;
-            let ffprobe_exe = crate::media::ffmpeg::resolve_verified_ffprobe_executable(
-                app_for_split.as_ref(),
-            )?;
             tauri::async_runtime::spawn_blocking(move || {
+                let t0 = Instant::now();
+                let ffmpeg_exe = match crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                };
+                let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                };
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[FluxNet][start-timing] split_tools_resolve_ms={}",
+                    t0.elapsed().as_millis()
+                );
+                let _ = t0;
                 crate::media::yt_dlp::download_split_video_with_cookies(
                     &executable,
                     &ffmpeg_exe,
@@ -313,13 +339,19 @@ async fn run_ytdlp_download_worker(
         }
         plan @ (crate::media::yt_dlp::DownloadPlan::ScaledMuxed { target_height, .. }
         | crate::media::yt_dlp::DownloadPlan::ScaledSplit { target_height, .. }) => {
-            let ffmpeg_exe = crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
-                app_for_split.as_ref(),
-            )?;
-            let ffprobe_exe = crate::media::ffmpeg::resolve_verified_ffprobe_executable(
-                app_for_split.as_ref(),
-            )?;
             tauri::async_runtime::spawn_blocking(move || {
+                let ffmpeg_exe = match crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                };
+                let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                };
                 crate::media::yt_dlp::download_scaled_video_with_cookies(
                     &executable,
                     &ffmpeg_exe,
@@ -337,13 +369,26 @@ async fn run_ytdlp_download_worker(
             .map_err(|_| "The video download worker could not finish.".to_owned())?
         }
         crate::media::yt_dlp::DownloadPlan::AudioMp3 { format_id } => {
-            let ffmpeg_exe = crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
-                app_for_split.as_ref(),
-            )?;
-            let ffprobe_exe = crate::media::ffmpeg::resolve_verified_ffprobe_executable(
-                app_for_split.as_ref(),
-            )?;
             tauri::async_runtime::spawn_blocking(move || {
+                let t0 = Instant::now();
+                let ffmpeg_exe = match crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                };
+                let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                };
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[FluxNet][start-timing] mp3_tools_resolve_ms={}",
+                    t0.elapsed().as_millis()
+                );
+                let _ = t0;
                 crate::media::yt_dlp::download_audio_mp3_with_cookies(
                     &executable,
                     &ffmpeg_exe,
@@ -676,12 +721,24 @@ impl BandwidthLimiter {
     }
 }
 
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(300);
+const DISCOVERY_CACHE_MAX_ENTRIES: usize = 32;
+
+#[derive(Clone)]
+struct InFlightDiscovery {
+    control: Arc<DownloadTaskControl>,
+    notify: Arc<tokio::sync::Notify>,
+    result: Arc<Mutex<Option<Result<crate::media::yt_dlp::VideoDiscovery, String>>>>,
+}
+
 #[derive(Default)]
 pub struct DownloadManager {
     state: Arc<Mutex<DownloadState>>,
     concurrency: Arc<ConcurrencyLimiter>,
     bandwidth: Arc<BandwidthLimiter>,
     worker_count: Arc<AtomicUsize>,
+    discovery_cache: Arc<Mutex<HashMap<String, (Instant, crate::media::yt_dlp::VideoDiscovery)>>>,
+    in_flight_discoveries: Arc<Mutex<HashMap<String, InFlightDiscovery>>>,
 }
 
 impl DownloadManager {
@@ -986,6 +1043,48 @@ impl DownloadManager {
             .await
     }
 
+    fn discovery_cache_key(normalized_url: &str, has_cookies: bool) -> String {
+        format!("{normalized_url}|cookies={has_cookies}")
+    }
+
+    pub(crate) fn cancel_website_discovery_for_url(&self, raw_url: &str) {
+        let normalized = crate::media::yt_dlp::validate_public_page_url(raw_url)
+            .unwrap_or_else(|_| raw_url.trim().to_owned());
+        if let Ok(in_flight) = self.in_flight_discoveries.lock() {
+            for (key, entry) in in_flight.iter() {
+                if key.starts_with(&normalized) {
+                    entry.control.request_cancel();
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn spawn_pre_discovery(
+        &self,
+        app: tauri::AppHandle,
+        url: String,
+        cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
+    ) {
+        let manager = self.clone_handle();
+        tauri::async_runtime::spawn(async move {
+            let _ = manager
+                .discover_website_media_with_cookies(Some(&app), url, cookies)
+                .await;
+        });
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            concurrency: Arc::clone(&self.concurrency),
+            bandwidth: Arc::clone(&self.bandwidth),
+            worker_count: Arc::clone(&self.worker_count),
+            discovery_cache: Arc::clone(&self.discovery_cache),
+            in_flight_discoveries: Arc::clone(&self.in_flight_discoveries),
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) async fn discover_website_media_with_cookies(
         &self,
@@ -998,13 +1097,85 @@ impl DownloadManager {
         }
         let normalized_url = crate::media::yt_dlp::validate_public_page_url(&url)
             .map_err(|error| error.to_string())?;
+        let has_cookies = cookies.as_ref().is_some_and(|c| !c.is_empty());
+        let cache_key = Self::discovery_cache_key(&normalized_url, has_cookies);
+
+        // 1. Check 5-minute TTL cache first
+        if let Ok(mut cache) = self.discovery_cache.lock() {
+            let now = Instant::now();
+            cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < DISCOVERY_CACHE_TTL);
+            if let Some((_, cached)) = cache.get(&cache_key) {
+                return Ok(cached.clone());
+            }
+        }
+
+        // 2. Single-flight deduplication: if an identical discovery is already running, await it
+        let existing_in_flight = self
+            .in_flight_discoveries
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&cache_key).cloned());
+        if let Some(in_flight) = existing_in_flight {
+            loop {
+                let notified = in_flight.notify.notified();
+                if let Ok(guard) = in_flight.result.lock() {
+                    if let Some(res) = guard.as_ref() {
+                        return res.clone();
+                    }
+                }
+                notified.await;
+            }
+        }
+
         let executable = self.resolve_verified_ytdlp_executable(app)?;
         let base_dir = app
             .and_then(|app| app.path().app_cache_dir().ok())
             .filter(|dir| std::fs::create_dir_all(dir).is_ok())
             .unwrap_or_else(std::env::temp_dir);
-        self.run_website_discovery_with_cookies(executable, base_dir, normalized_url, cookies)
-            .await
+
+        let control = Arc::new(DownloadTaskControl::default());
+        let in_flight = InFlightDiscovery {
+            control: Arc::clone(&control),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            result: Arc::new(Mutex::new(None)),
+        };
+        if let Ok(mut map) = self.in_flight_discoveries.lock() {
+            map.insert(cache_key.clone(), in_flight.clone());
+        }
+
+        let outcome = self
+            .run_website_discovery_with_cookies_and_control(
+                executable,
+                base_dir,
+                normalized_url,
+                cookies,
+                control,
+            )
+            .await;
+
+        if let Ok(ref discovered) = outcome {
+            if let Ok(mut cache) = self.discovery_cache.lock() {
+                if cache.len() >= DISCOVERY_CACHE_MAX_ENTRIES {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(cache_key.clone(), (Instant::now(), discovered.clone()));
+            }
+        }
+
+        if let Ok(mut res_guard) = in_flight.result.lock() {
+            *res_guard = Some(outcome.clone());
+        }
+        if let Ok(mut map) = self.in_flight_discoveries.lock() {
+            map.remove(&cache_key);
+        }
+        in_flight.notify.notify_waiters();
+        outcome
     }
 
     #[cfg(windows)]
@@ -1014,8 +1185,14 @@ impl DownloadManager {
         base_dir: PathBuf,
         normalized_url: String,
     ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
-        self.run_website_discovery_with_cookies(executable, base_dir, normalized_url, None)
-            .await
+        self.run_website_discovery_with_cookies_and_control(
+            executable,
+            base_dir,
+            normalized_url,
+            None,
+            Arc::new(DownloadTaskControl::default()),
+        )
+        .await
     }
 
     #[cfg(windows)]
@@ -1025,6 +1202,25 @@ impl DownloadManager {
         base_dir: PathBuf,
         normalized_url: String,
         cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
+    ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
+        self.run_website_discovery_with_cookies_and_control(
+            executable,
+            base_dir,
+            normalized_url,
+            cookies,
+            Arc::new(DownloadTaskControl::default()),
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn run_website_discovery_with_cookies_and_control(
+        &self,
+        executable: PathBuf,
+        base_dir: PathBuf,
+        normalized_url: String,
+        cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
+        control: Arc<DownloadTaskControl>,
     ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
         struct DiscoveryControlGuard {
             state: Arc<Mutex<DownloadState>>,
@@ -1039,7 +1235,6 @@ impl DownloadManager {
             }
         }
 
-        let control = Arc::new(DownloadTaskControl::default());
         let control_id = format!("discovery-{}-{}", current_timestamp_ms(), rand_id());
         {
             let mut state = self
@@ -1226,6 +1421,27 @@ impl DownloadManager {
                 crate::media::yt_dlp::DownloadPlan::AudioMp3 { .. } => None,
             };
 
+            let estimated_total_bytes: Option<u64> = {
+                let primary_size = catalog
+                    .formats
+                    .iter()
+                    .find(|f| f.format_id == download_plan.primary_format_id())
+                    .and_then(|f| f.file_size);
+                let audio_size = download_plan.audio_format_id().and_then(|aid| {
+                    catalog
+                        .formats
+                        .iter()
+                        .find(|f| f.format_id == aid)
+                        .and_then(|f| f.file_size)
+                });
+                match (primary_size, audio_size) {
+                    (Some(v), Some(a)) => Some(v.saturating_add(a)),
+                    (Some(v), None) => Some(v),
+                    (None, Some(a)) => Some(a),
+                    (None, None) => catalog.formats.first().and_then(|f| f.file_size),
+                }
+            };
+
             let control = Arc::new(DownloadTaskControl::default());
             let entry = DownloadEntry {
                 id: id.clone(),
@@ -1233,7 +1449,7 @@ impl DownloadManager {
                 destination: destination.to_string_lossy().to_string(),
                 filename,
                 status: DownloadStatus::Queued,
-                total_bytes: None,
+                total_bytes: estimated_total_bytes,
                 downloaded_bytes: 0,
                 speed_bytes_per_second: 0.0,
                 elapsed_ms: 0,
@@ -1271,6 +1487,11 @@ impl DownloadManager {
             (entry, control)
         };
 
+        let effective_cookies = if catalog.anonymous_fallback {
+            None
+        } else {
+            cookies
+        };
         emit_entry_optional(app, entry.clone());
         spawn_website_worker(
             app.cloned(),
@@ -1281,7 +1502,7 @@ impl DownloadManager {
             executable,
             download_plan,
             control,
-            cookies,
+            effective_cookies,
         );
         Ok(entry)
     }
@@ -3444,6 +3665,14 @@ pub async fn discover_website_media(
     _cookie_token: Option<String>,
 ) -> Result<crate::media::yt_dlp::VideoDiscovery, String> {
     Err("Website video discovery is supported on Windows only.".into())
+}
+
+#[tauri::command]
+pub fn cancel_website_discovery(
+    manager: tauri::State<'_, DownloadManager>,
+    url: String,
+) {
+    manager.cancel_website_discovery_for_url(&url);
 }
 
 #[cfg(windows)]
@@ -7881,6 +8110,7 @@ mod tests {
             title: "Website Clip".into(),
             duration_seconds: Some(15.0),
             extractor: "ExampleSite".into(),
+            anonymous_fallback: false,
             formats: vec![
                 crate::media::yt_dlp::DiscoveredFormat {
                     format_id: "muxed-mp4".into(),
@@ -9014,6 +9244,7 @@ mod tests {
             duration_seconds: Some(0.5),
             extractor: "FixtureSite".into(),
             best_available: true,
+            anonymous_fallback: false,
             formats: vec![
                 crate::media::yt_dlp::DiscoveredFormat {
                     format_id: "137".into(),
@@ -12014,6 +12245,7 @@ mod tests {
             extractor: "generic".into(),
             duration_seconds: Some(10.0),
             best_available: true,
+            anonymous_fallback: false,
             formats: vec![crate::media::yt_dlp::DiscoveredFormat {
                 format_id: "18".into(),
                 resolution: Some("640x360".into()),

@@ -204,6 +204,8 @@ pub struct VideoDiscovery {
     pub extractor: String,
     pub formats: Vec<DiscoveredFormat>,
     pub best_available: bool,
+    #[serde(default)]
+    pub anonymous_fallback: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -259,6 +261,7 @@ pub(crate) enum VideoDownloadError {
     NoMuxedMp4,
     MergeFailed,
     ProcessFailed,
+    ProcessFailedWithDetail { code: u32, reason: String },
     TimedOut,
     IdleTimedOut,
     Cancelled,
@@ -284,6 +287,7 @@ impl std::fmt::Display for VideoDownloadError {
             Self::NoMuxedMp4 => "No muxed MP4 or WebM format is available for this video.",
             Self::MergeFailed => "Audio and video streams could not be merged.",
             Self::ProcessFailed => "The video could not be downloaded from this page.",
+            Self::ProcessFailedWithDetail { reason, .. } => return f.write_str(reason),
             Self::TimedOut => "The video download timed out.",
             Self::IdleTimedOut => "The video download stalled without progress and timed out.",
             Self::Cancelled => "The video download was cancelled.",
@@ -422,18 +426,66 @@ pub(crate) fn retain_muxed_formats(
     Ok(discovery)
 }
 
-/// Retains muxed MP4/WebM formats when present; otherwise falls back to keeping
-/// valid split video/audio streams when a split merge plan is available.
+/// Returns true when a yt-dlp / discovery error specifically indicates that no
+/// matching format was returned (as opposed to login-gating, network, or
+/// process failures). Used to trigger graceful format/cookie fallbacks.
+pub(crate) fn is_format_unavailable_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("requested format is not available")
+        || lower.contains("no video formats found")
+        || lower.contains("no muxed mp4 or webm format is available")
+        || lower.contains("no downloadable video format")
+        || lower.contains("format is not available")
+}
+
+/// Runs a discovery closure with optional cookies. If discovery WITH cookies
+/// fails specifically with a format-unavailable error (e.g. YouTube returning
+/// restricted formats for an authenticated web client), retries ONCE without
+/// cookies (anonymous) and marks `anonymous_fallback = true` on success.
+/// Login-gated errors do NOT skip cookies.
+pub(crate) fn discover_with_cookie_fallback_runner<F>(
+    has_cookies: bool,
+    mut run_attempt: F,
+) -> Result<VideoDiscovery, String>
+where
+    F: FnMut(bool) -> Result<VideoDiscovery, String>,
+{
+    match run_attempt(has_cookies) {
+        Ok(discovery) => Ok(discovery),
+        Err(err) if has_cookies && is_format_unavailable_error(&err) => {
+            let mut anonymous = run_attempt(false)?;
+            anonymous.anonymous_fallback = true;
+            Ok(anonymous)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Retains muxed MP4/WebM formats AND valid split video/audio streams when
+/// available (so a 360p muxed format never discards higher-resolution split
+/// formats). Falls back to any valid video format if neither muxed MP4/WebM
+/// nor split video+audio is present.
 pub(crate) fn retain_downloadable_formats(
     mut discovery: VideoDiscovery,
 ) -> Result<VideoDiscovery, VideoDownloadError> {
-    if discovery.formats.iter().any(is_muxed_mp4_or_webm) {
-        return retain_muxed_formats(discovery);
+    let has_muxed = discovery.formats.iter().any(is_muxed_mp4_or_webm);
+    let has_split = select_split_format(&discovery, &FormatSelection::BestAvailable).is_ok();
+    if has_muxed || has_split {
+        discovery.formats.retain(|format| {
+            is_muxed_mp4_or_webm(format)
+                || (has_split && (is_video_only_format(format) || is_audio_only_format(format)))
+        });
+        discovery.best_available = true;
+        return Ok(discovery);
     }
-    if select_split_format(&discovery, &FormatSelection::BestAvailable).is_ok() {
+    let has_any_muxed_video = discovery
+        .formats
+        .iter()
+        .any(|format| valid_format_id(&format.format_id) && format.has_video && format.has_audio);
+    if has_any_muxed_video {
         discovery
             .formats
-            .retain(|format| is_video_only_format(format) || is_audio_only_format(format));
+            .retain(|format| valid_format_id(&format.format_id) && format.has_video && format.has_audio);
         discovery.best_available = true;
         return Ok(discovery);
     }
@@ -624,28 +676,44 @@ pub(crate) fn discover_in_workspace_with_cookies(
     control: &DownloadTaskControl,
     cookies: Option<&[BrowserCookie]>,
 ) -> Result<VideoDiscovery, String> {
-    let mut task_workspace = RuntimeTempDir::create(base_directory)
-        .map_err(|_| DiscoveryError::TemporaryWorkspaceUnavailable.to_string())?;
-    let discovery = discover_with_limits_and_cookies(
-        executable,
-        task_workspace.path(),
-        page_url,
-        control,
-        DISCOVERY_TIMEOUT,
-        MAX_METADATA_BYTES,
-        Vec::new(),
-        None,
-        cookies,
-    );
-    if matches!(discovery, Err(DiscoveryError::TemporaryCleanupFailed)) {
-        task_workspace.preserve_with_evidence("discovery_task_cleanup_failed");
-        return Err(DiscoveryError::TemporaryCleanupFailed.to_string());
-    }
-    task_workspace
-        .cleanup()
-        .map_err(|_| DiscoveryError::TemporaryCleanupFailed.to_string())?;
-    let discovery = discovery.map_err(|error| error.to_string())?;
-    retain_downloadable_formats(discovery).map_err(|error| error.to_string())
+    let has_cookies = cookies.is_some_and(|list| !list.is_empty());
+    discover_with_cookie_fallback_runner(has_cookies, |use_cookies| {
+        let attempt_cookies = if use_cookies { cookies } else { None };
+        let run_once = |ignore_no_formats_error: bool| -> Result<VideoDiscovery, DiscoveryError> {
+            let mut task_workspace = RuntimeTempDir::create(base_directory)
+                .map_err(|_| DiscoveryError::TemporaryWorkspaceUnavailable)?;
+            let discovery = discover_with_limits_and_cookies_opts(
+                executable,
+                task_workspace.path(),
+                page_url,
+                control,
+                DISCOVERY_TIMEOUT,
+                MAX_METADATA_BYTES,
+                Vec::new(),
+                None,
+                attempt_cookies,
+                ignore_no_formats_error,
+            );
+            if matches!(discovery, Err(DiscoveryError::TemporaryCleanupFailed)) {
+                task_workspace.preserve_with_evidence("discovery_task_cleanup_failed");
+                return Err(DiscoveryError::TemporaryCleanupFailed);
+            }
+            task_workspace
+                .cleanup()
+                .map_err(|_| DiscoveryError::TemporaryCleanupFailed)?;
+            discovery
+        };
+        let discovery = match run_once(false) {
+            Ok(d) => d,
+            Err(DiscoveryError::ProcessFailedWithDetail { ref stderr_tail, .. })
+                if is_format_unavailable_error(stderr_tail) && !control.is_cancelled() =>
+            {
+                run_once(true).map_err(|error| error.to_string())?
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        retain_downloadable_formats(discovery).map_err(|error| error.to_string())
+    })
 }
 
 /// Runs metadata-only discovery inside an exclusively created per-call task
@@ -742,6 +810,34 @@ fn discover_with_limits_and_cookies(
     test_mode: Option<&str>,
     cookies: Option<&[BrowserCookie]>,
 ) -> Result<VideoDiscovery, DiscoveryError> {
+    discover_with_limits_and_cookies_opts(
+        executable,
+        working_directory,
+        page_url,
+        control,
+        timeout,
+        output_limit,
+        test_prefix,
+        test_mode,
+        cookies,
+        false,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn discover_with_limits_and_cookies_opts(
+    executable: &Path,
+    working_directory: &Path,
+    page_url: &str,
+    control: &DownloadTaskControl,
+    timeout: Duration,
+    output_limit: usize,
+    test_prefix: Vec<std::ffi::OsString>,
+    test_mode: Option<&str>,
+    cookies: Option<&[BrowserCookie]>,
+    ignore_no_formats_error: bool,
+) -> Result<VideoDiscovery, DiscoveryError> {
     use crate::process::{ProcessOutcome, ProcessSpec, run_supervised};
     use std::ffi::OsString;
 
@@ -760,9 +856,10 @@ fn discover_with_limits_and_cookies(
     };
     let mut args = test_prefix;
     if test_mode.is_none() {
-        args.extend(yt_dlp_metadata_args_with_cookies(
+        args.extend(yt_dlp_metadata_args_with_cookies_opts(
             &normalized_url,
             cookies_guard.as_ref().map(ScopedCookiesFile::path),
+            ignore_no_formats_error,
         ));
     }
     #[cfg(not(test))]
@@ -892,6 +989,14 @@ fn yt_dlp_metadata_args_with_cookies(
     url: &str,
     cookies_file: Option<&Path>,
 ) -> Vec<std::ffi::OsString> {
+    yt_dlp_metadata_args_with_cookies_opts(url, cookies_file, false)
+}
+
+fn yt_dlp_metadata_args_with_cookies_opts(
+    url: &str,
+    cookies_file: Option<&Path>,
+    ignore_no_formats_error: bool,
+) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
     let mut args = vec![
         OsString::from("--ignore-config"),
@@ -915,6 +1020,11 @@ fn yt_dlp_metadata_args_with_cookies(
         OsString::from("0"),
         OsString::from("--skip-download"),
         OsString::from("--dump-single-json"),
+    ]);
+    if ignore_no_formats_error {
+        args.push(OsString::from("--ignore-no-formats-error"));
+    }
+    args.extend([
         OsString::from("--no-write-info-json"),
         OsString::from("--no-write-thumbnail"),
         OsString::from("--no-write-subs"),
@@ -1043,18 +1153,33 @@ pub(crate) fn download_selected_video_with_cookies(
     cookies: Option<&[BrowserCookie]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
-    download_selected_video_with_test_hooks_and_cookies(
-        executable,
-        page_url,
-        destination,
-        selected_format,
-        control,
-        MAX_VIDEO_DOWNLOAD_BYTES,
-        VIDEO_DOWNLOAD_TIMEOUT,
-        Vec::new(),
-        None,
-        cookies,
-        on_progress,
+    let has_cookies = cookies.is_some_and(|list| !list.is_empty());
+    let fallback_selector = format!("best[ext={}]", selected_format.extension);
+    let fallbacks = [fallback_selector.as_str()];
+    run_download_with_fallback_chain(
+        has_cookies,
+        &selected_format.selector,
+        &fallbacks,
+        |selector, use_cookies| {
+            let attempt_format = SelectedFormat {
+                selector: selector.to_owned(),
+                extension: selected_format.extension,
+            };
+            let attempt_cookies = if use_cookies { cookies } else { None };
+            download_selected_video_with_test_hooks_and_cookies(
+                executable,
+                page_url,
+                destination,
+                &attempt_format,
+                control,
+                MAX_VIDEO_DOWNLOAD_BYTES,
+                VIDEO_DOWNLOAD_TIMEOUT,
+                Vec::new(),
+                None,
+                attempt_cookies,
+                std::sync::Arc::clone(&on_progress),
+            )
+        },
     )
 }
 
@@ -1733,14 +1858,13 @@ pub(crate) fn select_download_plan(
                     && f.audio_codec.as_deref() != Some("none")
                     && valid_format_id(&f.format_id)
             };
-            // 1. Exact native muxed match
-            if let Some(exact_muxed) = catalog
-                .formats
-                .iter()
-                .filter(|f| is_muxed_mp4_webm(f) && f.height == Some(target))
-                .max_by_key(|f| (f.container.as_deref() == Some("mp4"), f.file_size.unwrap_or(0)))
-            {
-                let ext = if exact_muxed
+            let is_mp4_container = |f: &DiscoveredFormat| {
+                f.container
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("mp4"))
+            };
+            let muxed_plan_for_target = |f: &DiscoveredFormat| -> DownloadPlan {
+                let ext = if f
                     .container
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case("webm"))
@@ -1749,12 +1873,34 @@ pub(crate) fn select_download_plan(
                 } else {
                     "mp4"
                 };
+                if ext == "mp4" && f.height.is_some_and(|h| h <= target) {
+                    DownloadPlan::Muxed(SelectedFormat {
+                        selector: f.format_id.clone(),
+                        extension: "mp4",
+                    })
+                } else {
+                    DownloadPlan::ScaledMuxed {
+                        selected: SelectedFormat {
+                            selector: f.format_id.clone(),
+                            extension: ext,
+                        },
+                        target_height: target,
+                    }
+                }
+            };
+
+            // Tier 1: Exact native match at target height (preferring MP4 muxed, then any-codec split, then WebM muxed).
+            if let Some(exact_muxed) = catalog
+                .formats
+                .iter()
+                .filter(|f| is_muxed_mp4_webm(f) && is_mp4_container(f) && f.height == Some(target))
+                .max_by_key(|f| f.file_size.unwrap_or(0))
+            {
                 return Ok(DownloadPlan::Muxed(SelectedFormat {
                     selector: exact_muxed.format_id.clone(),
-                    extension: ext,
+                    extension: "mp4",
                 }));
             }
-            // 2. Exact native split match (video-only at exact height + best audio)
             if let Some(exact_video) = catalog
                 .formats
                 .iter()
@@ -1770,50 +1916,99 @@ pub(crate) fn select_download_plan(
                     }));
                 }
             }
-            // 3. Otherwise pick smallest format >= target (or best available if heights are unknown),
-            //    and downscale with FFmpeg after download (never upscale).
-            if let Some(higher_muxed) = catalog
+            if let Some(exact_webm_muxed) = catalog
                 .formats
                 .iter()
-                .filter(|f| is_muxed_mp4_webm(f) && f.height.is_some_and(|h| h >= target))
-                .min_by_key(|f| f.height.unwrap_or(u32::MAX))
+                .filter(|f| is_muxed_mp4_webm(f) && f.height == Some(target))
+                .max_by_key(|f| f.file_size.unwrap_or(0))
             {
-                let ext = if higher_muxed
-                    .container
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("webm"))
-                {
-                    "webm"
-                } else {
-                    "mp4"
-                };
-                return Ok(DownloadPlan::ScaledMuxed {
-                    selected: SelectedFormat {
-                        selector: higher_muxed.format_id.clone(),
-                        extension: ext,
-                    },
-                    target_height: target,
-                });
+                return Ok(muxed_plan_for_target(exact_webm_muxed));
             }
-            if let Some(higher_video) = catalog
+
+            // Tier 2: Any codec at or below target height (target is a maximum, never upscales).
+            // Compares best muxed <= target vs best split <= target and picks the highest resolution <= target.
+            let best_muxed_below = catalog
                 .formats
                 .iter()
-                .filter(|f| is_video_only_format(f) && f.height.is_some_and(|h| h >= target))
-                .min_by_key(|f| f.height.unwrap_or(u32::MAX))
-            {
-                let prefer_mp4 = is_mp4_friendly_video(higher_video);
-                if let Some(audio) = best_audio_for_container(&catalog.formats, prefer_mp4) {
+                .filter(|f| is_muxed_mp4_webm(f) && f.height.is_some_and(|h| h <= target))
+                .max_by_key(|f| (f.height.unwrap_or(0), is_mp4_container(f), f.file_size.unwrap_or(0)));
+            let best_split_below = catalog
+                .formats
+                .iter()
+                .filter(|f| is_video_only_format(f) && f.height.is_some_and(|h| h <= target))
+                .max_by_key(|f| (f.height.unwrap_or(0), is_mp4_friendly_video(f), f.file_size.unwrap_or(0)))
+                .and_then(|video| {
+                    let prefer_mp4 = is_mp4_friendly_video(video);
+                    best_audio_for_container(&catalog.formats, prefer_mp4).map(|audio| (video, audio))
+                });
+            match (best_muxed_below, best_split_below) {
+                (Some(muxed), Some((video, audio))) => {
+                    let mh = muxed.height.unwrap_or(0);
+                    let vh = video.height.unwrap_or(0);
+                    if vh > mh {
+                        return Ok(DownloadPlan::Split(SplitFormatSelection {
+                            video_format_id: video.format_id.clone(),
+                            audio_format_id: audio.format_id.clone(),
+                            container: "mp4",
+                        }));
+                    }
+                    return Ok(muxed_plan_for_target(muxed));
+                }
+                (Some(muxed), None) => return Ok(muxed_plan_for_target(muxed)),
+                (None, Some((video, audio))) => {
+                    return Ok(DownloadPlan::Split(SplitFormatSelection {
+                        video_format_id: video.format_id.clone(),
+                        audio_format_id: audio.format_id.clone(),
+                        container: "mp4",
+                    }));
+                }
+                (None, None) => {}
+            }
+
+            // Tier 3: Smallest format above target (any codec) -> FFmpeg downscales to target (never upscales).
+            let higher_muxed = catalog
+                .formats
+                .iter()
+                .filter(|f| is_muxed_mp4_webm(f) && f.height.is_some_and(|h| h > target))
+                .min_by_key(|f| (f.height.unwrap_or(u32::MAX), !is_mp4_container(f)));
+            let higher_split = catalog
+                .formats
+                .iter()
+                .filter(|f| is_video_only_format(f) && f.height.is_some_and(|h| h > target))
+                .min_by_key(|f| (f.height.unwrap_or(u32::MAX), !is_mp4_friendly_video(f)))
+                .and_then(|video| {
+                    let prefer_mp4 = is_mp4_friendly_video(video);
+                    best_audio_for_container(&catalog.formats, prefer_mp4).map(|audio| (video, audio))
+                });
+            match (higher_muxed, higher_split) {
+                (Some(muxed), Some((video, audio))) => {
+                    if video.height.unwrap_or(u32::MAX) < muxed.height.unwrap_or(u32::MAX) {
+                        return Ok(DownloadPlan::ScaledSplit {
+                            split: SplitFormatSelection {
+                                video_format_id: video.format_id.clone(),
+                                audio_format_id: audio.format_id.clone(),
+                                container: "mp4",
+                            },
+                            target_height: target,
+                        });
+                    }
+                    return Ok(muxed_plan_for_target(muxed));
+                }
+                (Some(muxed), None) => return Ok(muxed_plan_for_target(muxed)),
+                (None, Some((video, audio))) => {
                     return Ok(DownloadPlan::ScaledSplit {
                         split: SplitFormatSelection {
-                            video_format_id: higher_video.format_id.clone(),
+                            video_format_id: video.format_id.clone(),
                             audio_format_id: audio.format_id.clone(),
                             container: "mp4",
                         },
                         target_height: target,
                     });
                 }
+                (None, None) => {}
             }
-            // Fallback: unknown heights (e.g. Facebook sd/hd) or source lower than target -> probe & downscale only if actual > target
+
+            // Tier 4: Best available overall (unknown heights like Facebook sd/hd, or any remaining video format).
             match select_download_plan(catalog, &FormatSelection::BestAvailable)? {
                 DownloadPlan::Muxed(selected) => Ok(DownloadPlan::ScaledMuxed {
                     selected,
@@ -1830,7 +2025,36 @@ pub(crate) fn select_download_plan(
             Ok(muxed) => Ok(DownloadPlan::Muxed(muxed)),
             Err(VideoDownloadError::InvalidSelection) => Err(VideoDownloadError::InvalidSelection),
             Err(VideoDownloadError::NoMuxedMp4 | VideoDownloadError::SplitStreamsUnsupported) => {
-                Ok(DownloadPlan::Split(select_split_format(catalog, selection)?))
+                match select_split_format(catalog, selection) {
+                    Ok(split) => Ok(DownloadPlan::Split(split)),
+                    Err(err) if matches!(selection, FormatSelection::BestAvailable) => {
+                        // Final graceful fallback: if ANY valid downloadable video format exists,
+                        // select it instead of dead-ending with NoMuxedMp4.
+                        if let Some(any_video) = catalog
+                            .formats
+                            .iter()
+                            .filter(|f| valid_format_id(&f.format_id) && f.has_video)
+                            .max_by_key(|f| (f.has_audio, f.height.unwrap_or(0), f.file_size.unwrap_or(0)))
+                        {
+                            let ext = if any_video
+                                .container
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case("webm"))
+                            {
+                                "webm"
+                            } else {
+                                "mp4"
+                            };
+                            Ok(DownloadPlan::Muxed(SelectedFormat {
+                                selector: any_video.format_id.clone(),
+                                extension: ext,
+                            }))
+                        } else {
+                            Err(err)
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Err(other) => Err(other),
         },
@@ -2043,7 +2267,22 @@ pub(crate) fn download_audio_mp3_with_cookies(
             return Err(VideoDownloadError::TemporaryCleanupFailed);
         }
     };
-    let (raw_audio_path, _) = match run_ytdlp_stream_into_dir(
+    let audio_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync> = {
+        let cb = std::sync::Arc::clone(&on_progress);
+        std::sync::Arc::new(move |mut p: VideoDownloadProgress| {
+            // Keep transfer progress <= 99% until MP3 conversion starts ("Finishing...").
+            if p.percent.is_some_and(|pct| pct >= 100.0) {
+                p.percent = Some(99.0);
+            }
+            if let Some(total) = p.total_bytes {
+                if total > 0 && p.downloaded_bytes >= total {
+                    p.downloaded_bytes = total.saturating_sub(1);
+                }
+            }
+            cb(p);
+        })
+    };
+    let (raw_audio_path, raw_audio_bytes) = match run_ytdlp_stream_into_dir(
         ytdlp_executable,
         &normalized_url,
         format_id,
@@ -2052,7 +2291,7 @@ pub(crate) fn download_audio_mp3_with_cookies(
         MAX_VIDEO_DOWNLOAD_BYTES,
         control,
         cookies,
-        std::sync::Arc::clone(&on_progress),
+        audio_progress,
     ) {
         Ok(res) => res,
         Err(err) => {
@@ -2061,6 +2300,16 @@ pub(crate) fn download_audio_mp3_with_cookies(
             return Err(err);
         }
     };
+
+    // Signal 100% downloaded -> UI displays "Finishing..." while FFmpeg converts to MP3.
+    let finish_started = std::time::Instant::now();
+    on_progress(VideoDownloadProgress {
+        downloaded_bytes: raw_audio_bytes,
+        total_bytes: Some(raw_audio_bytes.max(1)),
+        speed_bytes_per_second: None,
+        eta_seconds: Some(0.0),
+        percent: Some(100.0),
+    });
 
     let stage_clean = {
         let s = job_stage.path().to_string_lossy();
@@ -2094,6 +2343,12 @@ pub(crate) fn download_audio_mp3_with_cookies(
             });
         }
     };
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[FluxNet][finish-timing] mp3_convert_ms={} bytes={mp3_bytes}",
+        finish_started.elapsed().as_millis()
+    );
+    let _ = finish_started;
     let _ = audio_stage.cleanup();
 
     let transfer_path = match create_transfer_link(&mp3_out, &parent) {
@@ -2213,6 +2468,21 @@ pub(crate) fn download_split_video_with_cookies(
         Ok(dir) => dir,
         Err(_) => return cleanup_stage_with_error(job_stage, VideoDownloadError::TemporaryCleanupFailed),
     };
+    let capped_stream_progress = |cb: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>|
+        -> std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync> {
+        std::sync::Arc::new(move |mut p: VideoDownloadProgress| {
+            // Keep transfer progress <= 99% until both streams finish and FFmpeg merge begins.
+            if p.percent.is_some_and(|pct| pct >= 100.0) {
+                p.percent = Some(99.0);
+            }
+            if let Some(total) = p.total_bytes {
+                if total > 0 && p.downloaded_bytes >= total {
+                    p.downloaded_bytes = total.saturating_sub(1);
+                }
+            }
+            cb(p);
+        })
+    };
     let (video_file, video_bytes) = match run_ytdlp_stream_into_dir(
         ytdlp_executable,
         &normalized_url,
@@ -2222,7 +2492,7 @@ pub(crate) fn download_split_video_with_cookies(
         MAX_VIDEO_DOWNLOAD_BYTES,
         control,
         cookies,
-        std::sync::Arc::clone(&on_progress),
+        capped_stream_progress(std::sync::Arc::clone(&on_progress)),
     ) {
         Ok(res) => res,
         Err(err) => {
@@ -2248,7 +2518,7 @@ pub(crate) fn download_split_video_with_cookies(
             return cleanup_stage_with_error(job_stage, VideoDownloadError::TemporaryCleanupFailed);
         }
     };
-    let (audio_file, _audio_bytes) = match run_ytdlp_stream_into_dir(
+    let (audio_file, audio_bytes) = match run_ytdlp_stream_into_dir(
         ytdlp_executable,
         &normalized_url,
         &split.audio_format_id,
@@ -2257,7 +2527,7 @@ pub(crate) fn download_split_video_with_cookies(
         remaining_budget,
         control,
         cookies,
-        std::sync::Arc::clone(&on_progress),
+        capped_stream_progress(std::sync::Arc::clone(&on_progress)),
     ) {
         Ok(res) => res,
         Err(err) => {
@@ -2266,6 +2536,17 @@ pub(crate) fn download_split_video_with_cookies(
             return cleanup_stage_with_error(job_stage, err);
         }
     };
+
+    // Signal 100% downloaded -> UI displays "Finishing..." while FFmpeg merges & commits.
+    let finish_started = std::time::Instant::now();
+    let combined_downloaded = video_bytes.saturating_add(audio_bytes);
+    on_progress(VideoDownloadProgress {
+        downloaded_bytes: combined_downloaded,
+        total_bytes: Some(combined_downloaded.max(1)),
+        speed_bytes_per_second: None,
+        eta_seconds: Some(0.0),
+        percent: Some(100.0),
+    });
 
     let adapter = FfmpegAdapter {
         ffmpeg_executable: ffmpeg_executable.to_path_buf(),
@@ -2298,6 +2579,13 @@ pub(crate) fn download_split_video_with_cookies(
 
     let _ = audio_stage.cleanup();
     let _ = video_stage.cleanup();
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[FluxNet][finish-timing] split_merge_ms={} bytes={}",
+        finish_started.elapsed().as_millis(),
+        merged.bytes
+    );
+    let _ = finish_started;
 
     let transfer_path = match create_transfer_link(&merged.path, &parent) {
         Ok(path) => path,
@@ -2351,8 +2639,189 @@ pub(crate) fn download_split_video_with_cookies(
 }
 
 #[cfg(windows)]
+/// Formats a non-zero yt-dlp download exit into an honest, redacted user-facing
+/// message (never echoing raw cookie values or signed URLs) and reports whether
+/// the failure is a 403/format-class error eligible for download-time fallback.
+pub(crate) fn format_ytdlp_download_failure(code: u32, raw_stderr: &[u8]) -> (String, bool) {
+    let text = String::from_utf8_lossy(raw_stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tail_joined = lines
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let detail = redact_metadata_text(&tail_joined, 360);
+    #[cfg(debug_assertions)]
+    eprintln!("[FluxNet][yt-dlp-download-failed] exit_code={code} stderr={detail}");
+
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("403") || lower.contains("forbidden") {
+        return (
+            format!("The site refused the media stream (HTTP 403): {detail}"),
+            true,
+        );
+    }
+    if is_format_unavailable_error(&detail) {
+        return (
+            format!("Requested format was not available for download: {detail}"),
+            true,
+        );
+    }
+    if lower.contains("sign in")
+        || lower.contains("login")
+        || lower.contains("private video")
+        || lower.contains("members-only")
+        || lower.contains("confirm you're not a bot")
+        || lower.contains("age-restricted")
+    {
+        return (
+            format!("This video requires browser login or verification: {detail}"),
+            false,
+        );
+    }
+    if lower.contains("video is unavailable")
+        || lower.contains("has been removed")
+        || lower.contains("no longer available")
+    {
+        return (
+            format!("This video is unavailable on the source site: {detail}"),
+            false,
+        );
+    }
+    if detail.is_empty() {
+        return (
+            format!("The video download process exited with code {code}."),
+            false,
+        );
+    }
+    (format!("Download failed (exit code {code}): {detail}"), false)
+}
+
+pub(crate) fn is_retryable_download_error(err: &VideoDownloadError) -> bool {
+    match err {
+        VideoDownloadError::ProcessFailedWithDetail { reason, .. } => {
+            let lower = reason.to_ascii_lowercase();
+            lower.contains("http 403")
+                || lower.contains("forbidden")
+                || is_format_unavailable_error(reason)
+        }
+        _ => false,
+    }
+}
+
+/// Download-time fallback chain mirroring Part 35:
+/// 1. Primary selector with initial cookie mode.
+/// 2. On 403/format-unavailable when cookies were used: retry ONCE anonymously (no cookies).
+/// 3. If still failing with 403/format-unavailable: try progressively looser fallback selectors.
+/// Login-gated errors never drop cookies.
+pub(crate) fn run_download_with_fallback_chain<T, F>(
+    has_cookies: bool,
+    primary_selector: &str,
+    fallback_selectors: &[&str],
+    mut run_attempt: F,
+) -> Result<T, VideoDownloadError>
+where
+    F: FnMut(&str, bool) -> Result<T, VideoDownloadError>,
+{
+    let first = run_attempt(primary_selector, has_cookies);
+    let mut last_err = match first {
+        Ok(val) => return Ok(val),
+        Err(err) if is_retryable_download_error(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    let mut effective_cookies = has_cookies;
+    if has_cookies {
+        // Retry once anonymously without cookies (public videos often fail 403/SABR with web cookies)
+        match run_attempt(primary_selector, false) {
+            Ok(val) => return Ok(val),
+            Err(err) if is_retryable_download_error(&err) => {
+                effective_cookies = false;
+                last_err = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    for selector in fallback_selectors {
+        if *selector == primary_selector {
+            continue;
+        }
+        match run_attempt(selector, effective_cookies) {
+            Ok(val) => return Ok(val),
+            Err(err) if is_retryable_download_error(&err) => {
+                last_err = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(windows)]
+fn clear_stage_files_for_retry(stage_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(stage_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn run_ytdlp_stream_into_dir(
+    executable: &Path,
+    normalized_url: &str,
+    format_id: &str,
+    stream_role: &str,
+    stream_stage: &Path,
+    maximum_bytes: u64,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<(PathBuf, u64), VideoDownloadError> {
+    let has_cookies = cookies.is_some_and(|list| !list.is_empty());
+    let fallbacks: &[&str] = if stream_role == "audio" {
+        &["bestaudio[ext=m4a]/bestaudio/best"]
+    } else {
+        &["bestvideo[ext=mp4]/bestvideo", "best[ext=mp4]/best"]
+    };
+    let mut attempt_idx = 0usize;
+    run_download_with_fallback_chain(has_cookies, format_id, fallbacks, |selector, use_cookies| {
+        if attempt_idx > 0 {
+            clear_stage_files_for_retry(stream_stage);
+        }
+        attempt_idx += 1;
+        let attempt_cookies = if use_cookies { cookies } else { None };
+        run_ytdlp_stream_into_dir_once(
+            executable,
+            normalized_url,
+            selector,
+            stream_role,
+            stream_stage,
+            maximum_bytes,
+            control,
+            attempt_cookies,
+            std::sync::Arc::clone(&on_progress),
+        )
+    })
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn run_ytdlp_stream_into_dir_once(
     executable: &Path,
     normalized_url: &str,
     format_id: &str,
@@ -2484,7 +2953,10 @@ fn run_ytdlp_stream_into_dir(
     }
     match outcome {
         ProcessOutcome::Exited { code: 0, .. } => {}
-        ProcessOutcome::Exited { .. } => return Err(VideoDownloadError::ProcessFailed),
+        ProcessOutcome::Exited { code, stderr, .. } => {
+            let (reason, _) = format_ytdlp_download_failure(code, &stderr.bytes);
+            return Err(VideoDownloadError::ProcessFailedWithDetail { code, reason });
+        }
         ProcessOutcome::Cancelled { .. } | ProcessOutcome::Paused { .. } => {
             return Err(VideoDownloadError::Cancelled);
         }
@@ -2766,7 +3238,10 @@ fn prepare_download_file(
     use crate::process::ProcessOutcome;
     match outcome {
         ProcessOutcome::Exited { code: 0, .. } => {}
-        ProcessOutcome::Exited { .. } => return Err(VideoDownloadError::ProcessFailed),
+        ProcessOutcome::Exited { code, stderr, .. } => {
+            let (reason, _) = format_ytdlp_download_failure(code, &stderr.bytes);
+            return Err(VideoDownloadError::ProcessFailedWithDetail { code, reason });
+        }
         ProcessOutcome::Cancelled { .. } | ProcessOutcome::Paused { .. } => {
             return Err(VideoDownloadError::Cancelled);
         }
@@ -2997,7 +3472,38 @@ pub(crate) fn validate_public_page_url(raw: &str) -> Result<String, DiscoveryErr
             return Err(DiscoveryError::InvalidUrl);
         }
     }
+    let mut parsed = parsed;
+    strip_youtube_watch_playlist_params(&mut parsed, &host);
     Ok(parsed.to_string())
+}
+
+/// Strips single-video YouTube radio/playlist parameters (`list`, `index`,
+/// `start_radio`, `pp`) from `/watch?v=...` URLs so yt-dlp does not spend extra
+/// time parsing Mix/Radio metadata and pre-discovery cache keys stay stable.
+fn strip_youtube_watch_playlist_params(parsed: &mut reqwest::Url, host: &str) {
+    let is_youtube = host == "youtube.com" || host.ends_with(".youtube.com");
+    if !is_youtube || !parsed.path().eq_ignore_ascii_case("/watch") {
+        return;
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let has_video_id = pairs.iter().any(|(k, v)| k == "v" && !v.is_empty());
+    if !has_video_id {
+        return;
+    }
+    let had_playlist_param = pairs.iter().any(|(k, _)| {
+        matches!(k.as_str(), "list" | "index" | "start_radio" | "pp")
+    });
+    if !had_playlist_param {
+        return;
+    }
+    let kept: Vec<(String, String)> = pairs
+        .into_iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "list" | "index" | "start_radio" | "pp"))
+        .collect();
+    parsed.query_pairs_mut().clear().extend_pairs(kept);
 }
 
 pub(crate) fn parse_discovery_json(bytes: &[u8]) -> Result<VideoDiscovery, DiscoveryError> {
@@ -3100,6 +3606,7 @@ pub(crate) fn parse_discovery_json(bytes: &[u8]) -> Result<VideoDiscovery, Disco
         extractor,
         formats,
         best_available: true,
+        anonymous_fallback: false,
     })
 }
 
@@ -3144,6 +3651,23 @@ fn strip_verbatim_drive_prefix(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
+#[derive(Clone, PartialEq, Eq)]
+struct VerifiedYtdlpStamp {
+    size: u64,
+    last_write_time: u64,
+    creation_time: u64,
+}
+
+#[cfg(windows)]
+fn verified_ytdlp_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, VerifiedYtdlpStamp>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, VerifiedYtdlpStamp>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(windows)]
 pub(crate) fn verify_ytdlp_executable(candidate: &Path) -> Result<PathBuf, String> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -3170,10 +3694,23 @@ pub(crate) fn verify_ytdlp_executable(candidate: &Path) -> Result<PathBuf, Strin
     {
         return Err(VERIFIED_YTDLP_UNAVAILABLE_MSG.into());
     }
+    let stamp = VerifiedYtdlpStamp {
+        size: canonical_meta.len(),
+        last_write_time: canonical_meta.last_write_time(),
+        creation_time: canonical_meta.creation_time(),
+    };
+    if let Ok(cache) = verified_ytdlp_cache().lock() {
+        if cache.get(&normalized).is_some_and(|cached| cached == &stamp) {
+            return Ok(normalized);
+        }
+    }
     let digest = sha256_file(&normalized, VERIFIED_YTDLP_SIZE_BYTES)
         .map_err(|_| VERIFIED_YTDLP_UNAVAILABLE_MSG.to_owned())?;
     if digest != VERIFIED_YTDLP_SHA256 {
         return Err(VERIFIED_YTDLP_UNAVAILABLE_MSG.into());
+    }
+    if let Ok(mut cache) = verified_ytdlp_cache().lock() {
+        cache.insert(normalized.clone(), stamp);
     }
     Ok(normalized)
 }
@@ -4893,5 +5430,405 @@ mod tests {
         assert!(dl_on.iter().any(|a| a == "--no-cookies-from-browser"));
         assert!(!dl_on.iter().any(|a| a == "--no-cookies"));
         assert!(!dl_on.iter().any(|a| a == "--cookies-from-browser"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn part35_selector_fallback_chain_vp9_av1_above_360p_and_ultrawide() {
+        // Fixture A: VP9/AV1-only above 360p (360p muxed H.264 + 720p VP9 webm + 1080p AV1 mp4 + audio)
+        let vp9_av1_raw = VideoDiscovery {
+            title: "VP9 AV1 Mix".into(),
+            duration_seconds: Some(120.0),
+            extractor: "youtube".into(),
+            best_available: true,
+            anonymous_fallback: false,
+            formats: vec![
+                DiscoveredFormat {
+                    format_id: "18".into(),
+                    resolution: Some("640x360".into()),
+                    height: Some(360),
+                    fps: Some(30.0),
+                    video_codec: Some("avc1.42001E".into()),
+                    audio_codec: Some("mp4a.40.2".into()),
+                    container: Some("mp4".into()),
+                    file_size: Some(4_000_000),
+                    has_video: true,
+                    has_audio: true,
+                    requires_separate_audio: false,
+                },
+                DiscoveredFormat {
+                    format_id: "247".into(),
+                    resolution: Some("1280x720".into()),
+                    height: Some(720),
+                    fps: Some(30.0),
+                    video_codec: Some("vp09.00.31.08".into()),
+                    audio_codec: Some("none".into()),
+                    container: Some("webm".into()),
+                    file_size: Some(12_000_000),
+                    has_video: true,
+                    has_audio: false,
+                    requires_separate_audio: true,
+                },
+                DiscoveredFormat {
+                    format_id: "399".into(),
+                    resolution: Some("1920x1080".into()),
+                    height: Some(1080),
+                    fps: Some(30.0),
+                    video_codec: Some("av01.0.08M.08".into()),
+                    audio_codec: Some("none".into()),
+                    container: Some("mp4".into()),
+                    file_size: Some(20_000_000),
+                    has_video: true,
+                    has_audio: false,
+                    requires_separate_audio: true,
+                },
+                DiscoveredFormat {
+                    format_id: "140".into(),
+                    resolution: None,
+                    height: None,
+                    fps: None,
+                    video_codec: Some("none".into()),
+                    audio_codec: Some("mp4a.40.2".into()),
+                    container: Some("m4a".into()),
+                    file_size: Some(2_000_000),
+                    has_video: false,
+                    has_audio: true,
+                    requires_separate_audio: false,
+                },
+                DiscoveredFormat {
+                    format_id: "251".into(),
+                    resolution: None,
+                    height: None,
+                    fps: None,
+                    video_codec: Some("none".into()),
+                    audio_codec: Some("opus".into()),
+                    container: Some("webm".into()),
+                    file_size: Some(2_200_000),
+                    has_video: false,
+                    has_audio: true,
+                    requires_separate_audio: false,
+                },
+            ],
+        };
+        let retained = retain_downloadable_formats(vp9_av1_raw).unwrap();
+        // Must NOT drop 720p/1080p split formats just because 360p muxed exists
+        assert!(retained.formats.iter().any(|f| f.format_id == "18"));
+        assert!(retained.formats.iter().any(|f| f.format_id == "247"));
+        assert!(retained.formats.iter().any(|f| f.format_id == "399"));
+        assert!(retained.formats.iter().any(|f| f.format_id == "140"));
+
+        // Exact muxed 360p
+        let p360 = select_download_plan(&retained, &FormatSelection::TargetHeight(360)).unwrap();
+        assert_eq!(p360.primary_format_id(), "18");
+        assert!(matches!(p360, DownloadPlan::Muxed(_)));
+
+        // Exact split 720p (VP9 webm + audio)
+        let p720 = select_download_plan(&retained, &FormatSelection::TargetHeight(720)).unwrap();
+        assert_eq!(p720.primary_format_id(), "247");
+        assert!(p720.audio_format_id().is_some());
+        assert!(matches!(p720, DownloadPlan::Split(_)));
+
+        // Exact split 1080p (AV1 mp4 + m4a audio)
+        let p1080 = select_download_plan(&retained, &FormatSelection::TargetHeight(1080)).unwrap();
+        assert_eq!(p1080.primary_format_id(), "399");
+        assert_eq!(p1080.audio_format_id(), Some("140"));
+        assert!(matches!(p1080, DownloadPlan::Split(_)));
+
+        // Below smallest available (240p when min is 360p) -> downscale from 360p
+        let p240 = select_download_plan(&retained, &FormatSelection::TargetHeight(240)).unwrap();
+        assert_eq!(p240.primary_format_id(), "18");
+        assert!(matches!(
+            p240,
+            DownloadPlan::ScaledMuxed {
+                target_height: 240,
+                ..
+            }
+        ));
+
+        // Fixture B: Ultrawide split-only (like CPM-xtdY7TI: heights 320, 640, 960; zero muxed)
+        let ultrawide = VideoDiscovery {
+            title: "Ultrawide Split".into(),
+            duration_seconds: Some(200.0),
+            extractor: "youtube".into(),
+            best_available: true,
+            anonymous_fallback: false,
+            formats: vec![
+                DiscoveredFormat {
+                    format_id: "134".into(),
+                    resolution: Some("640x320".into()),
+                    height: Some(320),
+                    fps: Some(24.0),
+                    video_codec: Some("avc1.4d401e".into()),
+                    audio_codec: Some("none".into()),
+                    container: Some("mp4".into()),
+                    file_size: Some(3_000_000),
+                    has_video: true,
+                    has_audio: false,
+                    requires_separate_audio: true,
+                },
+                DiscoveredFormat {
+                    format_id: "247".into(),
+                    resolution: Some("1280x640".into()),
+                    height: Some(640),
+                    fps: Some(24.0),
+                    video_codec: Some("vp09.00.31.08".into()),
+                    audio_codec: Some("none".into()),
+                    container: Some("webm".into()),
+                    file_size: Some(8_000_000),
+                    has_video: true,
+                    has_audio: false,
+                    requires_separate_audio: true,
+                },
+                DiscoveredFormat {
+                    format_id: "399".into(),
+                    resolution: Some("1920x960".into()),
+                    height: Some(960),
+                    fps: Some(24.0),
+                    video_codec: Some("av01.0.08M.08".into()),
+                    audio_codec: Some("none".into()),
+                    container: Some("mp4".into()),
+                    file_size: Some(15_000_000),
+                    has_video: true,
+                    has_audio: false,
+                    requires_separate_audio: true,
+                },
+                DiscoveredFormat {
+                    format_id: "140".into(),
+                    resolution: None,
+                    height: None,
+                    fps: None,
+                    video_codec: Some("none".into()),
+                    audio_codec: Some("mp4a.40.2".into()),
+                    container: Some("m4a".into()),
+                    file_size: Some(1_500_000),
+                    has_video: false,
+                    has_audio: true,
+                    requires_separate_audio: false,
+                },
+            ],
+        };
+        // 720p target picks best-below-target (640p VP9) without upscaling
+        let uw720 = select_download_plan(&ultrawide, &FormatSelection::TargetHeight(720)).unwrap();
+        assert_eq!(uw720.primary_format_id(), "247");
+        assert!(matches!(uw720, DownloadPlan::Split(_)));
+
+        // 1080p target picks best-below-target (960p AV1) without upscaling
+        let uw1080 = select_download_plan(&ultrawide, &FormatSelection::TargetHeight(1080)).unwrap();
+        assert_eq!(uw1080.primary_format_id(), "399");
+        assert!(matches!(uw1080, DownloadPlan::Split(_)));
+
+        // 144p target (lower than 320p) downscales from 320p
+        let uw144 = select_download_plan(&ultrawide, &FormatSelection::TargetHeight(144)).unwrap();
+        assert_eq!(uw144.primary_format_id(), "134");
+        assert!(matches!(
+            uw144,
+            DownloadPlan::ScaledSplit {
+                target_height: 144,
+                ..
+            }
+        ));
+
+        // Fixture C: Best muxed overall fallback when height is unknown (e.g. Facebook sd/hd)
+        let unknown_height = VideoDiscovery {
+            title: "Unknown Height".into(),
+            duration_seconds: Some(30.0),
+            extractor: "facebook".into(),
+            best_available: true,
+            anonymous_fallback: false,
+            formats: vec![DiscoveredFormat {
+                format_id: "hd".into(),
+                resolution: None,
+                height: None,
+                fps: None,
+                video_codec: Some("avc1".into()),
+                audio_codec: Some("mp4a".into()),
+                container: Some("mp4".into()),
+                file_size: Some(5_000_000),
+                has_video: true,
+                has_audio: true,
+                requires_separate_audio: false,
+            }],
+        };
+        let fallback_plan =
+            select_download_plan(&unknown_height, &FormatSelection::TargetHeight(720)).unwrap();
+        assert!(matches!(
+            fallback_plan,
+            DownloadPlan::ScaledMuxed {
+                target_height: 720,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn part35_cookie_fallback_retries_once_without_cookies_only_on_format_unavailable() {
+        let sample = || VideoDiscovery {
+            title: "Public YouTube Video".into(),
+            duration_seconds: Some(60.0),
+            extractor: "youtube".into(),
+            formats: Vec::new(),
+            best_available: true,
+            anonymous_fallback: false,
+        };
+
+        // 1. Format-unavailable WITH cookies -> retries ONCE anonymously and sets anonymous_fallback=true
+        let mut attempts = Vec::new();
+        let res = discover_with_cookie_fallback_runner(true, |use_cookies| {
+            attempts.push(use_cookies);
+            if use_cookies {
+                Err("Video information could not be retrieved (yt-dlp exit code 1): ERROR: [youtube] CPM-xtdY7TI: Requested format is not available.".into())
+            } else {
+                Ok(sample())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, vec![true, false]);
+        assert!(res.anonymous_fallback);
+
+        // 2. Login-gated error WITH cookies -> does NOT retry anonymously
+        let mut login_attempts = Vec::new();
+        let login_err = discover_with_cookie_fallback_runner(true, |use_cookies| {
+            login_attempts.push(use_cookies);
+            Err("ERROR: [youtube] xyz: Sign in to confirm you're not a bot".into())
+        })
+        .unwrap_err();
+        assert_eq!(login_attempts, vec![true]);
+        assert!(login_err.contains("Sign in"));
+
+        // 3. Format-unavailable WITHOUT cookies -> does NOT retry
+        let mut anon_attempts = Vec::new();
+        let anon_err = discover_with_cookie_fallback_runner(false, |use_cookies| {
+            anon_attempts.push(use_cookies);
+            Err("ERROR: Requested format is not available.".into())
+        })
+        .unwrap_err();
+        assert_eq!(anon_attempts, vec![false]);
+        assert!(anon_err.contains("Requested format is not available"));
+    }
+
+    #[test]
+    fn part35_is_format_unavailable_error_classification() {
+        assert!(is_format_unavailable_error(
+            "Video information could not be retrieved (yt-dlp exit code 1): ERROR: [youtube] CPM-xtdY7TI: Requested format is not available."
+        ));
+        assert!(is_format_unavailable_error("ERROR: No video formats found"));
+        assert!(!is_format_unavailable_error(
+            "ERROR: Sign in to confirm you're not a bot"
+        ));
+        assert!(!is_format_unavailable_error("The video download timed out."));
+    }
+
+    #[test]
+    fn part41_strips_youtube_radio_list_params_on_single_video_watch_urls() {
+        let stripped = validate_public_page_url(
+            "https://www.youtube.com/watch?v=f419vqAt8PU&list=RDf419vqAt8PU&start_radio=1&index=2",
+        )
+        .unwrap();
+        assert_eq!(stripped, "https://www.youtube.com/watch?v=f419vqAt8PU");
+
+        // Preserves non-playlist params like timestamp `t`
+        let with_time = validate_public_page_url(
+            "https://www.youtube.com/watch?v=f419vqAt8PU&t=42s&list=RDf419vqAt8PU",
+        )
+        .unwrap();
+        assert_eq!(with_time, "https://www.youtube.com/watch?v=f419vqAt8PU&t=42s");
+
+        // Does NOT strip playlist-only URLs without a `v` parameter
+        let playlist_only =
+            validate_public_page_url("https://www.youtube.com/playlist?list=PL12345").unwrap();
+        assert_eq!(
+            playlist_only,
+            "https://www.youtube.com/playlist?list=PL12345"
+        );
+    }
+
+    #[test]
+    fn part42_download_fallback_chain_and_honest_error_formatting() {
+        // 1. HTTP 403 formatting is honest and retryable
+        let (msg_403, retry_403) = format_ytdlp_download_failure(
+            1,
+            b"ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        );
+        assert!(retry_403);
+        assert!(msg_403.contains("HTTP 403"));
+
+        // 2. Login-gated error is honest and NOT retryable for dropping cookies
+        let (msg_login, retry_login) = format_ytdlp_download_failure(
+            1,
+            b"ERROR: [youtube] xyz: Sign in to confirm you're not a bot",
+        );
+        assert!(!retry_login);
+        assert!(msg_login.contains("browser login"));
+
+        // 3. Fallback chain: cookies + 403 -> retries anonymously with same selector and succeeds
+        let mut trace = Vec::new();
+        let res = run_download_with_fallback_chain(
+            true,
+            "136",
+            &["bestvideo[ext=mp4]/bestvideo", "best[ext=mp4]/best"],
+            |sel, use_cookies| {
+                trace.push((sel.to_owned(), use_cookies));
+                if use_cookies {
+                    Err(VideoDownloadError::ProcessFailedWithDetail {
+                        code: 1,
+                        reason: "The site refused the media stream (HTTP 403): Forbidden".into(),
+                    })
+                } else {
+                    Ok("downloaded-ok")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res, "downloaded-ok");
+        assert_eq!(
+            trace,
+            vec![("136".to_owned(), true), ("136".to_owned(), false)]
+        );
+
+        // 4. Fallback chain: if primary selector still fails format-unavailable anonymously, tries looser selector
+        let mut trace2 = Vec::new();
+        let res2 = run_download_with_fallback_chain(
+            false,
+            "136",
+            &["bestvideo[ext=mp4]/bestvideo", "best[ext=mp4]/best"],
+            |sel, use_cookies| {
+                trace2.push((sel.to_owned(), use_cookies));
+                if sel == "136" {
+                    Err(VideoDownloadError::ProcessFailedWithDetail {
+                        code: 1,
+                        reason: "Requested format was not available for download: Requested format is not available".into(),
+                    })
+                } else {
+                    Ok("fallback-ok")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res2, "fallback-ok");
+        assert_eq!(
+            trace2,
+            vec![
+                ("136".to_owned(), false),
+                ("bestvideo[ext=mp4]/bestvideo".to_owned(), false)
+            ]
+        );
+
+        // 5. Login-gated error with cookies NEVER drops cookies
+        let mut trace3 = Vec::new();
+        let err3 = run_download_with_fallback_chain(
+            true,
+            "136",
+            &["bestvideo[ext=mp4]/bestvideo"],
+            |sel, use_cookies| {
+                trace3.push((sel.to_owned(), use_cookies));
+                Err::<(), _>(VideoDownloadError::ProcessFailedWithDetail {
+                    code: 1,
+                    reason: "This video requires browser login or verification: Sign in".into(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(trace3, vec![("136".to_owned(), true)]);
+        assert!(err3.to_string().contains("browser login"));
     }
 }

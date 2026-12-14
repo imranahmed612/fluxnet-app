@@ -103,6 +103,11 @@ export function joinDirectoryAndFilename(dir: string | null | undefined, filenam
   return `${dir.trim().replace(/[\\/]+$/, "")}\\${filename}`;
 }
 
+export function isAbsoluteSavePath(filePath: string): boolean {
+  const trimmed = (filePath || "").trim();
+  return /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\") || trimmed.startsWith("/");
+}
+
 export function resolveCategorySavePath(
   filename: string,
   category: DownloadCategory,
@@ -114,10 +119,7 @@ export function resolveCategorySavePath(
     return joinDirectoryAndFilename(remembered, filename);
   }
   if (defaultDownloadDirectory && defaultDownloadDirectory.trim()) {
-    const base = defaultDownloadDirectory.trim().replace(/[\\/]+$/, "");
-    return category === "General"
-      ? `${base}\\${filename}`
-      : `${base}\\${category}\\${filename}`;
+    return joinDirectoryAndFilename(defaultDownloadDirectory, filename);
   }
   return filename;
 }
@@ -155,6 +157,8 @@ export function DownloadFileInfoDialog({
   request,
   defaultDownloadDirectory,
   categoryDirectories,
+  discovering = false,
+  discoveryError = null,
   onRememberCategoryPath,
   onStartDownload,
   onDownloadLater,
@@ -163,6 +167,8 @@ export function DownloadFileInfoDialog({
   request: PendingFileInfoRequest;
   defaultDownloadDirectory: string | null;
   categoryDirectories: Record<string, string>;
+  discovering?: boolean;
+  discoveryError?: string | null;
   onRememberCategoryPath: (category: DownloadCategory, directory: string) => Promise<void>;
   onStartDownload: (destination: string) => Promise<void>;
   onDownloadLater: (destination: string) => Promise<void>;
@@ -170,14 +176,63 @@ export function DownloadFileInfoDialog({
 }) {
   const initialCategory = detectDownloadCategory(request.filename, request.mimeType);
   const [category, setCategory] = useState<DownloadCategory>(initialCategory);
+  const [fallbackDownloadDir, setFallbackDownloadDir] = useState<string | null>(null);
+  const effectiveDefaultDir = defaultDownloadDirectory || fallbackDownloadDir;
   const [savePath, setSavePath] = useState<string>(() =>
     resolveCategorySavePath(request.filename, initialCategory, defaultDownloadDirectory, categoryDirectories),
   );
+  const [userEditedPath, setUserEditedPath] = useState(false);
+
+  useEffect(() => {
+    if (defaultDownloadDirectory && defaultDownloadDirectory.trim()) return;
+    let active = true;
+    void invoke<string | null>("get_system_download_directory")
+      .then((dir) => {
+        if (active && dir && dir.trim()) setFallbackDownloadDir(dir.trim());
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [defaultDownloadDirectory]);
+
+  useEffect(() => {
+    if (userEditedPath) return;
+    const resolved = resolveCategorySavePath(
+      request.filename,
+      category,
+      effectiveDefaultDir,
+      categoryDirectories,
+    );
+    setSavePath((prev) => {
+      if (!isAbsoluteSavePath(prev) && isAbsoluteSavePath(resolved)) {
+        return resolved;
+      }
+      const prevFile = prev.split(/[\\/]/).pop() || "";
+      if (prevFile !== request.filename && isAbsoluteSavePath(resolved)) {
+        return resolved;
+      }
+      return prev;
+    });
+  }, [request.filename, category, effectiveDefaultDir, categoryDirectories, userEditedPath]);
   const [fileSize, setFileSize] = useState<number | null>(request.fileSizeBytes ?? null);
   const [description, setDescription] = useState<string>("");
   const [rememberPath, setRememberPath] = useState(false);
   const [submitting, setSubmitting] = useState<"start" | "later" | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof request.fileSizeBytes === "number" && request.fileSizeBytes > 0) {
+      setFileSize(request.fileSizeBytes);
+    }
+  }, [request.fileSizeBytes]);
+
+  useEffect(() => {
+    if (discoveryError) {
+      setError(discoveryError);
+      setSubmitting(null);
+    }
+  }, [discoveryError]);
 
   useEffect(() => {
     let active = true;
@@ -196,7 +251,7 @@ export function DownloadFileInfoDialog({
   const handleCategoryChange = (nextCategory: DownloadCategory) => {
     setCategory(nextCategory);
     const currentFile = savePath.split(/[\\/]/).pop() || request.filename;
-    setSavePath(resolveCategorySavePath(currentFile, nextCategory, defaultDownloadDirectory, categoryDirectories));
+    setSavePath(resolveCategorySavePath(currentFile, nextCategory, effectiveDefaultDir, categoryDirectories));
   };
 
   const handleBrowse = async () => {
@@ -207,6 +262,7 @@ export function DownloadFileInfoDialog({
       });
       if (typeof picked === "string" && picked.trim()) {
         setSavePath(picked);
+        setUserEditedPath(true);
         setError(null);
       }
     } catch (browseError) {
@@ -248,9 +304,9 @@ export function DownloadFileInfoDialog({
             <div className="eyebrow">NEW DOWNLOAD</div>
             <h2 id="fn-fileinfo-title">Download File Info</h2>
           </div>
-          <div className="fn-dialog-size-pill" data-testid="fileinfo-size" title={fileSize ? `${fileSize.toLocaleString()} bytes` : "File size unknown"}>
+          <div className="fn-dialog-size-pill" data-testid="fileinfo-size" title={fileSize ? `${fileSize.toLocaleString()} bytes` : (discovering ? "Checking file size…" : "File size unknown")}>
             <span>File size</span>
-            <strong>{fileSize ? formatBytesHuman(fileSize) : "Unknown"}</strong>
+            <strong>{fileSize ? formatBytesHuman(fileSize) : (discovering ? "Checking…" : "Unknown")}</strong>
           </div>
         </div>
 
@@ -283,7 +339,10 @@ export function DownloadFileInfoDialog({
                 className="fn-input fn-mono-input"
                 value={savePath}
                 aria-label="Save As path"
-                onChange={(event) => setSavePath(event.currentTarget.value)}
+                onChange={(event) => {
+                  setUserEditedPath(true);
+                  setSavePath(event.currentTarget.value);
+                }}
                 placeholder="Choose destination path"
               />
               <button className="secondary-button fn-compact-btn" type="button" onClick={() => void handleBrowse()} disabled={submitting !== null}>
@@ -372,11 +431,13 @@ export function DownloadProgressDialog({
   const percent = entry.totalBytes && entry.totalBytes > 0
     ? Math.min(100, (entry.downloadedBytes / entry.totalBytes) * 100)
     : null;
+  const isFinishing = entry.status === "downloading" && percent !== null && percent >= 100;
+  const isConnecting = entry.status === "downloading" && entry.downloadedBytes === 0 && !isFinishing;
 
   const statusText = (() => {
     switch (entry.status) {
       case "queued": return "Queued…";
-      case "downloading": return "Receiving data…";
+      case "downloading": return isFinishing ? "Finishing…" : isConnecting ? "Connecting…" : "Receiving data…";
       case "paused": return "Paused";
       case "completed": return "Download complete";
       case "failed": return "Failed";
@@ -408,7 +469,9 @@ export function DownloadProgressDialog({
           <div className="fn-dialog-title-wrap">
             <div className="eyebrow">ACTIVE TRANSFER</div>
             <h2 id="fn-progress-title" className="fn-title-truncate" title={entry.destination}>
-              {percent !== null ? `${percent.toFixed(1)}% · ${entry.filename}` : entry.filename}
+              {isFinishing
+                ? `Finishing… · ${entry.filename}`
+                : (percent !== null ? `${percent.toFixed(1)}% · ${entry.filename}` : entry.filename)}
             </h2>
           </div>
           <button
@@ -436,8 +499,8 @@ export function DownloadProgressDialog({
                     {percent !== null ? ` (${percent.toFixed(1)}%)` : ""}
                   </strong>
                 </div>
-                <div><span>Transfer rate</span><strong>{entry.status === "downloading" ? formatTransferRate(entry.speedBytesPerSecond) : "—"}</strong></div>
-                <div><span>Time left</span><strong>{entry.status === "downloading" ? formatTimeRemaining(entry.remainingSeconds) : "—"}</strong></div>
+                <div><span>Transfer rate</span><strong>{entry.status === "downloading" && !isFinishing ? formatTransferRate(entry.speedBytesPerSecond) : "—"}</strong></div>
+                <div><span>Time left</span><strong>{isFinishing ? "A few seconds" : (entry.status === "downloading" ? formatTimeRemaining(entry.remainingSeconds) : "—")}</strong></div>
                 <div><span>Resume capability</span><strong>{resumeCapability}</strong></div>
               </>
             )}
@@ -505,7 +568,7 @@ export function DownloadProgressDialog({
               </button>
             )}
             {["queued", "downloading", "paused"].includes(entry.status) && (
-              <button className="secondary-button" type="button" disabled={busy} onClick={() => void run(() => onCancelDownload(entry.id))}>
+              <button className="fn-btn-danger" type="button" disabled={busy} onClick={() => void run(() => onCancelDownload(entry.id))}>
                 Cancel
               </button>
             )}

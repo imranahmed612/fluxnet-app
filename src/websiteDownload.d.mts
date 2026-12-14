@@ -18,6 +18,7 @@ export type VideoDiscovery = {
   extractor: string;
   formats: DiscoveredFormat[];
   bestAvailable: boolean;
+  anonymousFallback?: boolean;
 };
 
 export type FormatSelection =
@@ -69,3 +70,9 @@ export function canRetryDownloadDirectly(entry: {
   status: string;
   websiteMedia?: WebsiteMediaInfo | null;
 }): boolean;
+
+export function formatWebsiteDiscoveryError(
+  rawError: string | null | undefined,
+  browserLoginEnabled?: boolean,
+  cookiePresence?: string | null,
+): string;

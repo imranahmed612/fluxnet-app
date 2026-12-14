@@ -33,9 +33,13 @@ const FAST_RETRY_WINDOW_MS = 120_000;
 const HEARTBEAT_INTERVAL_MINUTES = 0.5;
 const RECONNECT_ALARM = "fluxnet-native-reconnect";
 const HEALTH_ALARM = "fluxnet-native-health-check";
+const DEV_RELOAD_ALARM = "fluxnet-dev-auto-reload";
+const DEV_RELOAD_POLL_MS = 20_000;
 let inFlightConnectPromise = null;
 let fastRetryTimer = null;
 let fastRetryUntilMs = 0;
+let cachedDevBuildMeta = null;
+let devReloadTimer = null;
 const processingMedia = new Map();
 const partialMediaResponses = new Set();
 const videoOnlyMediaResponses = new Set();
@@ -45,6 +49,8 @@ const processedHandoffIds = new Set();
 const MAX_HANDOFF_IDS = 500;
 const recentFluxnetDownloadUrls = new Map();
 const FLUXNET_DOWNLOAD_SUPPRESS_TTL_MS = 15_000;
+const recentPreDiscoverUrls = new Map();
+const PRE_DISCOVER_TTL_MS = 240_000;
 
 export function recordFluxnetDownloadUrl(rawUrl, now = Date.now()) {
   if (typeof rawUrl !== "string" || !rawUrl) return;
@@ -446,9 +452,89 @@ export function connectToFluxNet({ resetFastWindow = false } = {}) {
   return inFlightConnectPromise;
 }
 
+async function loadDevBuildMeta(fetchFn = globalThis.fetch, chromeApi = chrome) {
+  if (cachedDevBuildMeta !== null) return cachedDevBuildMeta;
+  if (typeof fetchFn !== "function" || !chromeApi?.runtime?.getURL) {
+    cachedDevBuildMeta = { dev: false, hash: null, pollUrl: null };
+    return cachedDevBuildMeta;
+  }
+  try {
+    const resp = await fetchFn(chromeApi.runtime.getURL("dev-build-meta.json"), { cache: "no-store" });
+    if (!resp?.ok) throw new Error("no dev meta");
+    const parsed = await resp.json();
+    cachedDevBuildMeta = {
+      dev: parsed?.dev === true,
+      hash: typeof parsed?.hash === "string" ? parsed.hash : null,
+      pollUrl: typeof parsed?.pollUrl === "string" ? parsed.pollUrl : null,
+    };
+  } catch {
+    cachedDevBuildMeta = { dev: false, hash: null, pollUrl: null };
+  }
+  return cachedDevBuildMeta;
+}
+
+export async function checkDevAutoReload({
+  fetchFn = globalThis.fetch,
+  chromeApi = chrome,
+  currentMeta = null,
+  activeDownloadCount = null,
+} = {}) {
+  const meta = currentMeta ?? await loadDevBuildMeta(fetchFn, chromeApi);
+  if (!meta?.dev || !meta?.hash || !meta?.pollUrl) {
+    return { reloaded: false, reason: "release-or-disabled" };
+  }
+  const activeCount = activeDownloadCount !== null ? activeDownloadCount : inFlightHandoffIds.size;
+  if (activeCount > 0) {
+    return { reloaded: false, reason: "active-download" };
+  }
+  if (typeof fetchFn !== "function") {
+    return { reloaded: false, reason: "no-fetch" };
+  }
+  let remote;
+  try {
+    const resp = await fetchFn(meta.pollUrl, { cache: "no-store" });
+    if (!resp?.ok) return { reloaded: false, reason: "unreachable" };
+    remote = await resp.json();
+  } catch {
+    return { reloaded: false, reason: "unreachable" };
+  }
+  const nextHash = typeof remote?.hash === "string" ? remote.hash : "";
+  if (!nextHash || nextHash === meta.hash) {
+    return { reloaded: false, reason: "unchanged" };
+  }
+  // Prevent reload loops if the reloaded bundle still reports the old hash for any reason
+  try {
+    const stored = await chromeApi.storage.local.get("lastAutoReloadedHash");
+    if (stored?.lastAutoReloadedHash === nextHash) {
+      return { reloaded: false, reason: "already-reloaded-hash" };
+    }
+    await chromeApi.storage.local.set({ lastAutoReloadedHash: nextHash });
+  } catch {
+    // ignore storage errors
+  }
+  if (typeof chromeApi?.runtime?.reload === "function") {
+    chromeApi.runtime.reload();
+    return { reloaded: true, nextHash };
+  }
+  return { reloaded: false, reason: "no-reload-api" };
+}
+
+function startDevAutoReloadPolling() {
+  void loadDevBuildMeta().then((meta) => {
+    if (!meta?.dev || !meta?.pollUrl) return;
+    if (devReloadTimer === null && typeof setInterval === "function") {
+      devReloadTimer = setInterval(() => {
+        void checkDevAutoReload();
+      }, DEV_RELOAD_POLL_MS);
+    }
+    void chrome.alarms.create(DEV_RELOAD_ALARM, { delayInMinutes: 0.5, periodInMinutes: 0.5 });
+  });
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RECONNECT_ALARM) void connectToFluxNet();
   if (alarm.name === HEALTH_ALARM) void connectToFluxNet();
+  if (alarm.name === DEV_RELOAD_ALARM) void checkDevAutoReload();
 });
 export function isInjectableTabUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl) return false;
@@ -499,14 +585,17 @@ export async function reinjectContentScriptsIntoOpenTabs(chromeApi = chrome) {
 chrome.runtime.onStartup.addListener(() => {
   void chrome.storage.local.set({ reconnectAttempt: 0 });
   void connectToFluxNet({ resetFastWindow: true });
+startDevAutoReloadPolling();
   void reinjectContentScriptsIntoOpenTabs();
 });
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.storage.local.set({ reconnectAttempt: 0 });
   void connectToFluxNet({ resetFastWindow: true });
+startDevAutoReloadPolling();
   void reinjectContentScriptsIntoOpenTabs();
 });
 void connectToFluxNet({ resetFastWindow: true });
+startDevAutoReloadPolling();
 
 async function updateBadge(count) {
   await chrome.action.setBadgeBackgroundColor({ color: "#19a5b2" });
@@ -1199,6 +1288,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     sendResponse({ ok: false });
     return false;
+  }
+  if (message?.type === "fluxnet:pre-discover") {
+    void (async () => {
+      let parsedTarget;
+      try {
+        parsedTarget = new URL(String(message.url || ""));
+      } catch {
+        return { ok: false };
+      }
+      if (!["http:", "https:"].includes(parsedTarget.protocol) || parsedTarget.username || parsedTarget.password) {
+        return { ok: false };
+      }
+      const now = Date.now();
+      for (const [k, ts] of recentPreDiscoverUrls) {
+        if (now - ts > PRE_DISCOVER_TTL_MS) recentPreDiscoverUrls.delete(k);
+      }
+      if (recentPreDiscoverUrls.has(parsedTarget.href)) {
+        return { ok: true, cached: true };
+      }
+      recentPreDiscoverUrls.set(parsedTarget.href, now);
+      let loginEnabled = useBrowserLoginForDownloads === true;
+      try {
+        const pingResp = await sendNativeMessage({ action: "ping" });
+        loginEnabled = pingResp?.useBrowserLogin === true;
+      } catch {
+        // use cached setting
+      }
+      const siteCookies = await exportSiteCookiesIfEnabled(parsedTarget.href, loginEnabled);
+      const resource = {
+        url: parsedTarget.href,
+        mediaType: "website-video",
+        pageTitle: String(message.pageTitle || sender.tab?.title || "Video").slice(0, 512),
+        pageDomain: parsedTarget.hostname.slice(0, 512),
+        pageUrl: parsedTarget.href,
+        ...(Array.isArray(siteCookies) && siteCookies.length > 0 ? { cookies: siteCookies } : {}),
+      };
+      await sendNativeMessage(createNativeMessage("preDiscover", resource), { allowReconnectRetry: false });
+      return { ok: true, preDiscovered: true };
+    })().then(sendResponse).catch(() => sendResponse({ ok: false }));
+    return true;
   }
   if (message?.type === "fluxnet:connection-status") {
     void (async () => {

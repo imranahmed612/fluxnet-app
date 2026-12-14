@@ -1,6 +1,7 @@
 mod app_settings;
 mod browser_bridge;
 mod download_manager;
+mod live_connections;
 #[allow(dead_code)]
 mod media;
 mod network;
@@ -363,10 +364,24 @@ pub fn run() {
                     window.hide().map_err(std::io::Error::other)?;
                 }
             }
+            // Part 41: Pre-warm verified tool SHA-256 stamps in a background thread so the
+            // first download starts immediately instead of stalling ~16s verifying 134 MB tools.
+            #[cfg(windows)]
+            {
+                let warm_handle = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("fluxnet-tool-prewarm".into())
+                    .spawn(move || {
+                        let _ = media::yt_dlp::resolve_verified_executable(Some(&warm_handle));
+                        let _ = media::ffmpeg::resolve_verified_ffmpeg_executable(Some(&warm_handle));
+                        let _ = media::ffmpeg::resolve_verified_ffprobe_executable(Some(&warm_handle));
+                    });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             app_settings::get_app_settings,
+            app_settings::get_system_download_directory,
             app_settings::validate_app_settings,
             app_settings::save_app_settings,
             app_settings::get_media_tools_status,
@@ -387,6 +402,7 @@ pub fn run() {
             network::configure_quality_monitor_options,
             network::configure_quality_monitor_preferences,
             network::get_quality_monitor_snapshot,
+            live_connections::get_live_connections,
             speed_test::run_speed_test,
             speed_test::cancel_speed_test,
             download_manager::get_downloads,
@@ -401,6 +417,7 @@ pub fn run() {
             download_manager::configure_download_notifications,
             download_manager::configure_download_notification_preferences,
             download_manager::discover_website_media,
+            download_manager::cancel_website_discovery,
             download_manager::start_website_download,
             download_manager::start_download,
             download_manager::pause_download,

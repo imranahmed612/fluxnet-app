@@ -6,6 +6,7 @@ import {
   buildWebsiteFormatSelection,
   formatWebsiteDiscoveryError,
   resolveWebsiteContainerExtension,
+  resolveWebsiteEstimatedFileSize,
   validateWebsiteDestinationPath,
   type VideoDiscovery,
 } from "./websiteDownload.mjs";
@@ -260,7 +261,7 @@ export function StandaloneDownloadDialog() {
 
           if (discovered) {
             const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? immediateExt;
-            const resolvedSize = discovered.formats[0]?.fileSize ?? null;
+            const resolvedSize = resolveWebsiteEstimatedFileSize(discovered, selectionKey);
             const updatedRequest: PendingFileInfoRequest = {
               ...initialRequest,
               mimeType: ext === "mp3" ? "audio/mpeg" : `video/${ext}`,
@@ -373,6 +374,11 @@ export function StandaloneDownloadDialog() {
             createdAtMs: Date.now(),
             updatedAtMs: Date.now(),
             attempts: 0,
+            websiteMedia: {
+              formatId: "",
+              container: cur.request.mimeType === "audio/mpeg" ? "mp3" : "mp4",
+              preparing: true,
+            },
           },
         });
         await syncWindowSize(580, 410, `FluxNet — ${filename}`);

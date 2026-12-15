@@ -94,6 +94,82 @@ export function resolveWebsiteContainerExtension(catalog, selectionKey) {
   return ext === "mp4" || ext === "webm" ? ext : null;
 }
 
+export function resolveWebsiteEstimatedFileSize(catalog, selectionKey) {
+  if (!catalog || !Array.isArray(catalog.formats) || catalog.formats.length === 0) {
+    return null;
+  }
+  const formats = catalog.formats.filter((f) => f && typeof f === "object");
+  const validSize = (f) =>
+    typeof f?.fileSize === "number" && Number.isFinite(f.fileSize) && f.fileSize > 0
+      ? f.fileSize
+      : null;
+
+  const audioOnly = formats.filter(
+    (f) => f.hasAudio && !f.hasVideo && f.audioCodec !== "none",
+  );
+  const bestAudioSize = (() => {
+    const m4a = audioOnly
+      .filter((f) => typeof f.container === "string" && f.container.toLowerCase() === "m4a")
+      .map(validSize)
+      .filter((s) => s !== null);
+    if (m4a.length > 0) return Math.max(...m4a);
+    const anyAudio = audioOnly.map(validSize).filter((s) => s !== null);
+    return anyAudio.length > 0 ? Math.max(...anyAudio) : null;
+  })();
+
+  const normalized = typeof selectionKey === "string" ? selectionKey.trim().toLowerCase() : "";
+  if (normalized === "mp3" || normalized === "audiomp3") {
+    return bestAudioSize ?? validSize(formats[0]);
+  }
+
+  if (/^(?:144|240|360|480|720|1080|1440|2160)$/.test(normalized)) {
+    const targetHeight = Number(normalized);
+    // Prefer exact or closest <= target height video-only + best audio, or muxed at target height.
+    const muxedExact = formats.find(
+      (f) => isMuxedWebsiteFormat(f) && f.height === targetHeight && validSize(f) !== null,
+    );
+    const videoOnlyCandidates = formats
+      .filter((f) => f.hasVideo && !f.hasAudio && typeof f.height === "number" && f.height > 0)
+      .sort((a, b) => (b.height ?? 0) - (a.height ?? 0));
+    const exactVideo =
+      videoOnlyCandidates.find((f) => f.height === targetHeight && typeof f.container === "string" && f.container.toLowerCase() === "mp4")
+      ?? videoOnlyCandidates.find((f) => f.height === targetHeight)
+      ?? videoOnlyCandidates.find((f) => (f.height ?? 0) <= targetHeight);
+
+    if (exactVideo && validSize(exactVideo) !== null) {
+      return validSize(exactVideo) + (bestAudioSize ?? 0);
+    }
+    if (muxedExact) {
+      return validSize(muxedExact);
+    }
+    const highestVideo = videoOnlyCandidates.find((f) => validSize(f) !== null);
+    if (highestVideo) {
+      return validSize(highestVideo) + (bestAudioSize ?? 0);
+    }
+  }
+
+  if (selectionKey && selectionKey !== "bestAvailable") {
+    const exact = formats.find((f) => f.formatId === selectionKey);
+    if (exact && validSize(exact) !== null) {
+      return exact.hasVideo && !exact.hasAudio
+        ? validSize(exact) + (bestAudioSize ?? 0)
+        : validSize(exact);
+    }
+  }
+
+  // bestAvailable: prefer highest-height split (video + audio) or highest muxed
+  const bestVideoOnly = formats
+    .filter((f) => f.hasVideo && !f.hasAudio && validSize(f) !== null)
+    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0))[0];
+  const bestMuxed = formats
+    .filter((f) => isMuxedWebsiteFormat(f) && validSize(f) !== null)
+    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0))[0];
+  if (bestVideoOnly && (bestVideoOnly.height ?? 0) >= (bestMuxed?.height ?? 0)) {
+    return validSize(bestVideoOnly) + (bestAudioSize ?? 0);
+  }
+  return validSize(bestMuxed) ?? validSize(formats[0]);
+}
+
 export function validateWebsiteDestinationPath(destination, expectedExtension) {
   const raw = typeof destination === "string" ? destination : "";
   const trimmed = raw.trim();

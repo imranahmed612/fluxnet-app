@@ -979,15 +979,29 @@ fn handle_resource_message(
     // Raw cookie values are stripped immediately and never stored in resources, history, or emitted events.
     let incoming_cookies = resource.cookies.take();
     resource.cookie_token = None;
+    let mut cookies_for_prediscovery: Option<Vec<crate::media::yt_dlp::BrowserCookie>> = None;
     if is_download && use_browser_login {
         if let Some(raw_cookies) = incoming_cookies {
             let scoped =
                 crate::media::yt_dlp::filter_cookies_for_url(raw_cookies, &resource.url);
             if !scoped.is_empty() {
+                cookies_for_prediscovery = Some(scoped.clone());
                 resource.cookie_token = bridge.store_ephemeral_cookies(scoped);
             }
         }
     }
+    // Part 49: Kick off deduplicated pre-discovery immediately when sendDownload arrives
+    // so discovery runs in parallel with dialog window opening/mounting (t = 0 ms).
+    #[cfg(windows)]
+    if is_download && resource.media_type == "website-video" {
+        if let Ok(normalized_url) = crate::media::yt_dlp::validate_public_page_url(&resource.url) {
+            if let Some(manager) = app.try_state::<crate::download_manager::DownloadManager>() {
+                manager.spawn_pre_discovery(app.clone(), normalized_url, cookies_for_prediscovery);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cookies_for_prediscovery;
     if is_download {
         eprintln!(
             "[FluxNet][handoff] ts={} pid={} url={} format={} login_toggle={} cookie_token={}",

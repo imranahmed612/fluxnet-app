@@ -662,6 +662,70 @@ impl Drop for ScopedCookiesFile {
     }
 }
 
+/// Maximum raw `yt-dlp --dump-single-json` payload kept in memory for `--load-info-json`
+/// download reuse (skips redundant YouTube extraction on Start Download).
+pub(crate) const MAX_CACHED_INFO_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// RAII guard for a per-job cached info-json file written inside the job's private
+/// runtime temp directory so `yt-dlp --load-info-json` skips re-extraction.
+/// Always deleted immediately after `yt-dlp` exits and on Drop.
+#[cfg(windows)]
+pub(crate) struct ScopedInfoJsonFile {
+    path: PathBuf,
+    cleaned: bool,
+}
+
+#[cfg(windows)]
+impl ScopedInfoJsonFile {
+    pub(crate) fn create_in_dir(dir: &Path, json_bytes: &[u8]) -> Result<Self, std::io::Error> {
+        use std::io::Write;
+        if json_bytes.is_empty() || json_bytes.len() > MAX_CACHED_INFO_JSON_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Cached info JSON is empty or exceeds size limit.",
+            ));
+        }
+        let path = dir.join("fluxnet-info.json");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.write_all(json_bytes)?;
+        file.flush()?;
+        Ok(Self {
+            path,
+            cleaned: false,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn cleanup(mut self) -> Result<(), std::io::Error> {
+        self.cleaned = true;
+        if self.path.exists() {
+            std::fs::remove_file(&self.path)?;
+            if self.path.exists() {
+                return Err(std::io::Error::other(
+                    "Temporary info-json file still exists after deletion.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ScopedInfoJsonFile {
+    fn drop(&mut self) {
+        if !self.cleaned && self.path.exists() {
+            let _ = std::fs::remove_file(&self.path);
+            self.cleaned = true;
+        }
+    }
+}
+
 /// Runs metadata-only discovery inside an exclusively created per-call task
 /// workspace and returns downloadable formats (muxed preferred, split fallback).
 #[cfg(windows)]
@@ -682,13 +746,32 @@ pub(crate) fn discover_in_workspace_with_cookies(
     control: &DownloadTaskControl,
     cookies: Option<&[BrowserCookie]>,
 ) -> Result<VideoDiscovery, String> {
+    discover_in_workspace_with_cookies_and_raw_json(
+        executable,
+        base_directory,
+        page_url,
+        control,
+        cookies,
+    )
+    .map(|(discovery, _)| discovery)
+}
+
+#[cfg(windows)]
+pub(crate) fn discover_in_workspace_with_cookies_and_raw_json(
+    executable: &Path,
+    base_directory: &Path,
+    page_url: &str,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+) -> Result<(VideoDiscovery, Option<Vec<u8>>), String> {
     let has_cookies = cookies.is_some_and(|list| !list.is_empty());
-    discover_with_cookie_fallback_runner(has_cookies, |use_cookies| {
+    let winning_raw_json: std::cell::RefCell<Option<Vec<u8>>> = std::cell::RefCell::new(None);
+    let discovery = discover_with_cookie_fallback_runner(has_cookies, |use_cookies| {
         let attempt_cookies = if use_cookies { cookies } else { None };
-        let run_once = |ignore_no_formats_error: bool| -> Result<VideoDiscovery, DiscoveryError> {
+        let run_once = |ignore_no_formats_error: bool| -> Result<(VideoDiscovery, Vec<u8>), DiscoveryError> {
             let mut task_workspace = RuntimeTempDir::create(base_directory)
                 .map_err(|_| DiscoveryError::TemporaryWorkspaceUnavailable)?;
-            let discovery = discover_with_limits_and_cookies_opts(
+            let discovery = discover_with_limits_and_cookies_opts_raw(
                 executable,
                 task_workspace.path(),
                 page_url,
@@ -709,7 +792,7 @@ pub(crate) fn discover_in_workspace_with_cookies(
                 .map_err(|_| DiscoveryError::TemporaryCleanupFailed)?;
             discovery
         };
-        let discovery = match run_once(false) {
+        let (discovery, raw_json) = match run_once(false) {
             Ok(d) => d,
             Err(DiscoveryError::ProcessFailedWithDetail { ref stderr_tail, .. })
                 if is_format_unavailable_error(stderr_tail) && !control.is_cancelled() =>
@@ -718,8 +801,15 @@ pub(crate) fn discover_in_workspace_with_cookies(
             }
             Err(error) => return Err(error.to_string()),
         };
-        retain_downloadable_formats(discovery).map_err(|error| error.to_string())
-    })
+        let filtered = retain_downloadable_formats(discovery).map_err(|error| error.to_string())?;
+        if !raw_json.is_empty() && raw_json.len() <= MAX_CACHED_INFO_JSON_BYTES {
+            *winning_raw_json.borrow_mut() = Some(raw_json);
+        } else {
+            *winning_raw_json.borrow_mut() = None;
+        }
+        Ok(filtered)
+    })?;
+    Ok((discovery, winning_raw_json.into_inner()))
 }
 
 /// Runs metadata-only discovery inside an exclusively created per-call task
@@ -844,6 +934,35 @@ fn discover_with_limits_and_cookies_opts(
     cookies: Option<&[BrowserCookie]>,
     ignore_no_formats_error: bool,
 ) -> Result<VideoDiscovery, DiscoveryError> {
+    discover_with_limits_and_cookies_opts_raw(
+        executable,
+        working_directory,
+        page_url,
+        control,
+        timeout,
+        output_limit,
+        test_prefix,
+        test_mode,
+        cookies,
+        ignore_no_formats_error,
+    )
+    .map(|(discovery, _)| discovery)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn discover_with_limits_and_cookies_opts_raw(
+    executable: &Path,
+    working_directory: &Path,
+    page_url: &str,
+    control: &DownloadTaskControl,
+    timeout: Duration,
+    output_limit: usize,
+    test_prefix: Vec<std::ffi::OsString>,
+    test_mode: Option<&str>,
+    cookies: Option<&[BrowserCookie]>,
+    ignore_no_formats_error: bool,
+) -> Result<(VideoDiscovery, Vec<u8>), DiscoveryError> {
     use crate::process::{ProcessOutcome, ProcessSpec, run_supervised};
     use std::ffi::OsString;
 
@@ -982,9 +1101,12 @@ fn discover_with_limits_and_cookies_opts(
             .windows(b"FXJSONEND".len())
             .position(|window| window == b"FXJSONEND")
             .ok_or(DiscoveryError::InvalidJson)?;
-        return parse_discovery_json(&tail[..end]);
+        let slice = &tail[..end];
+        let parsed = parse_discovery_json(slice)?;
+        return Ok((parsed, slice.to_vec()));
     }
-    parse_discovery_json(&stdout.bytes)
+    let parsed = parse_discovery_json(&stdout.bytes)?;
+    Ok((parsed, stdout.bytes))
 }
 
 fn yt_dlp_metadata_args(url: &str) -> Vec<std::ffi::OsString> {
@@ -1159,7 +1281,60 @@ pub(crate) fn download_selected_video_with_cookies(
     cookies: Option<&[BrowserCookie]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_selected_video_with_cookies_and_info(
+        executable,
+        page_url,
+        destination,
+        selected_format,
+        control,
+        cookies,
+        None,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_selected_video_with_cookies_and_info(
+    executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    selected_format: &SelectedFormat,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
     let has_cookies = cookies.is_some_and(|list| !list.is_empty());
+    // Fast path: reuse cached discovery info JSON via --load-info-json to skip re-extraction.
+    if let Some(info_json) = cached_info_json.filter(|bytes| !bytes.is_empty()) {
+        match download_selected_video_with_test_hooks_and_cookies(
+            executable,
+            page_url,
+            destination,
+            selected_format,
+            control,
+            MAX_VIDEO_DOWNLOAD_BYTES,
+            VIDEO_DOWNLOAD_TIMEOUT,
+            Vec::new(),
+            None,
+            cookies,
+            Some(info_json),
+            std::sync::Arc::clone(&on_progress),
+        ) {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if !control.is_cancelled()
+                    && !control.is_pause_requested()
+                    && (is_retryable_download_error(&err)
+                        || matches!(err, VideoDownloadError::InvalidMedia)) =>
+            {
+                #[cfg(debug_assertions)]
+                eprintln!("[FluxNet][start-timing] cached_info_json_fallback_to_live_url reason={err}");
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let fallback_selector = format!("best[ext={}]", selected_format.extension);
     let fallbacks = [fallback_selector.as_str()];
     run_download_with_fallback_chain(
@@ -1183,6 +1358,7 @@ pub(crate) fn download_selected_video_with_cookies(
                 Vec::new(),
                 None,
                 attempt_cookies,
+                None,
                 std::sync::Arc::clone(&on_progress),
             )
         },
@@ -1214,6 +1390,7 @@ pub(crate) fn download_selected_video_with_test_hooks(
         test_prefix,
         test_mode,
         None,
+        None,
         on_progress,
     )
 }
@@ -1231,6 +1408,7 @@ fn download_selected_video_with_test_hooks_and_cookies(
     test_prefix: Vec<std::ffi::OsString>,
     test_mode: Option<&str>,
     cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
     use crate::process::{
@@ -1304,6 +1482,10 @@ fn download_selected_video_with_test_hooks_and_cookies(
         },
         None => None,
     };
+    let info_json_guard = match cached_info_json.filter(|bytes| !bytes.is_empty()) {
+        Some(bytes) => ScopedInfoJsonFile::create_in_dir(runtime.path(), bytes).ok(),
+        None => None,
+    };
     let mut args = test_prefix;
     #[cfg(test)]
     let url_fixture_mode = if test_mode.is_none() && args.is_empty() {
@@ -1322,11 +1504,12 @@ fn download_selected_video_with_test_hooks_and_cookies(
             OsString::from("--nocapture"),
         ]);
     } else if test_mode.is_none() {
-        args.extend(yt_dlp_download_args_with_cookies(
+        args.extend(yt_dlp_download_args_with_cookies_and_info(
             &normalized_url,
             &selected_format.selector,
             maximum_bytes,
             cookies_guard.as_ref().map(ScopedCookiesFile::path),
+            info_json_guard.as_ref().map(ScopedInfoJsonFile::path),
         ));
     }
     #[cfg(not(test))]
@@ -1410,6 +1593,9 @@ fn download_selected_video_with_test_hooks_and_cookies(
     let process_outcome = match run_supervised_with_output(&spec, control, handler, Some(monitored))
     {
         Ok(outcome) => {
+            if let Some(guard) = info_json_guard {
+                let _ = guard.cleanup();
+            }
             if let Some(guard) = cookies_guard {
                 if guard.cleanup().is_err() {
                     let _ = runtime.cleanup();
@@ -1422,6 +1608,9 @@ fn download_selected_video_with_test_hooks_and_cookies(
             outcome
         }
         Err(_) => {
+            if let Some(guard) = info_json_guard {
+                let _ = guard.cleanup();
+            }
             if let Some(guard) = cookies_guard {
                 let _ = guard.cleanup();
             }
@@ -2084,6 +2273,36 @@ pub(crate) fn download_scaled_video_with_cookies(
     cookies: Option<&[BrowserCookie]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_scaled_video_with_cookies_and_info(
+        ytdlp_executable,
+        ffmpeg_executable,
+        ffprobe_executable,
+        page_url,
+        destination,
+        source_plan,
+        target_height,
+        control,
+        cookies,
+        None,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_scaled_video_with_cookies_and_info(
+    ytdlp_executable: &Path,
+    ffmpeg_executable: &Path,
+    ffprobe_executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    source_plan: &DownloadPlan,
+    target_height: u32,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
     let destination_text = destination
         .to_str()
         .ok_or(VideoDownloadError::InvalidDestination)?;
@@ -2117,16 +2336,17 @@ pub(crate) fn download_scaled_video_with_cookies(
     };
     let raw_path = stage_clean.join(format!("source.{raw_ext}"));
     let raw_result = match source_plan {
-        DownloadPlan::ScaledMuxed { selected, .. } => download_selected_video_with_cookies(
+        DownloadPlan::ScaledMuxed { selected, .. } => download_selected_video_with_cookies_and_info(
             ytdlp_executable,
             page_url,
             &raw_path,
             selected,
             control,
             cookies,
+            cached_info_json,
             std::sync::Arc::clone(&on_progress),
         ),
-        DownloadPlan::ScaledSplit { split, .. } => download_split_video_with_cookies(
+        DownloadPlan::ScaledSplit { split, .. } => download_split_video_with_cookies_and_info(
             ytdlp_executable,
             ffmpeg_executable,
             ffprobe_executable,
@@ -2135,6 +2355,9 @@ pub(crate) fn download_scaled_video_with_cookies(
             split,
             control,
             cookies,
+            cached_info_json,
+            None,
+            None,
             std::sync::Arc::clone(&on_progress),
         ),
         _ => Err(VideoDownloadError::InvalidSelection),
@@ -2239,6 +2462,34 @@ pub(crate) fn download_audio_mp3_with_cookies(
     cookies: Option<&[BrowserCookie]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_audio_mp3_with_cookies_and_info(
+        ytdlp_executable,
+        ffmpeg_executable,
+        ffprobe_executable,
+        page_url,
+        destination,
+        format_id,
+        control,
+        cookies,
+        None,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_audio_mp3_with_cookies_and_info(
+    ytdlp_executable: &Path,
+    ffmpeg_executable: &Path,
+    ffprobe_executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    format_id: &str,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
     let normalized_url =
         validate_public_page_url(page_url).map_err(|_| VideoDownloadError::InvalidUrl)?;
     let destination_text = destination
@@ -2297,6 +2548,7 @@ pub(crate) fn download_audio_mp3_with_cookies(
         MAX_VIDEO_DOWNLOAD_BYTES,
         control,
         cookies,
+        cached_info_json,
         audio_progress,
     ) {
         Ok(res) => res,
@@ -2417,6 +2669,121 @@ pub(crate) fn download_split_video(
     )
 }
 
+/// Tracks combined progress across the video and audio legs of a split DASH download
+/// so the UI shows ONE monotonic transfer (0% -> 99%) instead of resetting to 0% when
+/// the second stream starts.
+#[derive(Debug, Default)]
+pub(crate) struct SplitStreamProgressTracker {
+    video_downloaded: u64,
+    video_total: Option<u64>,
+    video_speed: Option<f64>,
+    video_done: bool,
+    audio_downloaded: u64,
+    audio_total: Option<u64>,
+    audio_speed: Option<f64>,
+    audio_done: bool,
+    high_water_downloaded: u64,
+    high_water_percent: f64,
+}
+
+impl SplitStreamProgressTracker {
+    pub(crate) fn new(expected_video_total: Option<u64>, expected_audio_total: Option<u64>) -> Self {
+        Self {
+            video_total: expected_video_total.filter(|v| *v > 0),
+            audio_total: expected_audio_total.filter(|a| *a > 0),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn update(&mut self, is_audio: bool, progress: VideoDownloadProgress) -> VideoDownloadProgress {
+        if is_audio {
+            self.audio_downloaded = self.audio_downloaded.max(progress.downloaded_bytes);
+            if let Some(total) = progress.total_bytes.filter(|v| *v > 0) {
+                self.audio_total = Some(total.max(self.audio_downloaded));
+            }
+            if !self.audio_done {
+                self.audio_speed = progress.speed_bytes_per_second;
+            }
+        } else {
+            self.video_downloaded = self.video_downloaded.max(progress.downloaded_bytes);
+            if let Some(total) = progress.total_bytes.filter(|v| *v > 0) {
+                self.video_total = Some(total.max(self.video_downloaded));
+            }
+            if !self.video_done {
+                self.video_speed = progress.speed_bytes_per_second;
+            }
+        }
+        self.snapshot()
+    }
+
+    pub(crate) fn mark_leg_done(&mut self, is_audio: bool, final_bytes: u64) -> VideoDownloadProgress {
+        if is_audio {
+            self.audio_downloaded = final_bytes;
+            self.audio_total = Some(final_bytes.max(1));
+            self.audio_speed = None;
+            self.audio_done = true;
+        } else {
+            self.video_downloaded = final_bytes;
+            self.video_total = Some(final_bytes.max(1));
+            self.video_speed = None;
+            self.video_done = true;
+        }
+        self.snapshot()
+    }
+
+    fn snapshot(&mut self) -> VideoDownloadProgress {
+        let raw_downloaded = self.video_downloaded.saturating_add(self.audio_downloaded);
+        let downloaded = raw_downloaded.max(self.high_water_downloaded);
+        self.high_water_downloaded = downloaded;
+
+        let combined_total = match (self.video_total, self.audio_total) {
+            (Some(v), Some(a)) => Some(v.saturating_add(a).max(downloaded)),
+            (Some(v), None) => Some(v.saturating_add(self.audio_downloaded).max(downloaded)),
+            (None, Some(a)) => Some(self.video_downloaded.saturating_add(a).max(downloaded)),
+            (None, None) => None,
+        };
+
+        let speed = match (
+            if self.video_done { None } else { self.video_speed },
+            if self.audio_done { None } else { self.audio_speed },
+        ) {
+            (Some(vs), Some(as_)) => Some(vs + as_),
+            (Some(vs), None) => Some(vs),
+            (None, Some(as_)) => Some(as_),
+            (None, None) => None,
+        };
+
+        let percent = combined_total.filter(|t| *t > 0).map(|total| {
+            let pct = ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 99.0);
+            let mono = pct.max(self.high_water_percent).min(99.0);
+            self.high_water_percent = mono;
+            mono
+        });
+
+        let eta_seconds = match (combined_total, speed) {
+            (Some(total), Some(spd)) if spd > 0.0 => {
+                Some(total.saturating_sub(downloaded) as f64 / spd)
+            }
+            _ => None,
+        };
+
+        // Keep downloaded_bytes < total_bytes until both legs finish and FFmpeg merge begins
+        // so the UI doesn't flash "Finishing..." prematurely.
+        let emitted_downloaded = match combined_total {
+            Some(total) if total > 0 && downloaded >= total => total.saturating_sub(1),
+            _ => downloaded,
+        };
+
+        VideoDownloadProgress {
+            downloaded_bytes: emitted_downloaded,
+            total_bytes: combined_total,
+            speed_bytes_per_second: speed,
+            eta_seconds,
+            percent,
+        }
+    }
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn download_split_video_with_cookies(
@@ -2428,6 +2795,38 @@ pub(crate) fn download_split_video_with_cookies(
     split: &SplitFormatSelection,
     control: &DownloadTaskControl,
     cookies: Option<&[BrowserCookie]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_split_video_with_cookies_and_info(
+        ytdlp_executable,
+        ffmpeg_executable,
+        ffprobe_executable,
+        page_url,
+        destination,
+        split,
+        control,
+        cookies,
+        None,
+        None,
+        None,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_split_video_with_cookies_and_info(
+    ytdlp_executable: &Path,
+    ffmpeg_executable: &Path,
+    ffprobe_executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    split: &SplitFormatSelection,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
+    expected_video_bytes: Option<u64>,
+    expected_audio_bytes: Option<u64>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
     use crate::media::ffmpeg::{
@@ -2474,49 +2873,6 @@ pub(crate) fn download_split_video_with_cookies(
         Ok(dir) => dir,
         Err(_) => return cleanup_stage_with_error(job_stage, VideoDownloadError::TemporaryCleanupFailed),
     };
-    let capped_stream_progress = |cb: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>|
-        -> std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync> {
-        std::sync::Arc::new(move |mut p: VideoDownloadProgress| {
-            // Keep transfer progress <= 99% until both streams finish and FFmpeg merge begins.
-            if p.percent.is_some_and(|pct| pct >= 100.0) {
-                p.percent = Some(99.0);
-            }
-            if let Some(total) = p.total_bytes {
-                if total > 0 && p.downloaded_bytes >= total {
-                    p.downloaded_bytes = total.saturating_sub(1);
-                }
-            }
-            cb(p);
-        })
-    };
-    let (video_file, video_bytes) = match run_ytdlp_stream_into_dir(
-        ytdlp_executable,
-        &normalized_url,
-        &split.video_format_id,
-        "video",
-        video_stage.path(),
-        MAX_VIDEO_DOWNLOAD_BYTES,
-        control,
-        cookies,
-        capped_stream_progress(std::sync::Arc::clone(&on_progress)),
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = video_stage.cleanup();
-            return cleanup_stage_with_error(job_stage, err);
-        }
-    };
-
-    if control.is_cancelled() {
-        let _ = video_stage.cleanup();
-        return cleanup_stage_with_error(job_stage, VideoDownloadError::Cancelled);
-    }
-    let remaining_budget = MAX_VIDEO_DOWNLOAD_BYTES.saturating_sub(video_bytes);
-    if remaining_budget == 0 {
-        let _ = video_stage.cleanup();
-        return cleanup_stage_with_error(job_stage, VideoDownloadError::OutputTooLarge);
-    }
-
     let audio_stage = match RuntimeTempDir::create(job_stage.path()) {
         Ok(dir) => dir,
         Err(_) => {
@@ -2524,17 +2880,95 @@ pub(crate) fn download_split_video_with_cookies(
             return cleanup_stage_with_error(job_stage, VideoDownloadError::TemporaryCleanupFailed);
         }
     };
-    let (audio_file, audio_bytes) = match run_ytdlp_stream_into_dir(
-        ytdlp_executable,
-        &normalized_url,
-        &split.audio_format_id,
-        "audio",
-        audio_stage.path(),
-        remaining_budget,
-        control,
-        cookies,
-        capped_stream_progress(std::sync::Arc::clone(&on_progress)),
-    ) {
+
+    // Part 49: Download video and audio legs IN PARALLEL with ONE monotonic combined progress
+    // tracker so the user never sees a second 0% -> 100% download pass.
+    let tracker = std::sync::Arc::new(std::sync::Mutex::new(SplitStreamProgressTracker::new(
+        expected_video_bytes,
+        expected_audio_bytes,
+    )));
+    let make_leg_progress = |is_audio: bool| -> std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync> {
+        let tracker = std::sync::Arc::clone(&tracker);
+        let cb = std::sync::Arc::clone(&on_progress);
+        std::sync::Arc::new(move |p: VideoDownloadProgress| {
+            let combined = match tracker.lock() {
+                Ok(mut guard) => guard.update(is_audio, p),
+                Err(_) => return,
+            };
+            cb(combined);
+        })
+    };
+    let video_progress = make_leg_progress(false);
+    let audio_progress = make_leg_progress(true);
+    let split_started = std::time::Instant::now();
+
+    let (video_res, audio_res) = std::thread::scope(|scope| {
+        let normalized_url_ref = normalized_url.as_str();
+        let video_stage_path = video_stage.path();
+        let audio_stage_path = audio_stage.path();
+        let video_format_id = split.video_format_id.as_str();
+        let audio_format_id = split.audio_format_id.as_str();
+
+        let tracker_v = std::sync::Arc::clone(&tracker);
+        let on_progress_v = std::sync::Arc::clone(&on_progress);
+        let video_handle = scope.spawn(move || {
+            let res = run_ytdlp_stream_into_dir(
+                ytdlp_executable,
+                normalized_url_ref,
+                video_format_id,
+                "video",
+                video_stage_path,
+                MAX_VIDEO_DOWNLOAD_BYTES,
+                control,
+                cookies,
+                cached_info_json,
+                video_progress,
+            );
+            if let Ok((_, bytes)) = &res {
+                if let Ok(mut guard) = tracker_v.lock() {
+                    let combined = guard.mark_leg_done(false, *bytes);
+                    drop(guard);
+                    on_progress_v(combined);
+                }
+            }
+            res
+        });
+
+        let tracker_a = std::sync::Arc::clone(&tracker);
+        let on_progress_a = std::sync::Arc::clone(&on_progress);
+        let audio_handle = scope.spawn(move || {
+            let res = run_ytdlp_stream_into_dir(
+                ytdlp_executable,
+                normalized_url_ref,
+                audio_format_id,
+                "audio",
+                audio_stage_path,
+                MAX_VIDEO_DOWNLOAD_BYTES,
+                control,
+                cookies,
+                cached_info_json,
+                audio_progress,
+            );
+            if let Ok((_, bytes)) = &res {
+                if let Ok(mut guard) = tracker_a.lock() {
+                    let combined = guard.mark_leg_done(true, *bytes);
+                    drop(guard);
+                    on_progress_a(combined);
+                }
+            }
+            res
+        });
+
+        let v = video_handle
+            .join()
+            .unwrap_or(Err(VideoDownloadError::ProcessFailed));
+        let a = audio_handle
+            .join()
+            .unwrap_or(Err(VideoDownloadError::ProcessFailed));
+        (v, a)
+    });
+
+    let (video_file, video_bytes) = match video_res {
         Ok(res) => res,
         Err(err) => {
             let _ = audio_stage.cleanup();
@@ -2542,6 +2976,34 @@ pub(crate) fn download_split_video_with_cookies(
             return cleanup_stage_with_error(job_stage, err);
         }
     };
+    let (audio_file, audio_bytes) = match audio_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = audio_stage.cleanup();
+            let _ = video_stage.cleanup();
+            return cleanup_stage_with_error(job_stage, err);
+        }
+    };
+
+    if control.is_cancelled() {
+        let _ = audio_stage.cleanup();
+        let _ = video_stage.cleanup();
+        return cleanup_stage_with_error(job_stage, VideoDownloadError::Cancelled);
+    }
+    if video_bytes.saturating_add(audio_bytes) > MAX_VIDEO_DOWNLOAD_BYTES {
+        let _ = audio_stage.cleanup();
+        let _ = video_stage.cleanup();
+        return cleanup_stage_with_error(job_stage, VideoDownloadError::OutputTooLarge);
+    }
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[FluxNet][start-timing] split_transfer_done_ms={} video_bytes={} audio_bytes={} combined_bytes={}",
+        split_started.elapsed().as_millis(),
+        video_bytes,
+        audio_bytes,
+        video_bytes.saturating_add(audio_bytes)
+    );
+    let _ = split_started;
 
     // Signal 100% downloaded -> UI displays "Finishing..." while FFmpeg merges & commits.
     let finish_started = std::time::Instant::now();
@@ -2812,9 +3274,40 @@ fn run_ytdlp_stream_into_dir(
     maximum_bytes: u64,
     control: &DownloadTaskControl,
     cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<(PathBuf, u64), VideoDownloadError> {
     let has_cookies = cookies.is_some_and(|list| !list.is_empty());
+    // Fast path: reuse cached discovery info JSON via --load-info-json to skip re-extraction.
+    if let Some(info_json) = cached_info_json.filter(|bytes| !bytes.is_empty()) {
+        match run_ytdlp_stream_into_dir_once(
+            executable,
+            normalized_url,
+            format_id,
+            stream_role,
+            stream_stage,
+            maximum_bytes,
+            control,
+            cookies,
+            Some(info_json),
+            std::sync::Arc::clone(&on_progress),
+        ) {
+            Ok(res) => return Ok(res),
+            Err(err)
+                if !control.is_cancelled()
+                    && !control.is_pause_requested()
+                    && (is_retryable_download_error(&err)
+                        || matches!(err, VideoDownloadError::InvalidMedia)) =>
+            {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[FluxNet][start-timing] stream={stream_role} cached_info_json_fallback_to_live_url reason={err}"
+                );
+                clear_stage_files_for_retry(stream_stage);
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let fallbacks: &[&str] = if stream_role == "audio" {
         &["bestaudio[ext=m4a]/bestaudio/best"]
     } else {
@@ -2836,6 +3329,7 @@ fn run_ytdlp_stream_into_dir(
             maximum_bytes,
             control,
             attempt_cookies,
+            None,
             std::sync::Arc::clone(&on_progress),
         )
     })
@@ -2852,6 +3346,7 @@ fn run_ytdlp_stream_into_dir_once(
     maximum_bytes: u64,
     control: &DownloadTaskControl,
     cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<(PathBuf, u64), VideoDownloadError> {
     use crate::process::{
@@ -2872,6 +3367,10 @@ fn run_ytdlp_stream_into_dir_once(
         },
         None => None,
     };
+    let info_json_guard = match cached_info_json.filter(|bytes| !bytes.is_empty()) {
+        Some(bytes) => ScopedInfoJsonFile::create_in_dir(runtime.path(), bytes).ok(),
+        None => None,
+    };
 
     #[cfg(test)]
     let url_fixture_mode = normalized_url
@@ -2887,11 +3386,12 @@ fn run_ytdlp_stream_into_dir_once(
             OsString::from("--nocapture"),
         ]
     } else {
-        yt_dlp_download_args_with_cookies(
+        yt_dlp_download_args_with_cookies_and_info(
             normalized_url,
             format_id,
             maximum_bytes,
             cookies_guard.as_ref().map(ScopedCookiesFile::path),
+            info_json_guard.as_ref().map(ScopedInfoJsonFile::path),
         )
     };
 
@@ -2954,6 +3454,9 @@ fn run_ytdlp_stream_into_dir_once(
     };
     let outcome = match run_supervised_with_output(&spec, control, handler, Some(monitored)) {
         Ok(outcome) => {
+            if let Some(guard) = info_json_guard {
+                let _ = guard.cleanup();
+            }
             if let Some(guard) = cookies_guard {
                 if guard.cleanup().is_err() {
                     let _ = runtime.cleanup();
@@ -2963,6 +3466,9 @@ fn run_ytdlp_stream_into_dir_once(
             outcome
         }
         Err(_) => {
+            if let Some(guard) = info_json_guard {
+                let _ = guard.cleanup();
+            }
             if let Some(guard) = cookies_guard {
                 let _ = guard.cleanup();
             }
@@ -3131,6 +3637,17 @@ fn yt_dlp_download_args_with_cookies(
     maximum_bytes: u64,
     cookies_file: Option<&Path>,
 ) -> Vec<std::ffi::OsString> {
+    yt_dlp_download_args_with_cookies_and_info(url, format_selector, maximum_bytes, cookies_file, None)
+}
+
+#[cfg(windows)]
+fn yt_dlp_download_args_with_cookies_and_info(
+    url: &str,
+    format_selector: &str,
+    maximum_bytes: u64,
+    cookies_file: Option<&Path>,
+    info_json_file: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
     let mut args = vec![
         OsString::from("--ignore-config"),
@@ -3175,9 +3692,14 @@ fn yt_dlp_download_args_with_cookies(
         OsString::from(format_selector),
         OsString::from("--output"),
         OsString::from("fluxnet-media.%(ext)s"),
-        OsString::from("--"),
-        OsString::from(url),
     ]);
+    if let Some(info_path) = info_json_file {
+        args.push(OsString::from("--load-info-json"));
+        args.push(info_path.as_os_str().to_owned());
+    } else {
+        args.push(OsString::from("--"));
+        args.push(OsString::from(url));
+    }
     args
 }
 
@@ -5885,5 +6407,91 @@ mod tests {
             reason: "This video requires browser login or verification: Sign in".into(),
         };
         assert!(!is_retryable_download_error(&login_err));
+    }
+
+    #[test]
+    fn part49_split_progress_tracker_is_monotonic_combined_and_never_resets_to_zero() {
+        let mut tracker = SplitStreamProgressTracker::new(Some(20_000_000), Some(5_000_000));
+        let mut prev_downloaded = 0u64;
+        let mut prev_percent = 0.0f64;
+
+        let updates = [
+            // Video leg starts downloading
+            (false, 4_000_000, Some(20_000_000), Some(2_000_000.0)),
+            // Audio leg starts concurrently at 0 bytes -> must NOT reset combined progress to 0!
+            (true, 0, Some(5_000_000), Some(500_000.0)),
+            (false, 12_000_000, Some(20_000_000), Some(2_500_000.0)),
+            (true, 2_500_000, Some(5_000_000), Some(1_000_000.0)),
+            // Video leg finishes while audio leg is still mid-way
+            (false, 20_000_000, Some(20_000_000), Some(2_500_000.0)),
+            (true, 4_500_000, Some(5_000_000), Some(1_000_000.0)),
+            (true, 5_000_000, Some(5_000_000), Some(1_000_000.0)),
+        ];
+
+        for (is_audio, dl, total, speed) in updates {
+            let snap = tracker.update(
+                is_audio,
+                VideoDownloadProgress {
+                    downloaded_bytes: dl,
+                    total_bytes: total,
+                    speed_bytes_per_second: speed,
+                    eta_seconds: None,
+                    percent: None,
+                },
+            );
+            assert_eq!(snap.total_bytes, Some(25_000_000));
+            assert!(
+                snap.downloaded_bytes >= prev_downloaded,
+                "downloaded_bytes regressed: {} < {}",
+                snap.downloaded_bytes,
+                prev_downloaded
+            );
+            let pct = snap.percent.unwrap();
+            assert!(
+                pct >= prev_percent && pct <= 99.0,
+                "percent regressed or exceeded 99%: {pct} vs {prev_percent}"
+            );
+            prev_downloaded = snap.downloaded_bytes;
+            prev_percent = pct;
+        }
+
+        let after_video = tracker.mark_leg_done(false, 20_000_000);
+        assert!(after_video.downloaded_bytes >= prev_downloaded);
+        let after_audio = tracker.mark_leg_done(true, 5_000_000);
+        assert_eq!(after_audio.total_bytes, Some(25_000_000));
+        assert_eq!(after_audio.downloaded_bytes, 24_999_999);
+        assert_eq!(after_audio.percent, Some(99.0));
+    }
+
+    #[test]
+    fn part49_cached_info_json_args_use_load_info_json_and_scoped_file_cleans_up() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "fluxnet-part49-info-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_root);
+        let payload = br#"{"id":"abc","title":"Test"}"#;
+        let guard = ScopedInfoJsonFile::create_in_dir(&temp_root, payload).unwrap();
+        let info_path = guard.path().to_path_buf();
+        assert!(info_path.exists());
+
+        let args = yt_dlp_download_args_with_cookies_and_info(
+            "https://www.youtube.com/watch?v=abc",
+            "140",
+            MAX_VIDEO_DOWNLOAD_BYTES,
+            None,
+            Some(&info_path),
+        );
+        let arg_strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(arg_strs.iter().any(|a| a == "--load-info-json"));
+        assert!(!arg_strs.iter().any(|a| a == "https://www.youtube.com/watch?v=abc"));
+        assert!(arg_strs.iter().any(|a| a == "--no-cookies-from-browser"));
+
+        guard.cleanup().unwrap();
+        assert!(!info_path.exists());
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

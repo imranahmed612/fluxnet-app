@@ -47,6 +47,11 @@ export function resolveWebsiteContainerExtension(
   selectionKey: string,
 ): "mp4" | "webm" | "mp3" | null;
 
+export function resolveWebsiteEstimatedFileSize(
+  catalog: VideoDiscovery | null,
+  selectionKey: string,
+): number | null;
+
 export function validateWebsiteDestinationPath(
   destination: string,
   expectedExtension: "mp4" | "webm" | "mp3" | null,

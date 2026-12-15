@@ -5385,6 +5385,30 @@ test("Part 44: popup is status-only (no Scan button or Detection settings) and b
   assert.match(bgJs, /tabs\.onUpdated\.addListener\(\(tabId, changeInfo, tab\) => \{\s*if \(changeInfo\.status === "loading" \|\| changeInfo\.url\) \{\s*void clearActionBadge\(tabId\);/);
 });
 
+test("Part 49: resolveWebsiteEstimatedFileSize sums split video+audio for target height and picks audio for MP3", async () => {
+  const { resolveWebsiteEstimatedFileSize } = await import("../../src/websiteDownload.mjs");
+  const catalog = {
+    title: "Split Demo",
+    durationSeconds: 180,
+    extractor: "youtube",
+    bestAvailable: true,
+    formats: [
+      { formatId: "140", height: null, hasVideo: false, hasAudio: true, videoCodec: "none", audioCodec: "mp4a.40.2", container: "m4a", fileSize: 3_980_000, requiresSeparateAudio: false },
+      { formatId: "18", height: 360, hasVideo: true, hasAudio: true, videoCodec: "avc1", audioCodec: "mp4a", container: "mp4", fileSize: 9_000_000, requiresSeparateAudio: false },
+      { formatId: "136", height: 720, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 22_000_000, requiresSeparateAudio: true },
+    ],
+  };
+
+  assert.equal(resolveWebsiteEstimatedFileSize(catalog, "720"), 25_980_000);
+  assert.equal(resolveWebsiteEstimatedFileSize(catalog, "mp3"), 3_980_000);
+  assert.equal(resolveWebsiteEstimatedFileSize(catalog, "360"), 9_000_000);
+  assert.equal(resolveWebsiteEstimatedFileSize(catalog, "bestAvailable"), 25_980_000);
+
+  const standaloneSrc = await readFile(new URL("../../src/StandaloneDownloadDialog.tsx", import.meta.url), "utf8");
+  assert.match(standaloneSrc, /resolveWebsiteEstimatedFileSize\(discovered, selectionKey\)/);
+  assert.match(standaloneSrc, /preparing:\s*true/);
+});
+
 
 
 

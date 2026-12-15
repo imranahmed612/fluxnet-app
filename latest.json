@@ -1,10 +1,10 @@
 {
     "platforms": {
         "windows-x86_64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOTJJYUtjRVloME5HT0d3QjFVeXV1Yi9iU1NXRjBWV240czZPMVBnVlMwMC91Uk9STUZZeFBKUSs5Qkt4eTlId2NkbTBRY0o3N3ZieWFrWlJwOUN2c2c4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjQ0NTYwCWZpbGU6Rmx1eE5ldF8wLjEuNV94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjUKMTF3RThmMC9WN0xJekhXVi9aMlIycWE3ZVFrN1RvbEE4UW1kZ2R2M2VMOFBmMk1EM083bTRUZk1FRXBnMm5lUy92RVl3VWJ4R1RGdmNuYWhOdEdpQ0E9PQo=",
-            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.1.5/FluxNet_0.1.5_x64-setup.exe"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOTJ6TEFPa3cwK0YyRUgySk1mOXFYazZVL0pWaGdZQ2R5VmdEUlZhRjFySVMwb0xHZlU3NjRvUHJmNW0vM2toaG55QjJuaGZqeCsyNUw4eWd0SHc2V1FBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzUyNzgxCWZpbGU6Rmx1eE5ldF8wLjEuNl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjYKdUtyOFd2VXNra1gzdE85VWdTTmMzUUlmdVZ1SlNGL3JEL0wwMGlCK05aMFpGRy93dHovTWEvWWh6d0VsS1RuSWlJZUZvRjVNZkhMNU5OMHRvcmZEQ3c9PQo=",
+            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.1.6/FluxNet_0.1.6_x64-setup.exe"
         }
     },
-    "version": "0.1.5",
-    "notes": "FluxNet v0.1.5 — compact sticky 28x28 video overlay with universal stacking-context escape; clean quality picker (144p-1080p + MP3) with instant File Info & pre-discovery; fast download start (~2.5s) and fast post-100% finishing; download-time 403/format fallback with honest error messages; unified dark/cyan button theme; Network Monitoring with live Windows TCP/UDP connections and embedded Speed Test."
+    "version": "0.1.6",
+    "notes": "FluxNet v0.1.6 — status-only extension popup & clean toolbar icon; honest tool/download errors with widened fallback; silent automatic first-run tool setup (pinned SHA-256 verified); overlay click-occlusion fix; fast single-pass downloads (~1s start via cached discovery info, parallel split streams with monotonic progress, honest Preparing status)."
 }

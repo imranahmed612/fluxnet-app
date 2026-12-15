@@ -223,7 +223,7 @@ type DownloadSettings = {
 type MediaToolInfo = {
   tool: "yt-dlp" | "ffmpeg" | "ffprobe";
   path: string | null;
-  status: "verified" | "missing" | "invalid";
+  status: "verified" | "downloading" | "missing" | "invalid";
   downloadUrl: string;
   expectedSha256: string;
   message: string | null;
@@ -989,6 +989,39 @@ function SettingsPage({
     ffprobe: settings.ffprobeToolPath ?? "",
   });
   const [verifyingTool, setVerifyingTool] = useState<string | null>(null);
+  const [autoToolSetupStarting, setAutoToolSetupStarting] = useState(false);
+  const isAutoToolSetupRunning = autoToolSetupStarting
+    || mediaTools.some((tool) => tool.status === "downloading");
+  const hasUnreadyTools = mediaTools.some((tool) => tool.status !== "verified");
+
+  const refreshMediaTools = useCallback(async () => {
+    const tools = await invoke<MediaToolInfo[]>("get_media_tools_status");
+    setMediaTools(tools);
+    setToolPaths((current) => {
+      const next = { ...current };
+      for (const item of tools) {
+        if (item.path) next[item.tool] = item.path;
+      }
+      return next;
+    });
+  }, []);
+
+  const startAutoToolSetup = useCallback(async () => {
+    if (!isTauri()) return;
+    setAutoToolSetupStarting(true);
+    setFeedback(null);
+    try {
+      await invoke<boolean>("trigger_media_tools_setup", { targetTrustedDirOnly: true });
+      await refreshMediaTools();
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message: `Could not start automatic tool setup: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      setAutoToolSetupStarting(false);
+    }
+  }, [refreshMediaTools]);
 
   const refreshBrowserStatus = useCallback(async () => {
     try {
@@ -1097,6 +1130,48 @@ function SettingsPage({
       unlisten?.();
     };
   }, []);
+
+  useEffect(() => {
+    if (!hasUnreadyTools) return;
+    let disposed = false;
+    let lastPhase = "";
+    const refresh = () => {
+      void refreshMediaTools().catch((error: unknown) => {
+        if (!disposed) {
+          setFeedback({
+            kind: "error",
+            message: `Could not refresh media tool status: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
+      });
+    };
+    let unlisten: (() => void) | undefined;
+    void listen<{ overallPhase: string }>("media-tools-setup-progress", (event) => {
+      const phase = event.payload.overallPhase;
+      if (phase !== lastPhase && ["downloading", "failed", "completed"].includes(phase)) {
+        refresh();
+      }
+      lastPhase = phase;
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error: unknown) => {
+      if (!disposed) {
+        setFeedback({
+          kind: "error",
+          message: `Could not listen for media tool status changes: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    });
+    const initialRefresh = window.setTimeout(refresh, 750);
+    const interval = isAutoToolSetupRunning ? window.setInterval(refresh, 3000) : undefined;
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.clearTimeout(initialRefresh);
+      if (interval !== undefined) window.clearInterval(interval);
+    };
+  }, [hasUnreadyTools, isAutoToolSetupRunning, refreshMediaTools]);
 
   const updateDownloadSettings = (patch: Partial<DownloadSettings>) => {
     setDownloadSettings((current) => current ? { ...current, ...patch } : current);
@@ -1380,21 +1455,35 @@ function SettingsPage({
       </section>
 
       <section className="panel settings-section">
-        <div className="panel-heading"><div><div className="eyebrow">USER-PROVIDED MEDIA ENGINE</div><h2>Tools</h2></div></div>
+        <div className="panel-heading settings-tools-heading">
+          <div>
+            <div className="eyebrow">MEDIA ENGINE COMPONENTS</div>
+            <h2>Tools</h2>
+          </div>
+          <button
+            className="test-connection-button"
+            type="button"
+            disabled={verifyingTool !== null || isAutoToolSetupRunning}
+            onClick={() => void startAutoToolSetup()}
+          >
+            <Icon name="download" size={16} />
+            {isAutoToolSetupRunning ? "Downloading…" : "Download automatically"}
+          </button>
+        </div>
         <div className="settings-grid">
           {(["yt-dlp", "ffmpeg", "ffprobe"] as const).map((toolName) => {
             const info = mediaTools.find((item) => item.tool === toolName);
             const status = info?.status ?? "missing";
             const statusLabel = status === "verified"
-              ? "FOUND + verified"
-              : status === "invalid"
-                ? "INVALID — wrong size or SHA"
-                : "MISSING";
+              ? "Ready"
+              : status === "downloading"
+                ? "Downloading…"
+                : "Missing";
             return (
               <div key={toolName} className="settings-field settings-folder-field">
                 <span>
                   {toolName} ·{" "}
-                  <strong className={status === "verified" ? "is-connected" : "is-disconnected"}>
+                  <strong className={status === "verified" ? "is-connected" : status === "missing" || status === "invalid" ? "is-disconnected" : undefined}>
                     {verifyingTool === toolName ? "Verifying…" : statusLabel}
                   </strong>
                 </span>
@@ -1411,7 +1500,7 @@ function SettingsPage({
                   <button
                     className="secondary-button"
                     type="button"
-                    disabled={verifyingTool !== null}
+                    disabled={verifyingTool !== null || isAutoToolSetupRunning}
                     onClick={() => void browseMediaTool(toolName)}
                   >
                     Browse
@@ -1419,7 +1508,7 @@ function SettingsPage({
                   <button
                     className="secondary-button"
                     type="button"
-                    disabled={verifyingTool !== null}
+                    disabled={verifyingTool !== null || isAutoToolSetupRunning}
                     onClick={() => void verifyMediaTool(toolName, toolPaths[toolName] ?? "")}
                   >
                     Verify
@@ -1435,7 +1524,10 @@ function SettingsPage({
           })}
         </div>
         <p className="settings-note">
-          FluxNet verifies each binary’s exact file size and SHA-256 before copying it into its trusted tools directory. Unverified binaries are never executed.
+          FluxNet verifies each binary’s exact file size and SHA-256 before moving it into its trusted tools directory. Unverified binaries are never executed. You can also use Browse and Verify above as a manual fallback.
+        </p>
+        <p className="settings-note">
+          Third-party media components: <strong>yt-dlp 2026.10.26</strong> (The Unlicense; official standalone Windows release bundle includes Python and third-party notices — github.com/yt-dlp/yt-dlp) and <strong>FFmpeg / FFprobe 9.0.2</strong> (BtbN build, licensed under the GNU Lesser General Public License v3.0 — full license text installed alongside the binaries as <code>FFMPEG-LICENSE.txt</code>; see ffmpeg.org/legal.html).
         </p>
       </section>
 

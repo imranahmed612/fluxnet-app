@@ -31,6 +31,7 @@ export type WebsiteMediaInfo = {
   formatId: string;
   container: string;
   height?: number | null;
+  preparing?: boolean;
 };
 
 export function validateWebsitePageUrl(

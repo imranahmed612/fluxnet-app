@@ -435,6 +435,7 @@ export function DownloadProgressDialog({
   const isConnecting = entry.status === "downloading" && entry.downloadedBytes === 0 && !isFinishing;
 
   const statusText = (() => {
+    if (entry.websiteMedia?.preparing) return "Preparing…";
     switch (entry.status) {
       case "queued": return "Queued…";
       case "downloading": return isFinishing ? "Finishing…" : isConnecting ? "Connecting…" : "Receiving data…";

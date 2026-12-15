@@ -267,8 +267,7 @@ export async function markTabResourceVideoOnly(tabId, rawUrl) {
       changed: true,
       resources: deduped,
       result: true,
-      afterCommit: async (committed) => {
-        await updateBadge(committed.filter((r) => r.downloadable).length);
+      afterCommit: async () => {
         void chrome.runtime.sendMessage({ type: "fluxnet:resource-updated" }).catch(() => {});
       },
     };
@@ -583,23 +582,32 @@ export async function reinjectContentScriptsIntoOpenTabs(chromeApi = chrome) {
 }
 
 chrome.runtime.onStartup.addListener(() => {
+  void clearActionBadge();
   void chrome.storage.local.set({ reconnectAttempt: 0 });
   void connectToFluxNet({ resetFastWindow: true });
-startDevAutoReloadPolling();
+  startDevAutoReloadPolling();
   void reinjectContentScriptsIntoOpenTabs();
 });
 chrome.runtime.onInstalled.addListener(() => {
+  void clearActionBadge();
   void chrome.storage.local.set({ reconnectAttempt: 0 });
   void connectToFluxNet({ resetFastWindow: true });
-startDevAutoReloadPolling();
+  startDevAutoReloadPolling();
   void reinjectContentScriptsIntoOpenTabs();
 });
+void clearActionBadge();
 void connectToFluxNet({ resetFastWindow: true });
 startDevAutoReloadPolling();
 
-async function updateBadge(count) {
-  await chrome.action.setBadgeBackgroundColor({ color: "#19a5b2" });
-  await chrome.action.setBadgeText({ text: count > 0 ? String(Math.min(count, 99)) : "" });
+async function clearActionBadge(tabId = null) {
+  try {
+    await chrome.action?.setBadgeText?.({ text: "" });
+    if (Number.isInteger(tabId) && tabId >= 0) {
+      await chrome.action?.setBadgeText?.({ text: "", tabId });
+    }
+  } catch {
+    // ignore badge errors on closed/restricted tabs
+  }
 }
 
 export async function rememberResource(resource) {
@@ -618,9 +626,6 @@ export async function rememberResource(resource) {
       changed: true,
       resources: next,
       result: { saved: true, isNew },
-      afterCommit: async (committed) => {
-        await updateBadge(committed.length);
-      },
     };
   });
   return remembered.saved ? remembered.isNew : false;
@@ -1414,8 +1419,7 @@ chrome.webRequest.onHeadersReceived.addListener(
           changed: true,
           resources: next,
           result: true,
-          afterCommit: async (committed) => {
-            await updateBadge(committed.length);
+          afterCommit: async () => {
             void chrome.runtime.sendMessage({ type: "fluxnet:resource-updated" }).catch(() => {});
           },
         };
@@ -1442,10 +1446,14 @@ chrome.downloads.onCreated.addListener((item) => {
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
+  void clearActionBadge(tabId);
   void tabMessenger.handleTabActivated(tabId);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === "loading" || changeInfo.url) {
+    void clearActionBadge(tabId);
+  }
   void tabMessenger.handleTabUpdated(tabId, changeInfo, tab);
 });
 
@@ -1491,6 +1499,4 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }).catch((error) => console.error("Could not update settings in open tabs:", error));
 });
 
-void readDetectedResources()
-  .then((detectedResources) => updateBadge(detectedResources.length))
-  .catch((error) => console.error("Could not initialize FluxNet badge:", error));
+void clearActionBadge();

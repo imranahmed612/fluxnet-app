@@ -4297,13 +4297,12 @@ test("part 27 & 28: connect on first load, retry until app starts, reconnect aft
   assert.doesNotMatch(popupHtml, /id="resources"/i);
   assert.doesNotMatch(popupJs, /Send to FluxNet/i);
   assert.doesNotMatch(popupJs, /renderResources/i);
-  // Keeps header, live status, Scan button, and automatic detection copy
-  assert.match(popupHtml, /Download detection/);
-  assert.match(popupHtml, /Automatic media monitoring/);
+  // Keeps the FluxNet header and live status, without popup controls or detection copy.
+  assert.match(popupHtml, /FluxNet/);
   assert.match(popupHtml, /id="connection"/);
-  assert.match(popupHtml, /id="scan"[^>]*>Scan this tab/);
+  assert.match(popupHtml, /never collects passwords or login data/i);
   assert.match(popupJs, /Connected to FluxNet/);
-  assert.match(popupJs, /FluxNet is not running/);
+  assert.match(popupJs, /Not running/);
 
   // 2. Part 27: connect-on-first-load, retry-until-app-starts, and reconnect-after-drop
   const harness = await createBackgroundScriptHarness();
@@ -5286,6 +5285,104 @@ test("Part 43: stacking-context escape, DOM recycling host recovery, ad->content
     "https://www.youtube.com/watch?v=previewCard99",
     "Home feed hover-preview must resolve card's watch URL instead of homepage",
   );
+});
+
+test("Part 48: overlay escapes a player stacking context when its icon hit-test is intercepted", async () => {
+  const loc = {
+    href: "https://www.youtube.com/watch?v=playlistVideo",
+    origin: "https://www.youtube.com",
+    hostname: "www.youtube.com",
+    pathname: "/watch",
+    search: "?v=playlistVideo",
+  };
+  const harness = await createContentScriptHarness([], { location: loc });
+  const makeContainer = (w, h) => ({
+    style: {},
+    children: [],
+    parentElement: null,
+    isConnected: true,
+    append(child) {
+      child.parentElement = this;
+      child.isConnected = true;
+      this.children.push(child);
+    },
+    getBoundingClientRect: () => ({ left: 20, top: 80, right: 20 + w, bottom: 80 + h, width: w, height: h }),
+  });
+  const root = harness.document.documentElement;
+  const appendToRoot = root.append;
+  root.append = (child) => {
+    const previousChildren = child.parentElement?.children;
+    if (Array.isArray(previousChildren)) {
+      const index = previousChildren.indexOf(child);
+      if (index >= 0) previousChildren.splice(index, 1);
+    }
+    child.parentElement = root;
+    child.isConnected = true;
+    appendToRoot(child);
+  };
+
+  const pageWrapper = makeContainer(1280, 900);
+  const playerOuter = makeContainer(640, 360);
+  const innerContainer = makeContainer(640, 360);
+  playerOuter.parentElement = pageWrapper;
+  innerContainer.parentElement = playerOuter;
+  const video = new harness.MockVideo({ paused: false });
+  video.getBoundingClientRect = () => ({ left: 20, top: 80, right: 660, bottom: 440, width: 640, height: 360 });
+  video.parentElement = innerContainer;
+  video.currentSrc = "blob:https://www.youtube.com/playlist-video";
+  video.src = video.currentSrc;
+  harness.videos.push(video);
+
+  let host;
+  const playlistOverlay = {};
+  const hitTargets = [];
+  harness.document.elementFromPoint = () => {
+    const hit = host?.parentElement === root ? host : playlistOverlay;
+    hitTargets.push(hit);
+    return hit;
+  };
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+  host = playerOuter.children[0];
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+
+  assert.deepEqual(hitTargets, [playlistOverlay], "the player-layer icon location is intercepted by page UI");
+  assert.equal(host.parentElement, root, "an intercepted host must escape the player's stacking context");
+  assert.match(host.style.cssText, /position:fixed/);
+  assert.equal(
+    harness.document.elementFromPoint(Number.parseFloat(host.style.left) + 14, Number.parseFloat(host.style.top) + 14),
+    host,
+    "the relocated icon must receive the hit-test",
+  );
+
+  const panel = host._shadow.querySelector(".panel");
+  const toggle = host._shadow.querySelector(".toggle");
+  panel.hidden = true;
+  for (const listener of toggle.listeners.get("click") || []) {
+    listener({ type: "click", preventDefault() {}, stopPropagation() {} });
+  }
+  assert.equal(panel.hidden, false, "clicking the reachable icon opens the quality panel");
+});
+
+test("Part 44: popup is status-only (no Scan button or Detection settings) and background never sets badge count", async () => {
+  const popupHtml = await readFile(new URL("../popup.html", import.meta.url), "utf8");
+  const popupJs = await readFile(new URL("../popup.js", import.meta.url), "utf8");
+  const bgJs = await readFile(new URL("../background.js", import.meta.url), "utf8");
+
+  assert.doesNotMatch(popupHtml, /Scan this tab|id="scan"/i);
+  assert.doesNotMatch(popupHtml, /Detection settings|id="save-settings"/i);
+  assert.match(popupHtml, /id="connection"/);
+  assert.doesNotMatch(popupHtml, /id="feedback"|Automatic media detection/i);
+  assert.match(popupHtml, /fluxnet-logo\.png/);
+  assert.doesNotMatch(popupJs, /save-settings|byId\("scan"\)|feedback/);
+
+  assert.doesNotMatch(bgJs, /setBadgeBackgroundColor/);
+  assert.doesNotMatch(bgJs, /updateBadge\s*\(/);
+  assert.equal((bgJs.match(/setBadgeText/g) ?? []).length, 2);
+  assert.equal((bgJs.match(/setBadgeText\?\.\(\{\s*text:\s*""/g) ?? []).length, 2);
+  assert.match(bgJs, /onStartup\.addListener\(\(\) => \{\s*void clearActionBadge\(\);/);
+  assert.match(bgJs, /onInstalled\.addListener\(\(\) => \{\s*void clearActionBadge\(\);/);
+  assert.match(bgJs, /tabs\.onActivated\.addListener\(\(\{ tabId \}\) => \{\s*void clearActionBadge\(tabId\);/);
+  assert.match(bgJs, /tabs\.onUpdated\.addListener\(\(tabId, changeInfo, tab\) => \{\s*if \(changeInfo\.status === "loading" \|\| changeInfo\.url\) \{\s*void clearActionBadge\(tabId\);/);
 });
 
 

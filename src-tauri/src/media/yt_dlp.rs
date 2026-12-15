@@ -33,6 +33,10 @@ pub(crate) const YTDLP_DOWNLOAD_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.10.26";
 
 #[cfg(windows)]
+pub(crate) const YTDLP_ASSET_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/yt-dlp.exe";
+
+#[cfg(windows)]
 pub(crate) const VERIFIED_YTDLP_SHA256_HEX: &str =
     "F5389D3698ECDE4EF06F4E6B1CE0294FE9AC1396228C8990B8D3416D6D177A7D";
 
@@ -260,6 +264,7 @@ pub(crate) enum VideoDownloadError {
     SplitStreamsUnsupported,
     NoMuxedMp4,
     MergeFailed,
+    ToolUnavailable(String),
     ProcessFailed,
     ProcessFailedWithDetail { code: u32, reason: String },
     TimedOut,
@@ -286,6 +291,7 @@ impl std::fmt::Display for VideoDownloadError {
             }
             Self::NoMuxedMp4 => "No muxed MP4 or WebM format is available for this video.",
             Self::MergeFailed => "Audio and video streams could not be merged.",
+            Self::ToolUnavailable(msg) => return f.write_str(msg),
             Self::ProcessFailed => "The video could not be downloaded from this page.",
             Self::ProcessFailedWithDetail { reason, .. } => return f.write_str(reason),
             Self::TimedOut => "The video download timed out.",
@@ -2708,8 +2714,24 @@ pub(crate) fn is_retryable_download_error(err: &VideoDownloadError) -> bool {
     match err {
         VideoDownloadError::ProcessFailedWithDetail { reason, .. } => {
             let lower = reason.to_ascii_lowercase();
+            // Never drop cookies on explicit login-gating or unavailable/removed videos.
+            if lower.contains("browser login")
+                || lower.contains("sign in")
+                || lower.contains("private video")
+                || lower.contains("members-only")
+                || lower.contains("age-restricted")
+                || lower.contains("unavailable on the source site")
+            {
+                return false;
+            }
             lower.contains("http 403")
+                || lower.contains("http error 4")
+                || lower.contains("http error 5")
                 || lower.contains("forbidden")
+                || lower.contains("unable to download video data")
+                || lower.contains("sabr")
+                || lower.contains("po token")
+                || lower.contains("fragment")
                 || is_format_unavailable_error(reason)
         }
         _ => false,
@@ -5830,5 +5852,38 @@ mod tests {
         .unwrap_err();
         assert_eq!(trace3, vec![("136".to_owned(), true)]);
         assert!(err3.to_string().contains("browser login"));
+    }
+
+    #[test]
+    fn part45_tool_unavailable_preserves_exact_guidance_and_widened_fallback_retries_sabr_and_4xx() {
+        // 1. ToolUnavailable must preserve exact actionable FFmpeg guidance (never generic ProcessFailed)
+        let tool_err = VideoDownloadError::ToolUnavailable(
+            crate::media::ffmpeg::VERIFIED_FFMPEG_UNAVAILABLE_MSG.to_owned(),
+        );
+        let msg = tool_err.to_string();
+        assert!(msg.contains("FFmpeg"));
+        assert!(msg.contains("Settings"));
+        assert!(!msg.contains("The video could not be downloaded from this page."));
+        assert!(!is_retryable_download_error(&tool_err));
+
+        // 2. Widened fallback triggers on SABR / HTTP 4xx / unable-to-download-video-data
+        let sabr_err = VideoDownloadError::ProcessFailedWithDetail {
+            code: 1,
+            reason: "Download failed (exit code 1): ERROR: [youtube] EWIay_vyFMk: SABR stream requires PO token".into(),
+        };
+        assert!(is_retryable_download_error(&sabr_err));
+
+        let http_410_err = VideoDownloadError::ProcessFailedWithDetail {
+            code: 1,
+            reason: "Download failed (exit code 1): ERROR: unable to download video data: HTTP Error 410: Gone".into(),
+        };
+        assert!(is_retryable_download_error(&http_410_err));
+
+        // 3. Login-gated errors still NEVER trigger anonymous cookie drop
+        let login_err = VideoDownloadError::ProcessFailedWithDetail {
+            code: 1,
+            reason: "This video requires browser login or verification: Sign in".into(),
+        };
+        assert!(!is_retryable_download_error(&login_err));
     }
 }

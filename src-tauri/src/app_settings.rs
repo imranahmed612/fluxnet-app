@@ -674,7 +674,7 @@ pub(crate) fn install_verified_tool_into_dir(
 }
 
 #[cfg(windows)]
-fn update_saved_tool_status(
+pub(crate) fn update_saved_tool_status(
     state: &AppSettingsState,
     tool: &str,
     path: Option<String>,
@@ -739,25 +739,39 @@ pub async fn get_media_tools_status(
                     message: None,
                 }),
                 Err(err) => {
-                    let trusted_candidate = tools_dir.as_ref().map(|d| d.join(binary_name));
-                    let has_unverified_file = trusted_candidate
-                        .as_ref()
-                        .is_some_and(|p| p.exists())
-                        || saved_path
+                    let is_downloading = app_handle
+                        .try_state::<crate::media::tool_setup::ToolSetupControl>()
+                        .is_some_and(|ctrl| ctrl.is_tool_downloading(tool));
+                    if is_downloading {
+                        out.push(MediaToolInfo {
+                            tool: tool.into(),
+                            path: saved_path,
+                            status: "downloading".into(),
+                            download_url: download_url.into(),
+                            expected_sha256: expected_sha256.into(),
+                            message: None,
+                        });
+                    } else {
+                        let trusted_candidate = tools_dir.as_ref().map(|d| d.join(binary_name));
+                        let has_unverified_file = trusted_candidate
                             .as_ref()
-                            .is_some_and(|p| std::path::Path::new(p).exists());
-                    out.push(MediaToolInfo {
-                        tool: tool.into(),
-                        path: saved_path,
-                        status: if has_unverified_file {
-                            "invalid".into()
-                        } else {
-                            "missing".into()
-                        },
-                        download_url: download_url.into(),
-                        expected_sha256: expected_sha256.into(),
-                        message: Some(err),
-                    });
+                            .is_some_and(|p| p.exists())
+                            || saved_path
+                                .as_ref()
+                                .is_some_and(|p| std::path::Path::new(p).exists());
+                        out.push(MediaToolInfo {
+                            tool: tool.into(),
+                            path: saved_path,
+                            status: if has_unverified_file {
+                                "invalid".into()
+                            } else {
+                                "missing".into()
+                            },
+                            download_url: download_url.into(),
+                            expected_sha256: expected_sha256.into(),
+                            message: Some(err),
+                        });
+                    }
                 }
             }
         }

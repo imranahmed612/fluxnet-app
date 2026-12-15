@@ -1450,7 +1450,12 @@ if (typeof globalThis !== "undefined") {
   };
 }
 
-function attachOverlayHost(video, host) {
+function attachOverlayHost(video, host, viewportLayer = false) {
+  if (viewportLayer) {
+    host.style.cssText = `position:fixed;z-index:${OVERLAY_Z_INDEX};pointer-events:none;width:28px;height:28px`;
+    document.documentElement.append(host);
+    return null;
+  }
   const container = resolveOverlayContainer(video);
   if (container) {
     host.style.cssText = `position:absolute;z-index:${OVERLAY_Z_INDEX};pointer-events:none;width:28px;height:28px`;
@@ -1503,12 +1508,12 @@ function positionOverlays() {
       overlays.delete(video);
       continue;
     }
-    const targetContainer = resolveOverlayContainer(video);
+    const targetContainer = overlay.viewportLayer ? null : resolveOverlayContainer(video);
     if (
       (targetContainer && (overlay.container !== targetContainer || overlay.host.isConnected === false || (overlay.host.parentElement && overlay.host.parentElement !== targetContainer)))
       || (!targetContainer && overlay.host.isConnected === false)
     ) {
-      overlay.container = attachOverlayHost(video, overlay.host);
+      overlay.container = attachOverlayHost(video, overlay.host, overlay.viewportLayer);
     }
     const rect = video.getBoundingClientRect();
     if (rect.width < 80 || rect.height < 50 || rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) {
@@ -1535,6 +1540,19 @@ function positionOverlays() {
     } else {
       overlay.host.style.left = `${Math.round(placed.left)}px`;
       overlay.host.style.top = `${Math.round(placed.top)}px`;
+    }
+    if (!overlay.viewportLayer && typeof document.elementFromPoint === "function") {
+      const hit = document.elementFromPoint(placed.left + width / 2, placed.top + height / 2);
+      const hitRoot = hit?.getRootNode?.();
+      const hostReceivedHit = hit === overlay.host
+        || hitRoot?.host === overlay.host
+        || overlay.host.contains?.(hit) === true;
+      if (!hostReceivedHit) {
+        overlay.viewportLayer = true;
+        overlay.container = attachOverlayHost(video, overlay.host, true);
+        overlay.host.style.left = `${Math.round(placed.left)}px`;
+        overlay.host.style.top = `${Math.round(placed.top)}px`;
+      }
     }
     if (overlay.panel && !overlay.panel.hidden) {
       positionOpenPanel(overlay);

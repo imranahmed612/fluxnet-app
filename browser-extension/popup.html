@@ -3,30 +3,17 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>FluxNet Download Detection</title>
+    <title>FluxNet</title>
     <link rel="stylesheet" href="popup.css">
   </head>
-  <body>
+  <body class="status-popup">
     <main>
       <header>
         <img class="brand-logo" src="icons/fluxnet-logo.png" alt="FluxNet">
-        <div><h1>Download detection</h1><p>Automatic media monitoring</p></div>
+        <h1>FluxNet</h1>
         <span id="connection" class="connection disconnected">Checking…</span>
       </header>
-      <button id="scan" class="primary">Scan this tab</button>
-      <p id="feedback" role="status">Connecting to FluxNet…</p>
-      <details class="settings">
-        <summary>Detection settings</summary>
-        <label class="setting-check"><input id="automatic-video" type="checkbox"> Automatic video detection</label>
-        <label class="setting-check"><input id="automatic-download" type="checkbox"> Automatic browser download prompts</label>
-        <label class="setting-check"><input id="video-overlay" type="checkbox"> Video player overlay</label>
-        <label for="file-types">Allowed file types (comma-separated)</label>
-        <textarea id="file-types" rows="3"></textarea>
-        <label for="excluded-domains">Excluded domains (comma-separated)</label>
-        <textarea id="excluded-domains" rows="2" placeholder="example.com, private.example"></textarea>
-        <button id="save-settings" class="secondary save-settings">Save settings</button>
-      </details>
-      <footer>Download prompts never cancel browser transfers. FluxNet does not receive cookies, passwords, authorization headers, DRM keys, or login data.</footer>
+      <footer>FluxNet never collects passwords or login data.</footer>
     </main>
     <script type="module" src="popup.js"></script>
   </body>

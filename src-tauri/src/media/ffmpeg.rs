@@ -13,42 +13,78 @@ use serde::Deserialize;
 use crate::download_manager::DownloadTaskControl;
 
 #[allow(dead_code)]
-pub(crate) const VERIFIED_FFMPEG_VERSION: &str = "n9.0.2-982-g836df4e858-20261127";
+pub(crate) const VERIFIED_FFMPEG_VERSION: &str = "n9.0.2-39-g7adfbe40dc-20261031";
 
 #[cfg(windows)]
-pub(crate) const VERIFIED_FFMPEG_SIZE_BYTES: u64 = 134_501_376;
+pub(crate) const VERIFIED_FFMPEG_ARCHIVE_SIZE_BYTES: u64 = 168_715_328;
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_FFMPEG_ARCHIVE_SHA256: [u8; 32] = [
+    0x9d, 0x37, 0xc5, 0x64, 0xe0, 0xd0, 0x1c, 0x18, 0xcd, 0xe1, 0x84, 0xa0, 0x79, 0xfa, 0x6e, 0xf0,
+    0x4d, 0x7d, 0x27, 0x83, 0xad, 0xa4, 0x1d, 0xa8, 0x1d, 0x04, 0x16, 0x5c, 0xc8, 0xf1, 0xa6, 0x50,
+];
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_FFMPEG_SIZE_BYTES: u64 = 132_190_720;
 
 #[cfg(windows)]
 pub(crate) const VERIFIED_FFMPEG_SHA256: [u8; 32] = [
+    0xd0, 0x3c, 0x85, 0x8a, 0x13, 0x0c, 0xae, 0x13, 0x82, 0x90, 0x29, 0x25, 0xd9, 0xf4, 0x6e, 0xb1,
+    0x5d, 0x7d, 0xe4, 0x2e, 0x02, 0x5d, 0x34, 0xcc, 0x29, 0xb7, 0xdd, 0xca, 0x6c, 0xfb, 0x4c, 0x62,
+];
+
+#[cfg(windows)]
+const LEGACY_VERIFIED_FFMPEG_SIZE_BYTES: u64 = 134_501_376;
+
+#[cfg(windows)]
+const LEGACY_VERIFIED_FFMPEG_SHA256: [u8; 32] = [
     0x11, 0x31, 0x00, 0xd7, 0x55, 0xa0, 0xaf, 0xdb, 0xa7, 0x3a, 0x45, 0x72, 0x20, 0x47, 0xb1, 0xaf,
     0xbd, 0xf8, 0x50, 0x0e, 0xa6, 0x4f, 0xb5, 0x56, 0xf6, 0xe9, 0xad, 0x3a, 0xd5, 0xb1, 0x54, 0xf5,
 ];
 
 #[cfg(windows)]
-pub(crate) const VERIFIED_FFPROBE_SIZE_BYTES: u64 = 134_300_160;
+pub(crate) const VERIFIED_FFPROBE_SIZE_BYTES: u64 = 131_990_016;
 
 #[cfg(windows)]
 pub(crate) const VERIFIED_FFPROBE_SHA256: [u8; 32] = [
+    0x61, 0xd1, 0xee, 0xf8, 0x97, 0xbf, 0xa4, 0x23, 0x06, 0xac, 0x4a, 0xb3, 0x6a, 0xfc, 0x6a, 0xdc,
+    0xe2, 0x3c, 0xcc, 0xce, 0x57, 0x7b, 0xda, 0x88, 0xb8, 0x4c, 0x06, 0xd4, 0x4e, 0x1b, 0x91, 0x83,
+];
+
+#[cfg(windows)]
+const LEGACY_VERIFIED_FFPROBE_SIZE_BYTES: u64 = 134_300_160;
+
+#[cfg(windows)]
+const LEGACY_VERIFIED_FFPROBE_SHA256: [u8; 32] = [
     0xd8, 0xe5, 0x9e, 0x55, 0x12, 0x94, 0x60, 0xf7, 0x7a, 0x1d, 0xc9, 0xc4, 0x0b, 0x5b, 0xa9, 0x08,
     0x46, 0x55, 0x8f, 0xb3, 0x5d, 0xab, 0xe2, 0x1b, 0x96, 0xa2, 0xc1, 0xf0, 0xfe, 0x78, 0xc3, 0x60,
 ];
 
 #[cfg(windows)]
-pub(crate) const FFMPEG_DOWNLOAD_URL: &str = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-9.0.zip";
+pub(crate) const VERIFIED_FFMPEG_LICENSE_SIZE_BYTES: u64 = 7_651;
+
+#[cfg(windows)]
+pub(crate) const VERIFIED_FFMPEG_LICENSE_SHA256: [u8; 32] = [
+    0xda, 0x7e, 0xab, 0xb7, 0xba, 0xfd, 0xf7, 0xd3, 0xae, 0x5e, 0x9f, 0x22, 0x3a, 0xa5, 0xbd, 0xc1,
+    0xee, 0xce, 0x45, 0xac, 0x56, 0x9d, 0xc2, 0x1b, 0x3b, 0x03, 0x75, 0x20, 0xb4, 0x46, 0x47, 0x68,
+];
+
+#[cfg(windows)]
+pub(crate) const FFMPEG_DOWNLOAD_URL: &str = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-9.0.zip";
 
 #[cfg(windows)]
 pub(crate) const VERIFIED_FFMPEG_SHA256_HEX: &str =
-    "113100D755A0AFDBA73A45722047B1AFBDF8500EA64FB556F6E9AD3AD5B154F5";
+    "D03C858A130CAE1382902925D9F46EB15D7DE42E025D34CC29B7DDCA6CFB4C62";
 
 #[cfg(windows)]
 pub(crate) const VERIFIED_FFPROBE_SHA256_HEX: &str =
-    "D8E59E55129460F77A1DC9C40B5BA90846558FB35DABE21B96A2C1F0FE78C360";
+    "61D1EEF897BFA42306AC4AB36AFC6ADCE23CCCCE577BDA88B84C06D44E1B9183";
 
 #[cfg(windows)]
-pub(crate) const VERIFIED_FFMPEG_UNAVAILABLE_MSG: &str = "Missing or unverified FFmpeg tool. Download BtbN LGPL FFmpeg 9.0.2 from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-9.0.zip (expected ffmpeg.exe SHA-256: 113100D755A0AFDBA73A45722047B1AFBDF8500EA64FB556F6E9AD3AD5B154F5) and verify it in Settings -> Tools.";
+pub(crate) const VERIFIED_FFMPEG_UNAVAILABLE_MSG: &str = "Missing or unverified FFmpeg tool. Open Settings -> Tools and click Download automatically, or download BtbN LGPL FFmpeg 9.0.2 from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-9.0.zip (expected ffmpeg.exe SHA-256: D03C858A130CAE1382902925D9F46EB15D7DE42E025D34CC29B7DDCA6CFB4C62) and click Verify.";
 
 #[cfg(windows)]
-pub(crate) const VERIFIED_FFPROBE_UNAVAILABLE_MSG: &str = "Missing or unverified ffprobe tool. Download BtbN LGPL FFmpeg 9.0.2 from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-9.0.zip (expected ffprobe.exe SHA-256: D8E59E55129460F77A1DC9C40B5BA90846558FB35DABE21B96A2C1F0FE78C360) and verify it in Settings -> Tools.";
+pub(crate) const VERIFIED_FFPROBE_UNAVAILABLE_MSG: &str = "Missing or unverified ffprobe tool. Open Settings -> Tools and click Download automatically, or download BtbN LGPL FFmpeg 9.0.2 from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-9.0.zip (expected ffprobe.exe SHA-256: 61D1EEF897BFA42306AC4AB36AFC6ADCE23CCCCE577BDA88B84C06D44E1B9183) and click Verify.";
 
 #[allow(dead_code)]
 pub(crate) const FFMPEG_WALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -670,8 +706,10 @@ fn strip_verbatim_drive_prefix(path: &Path) -> PathBuf {
 pub(crate) fn verify_ffmpeg_executable(candidate: &Path) -> Result<PathBuf, String> {
     verify_pinned_tool_executable(
         candidate,
-        VERIFIED_FFMPEG_SIZE_BYTES,
-        &VERIFIED_FFMPEG_SHA256,
+        &[
+            (VERIFIED_FFMPEG_SIZE_BYTES, VERIFIED_FFMPEG_SHA256),
+            (LEGACY_VERIFIED_FFMPEG_SIZE_BYTES, LEGACY_VERIFIED_FFMPEG_SHA256),
+        ],
         VERIFIED_FFMPEG_UNAVAILABLE_MSG,
     )
 }
@@ -680,8 +718,10 @@ pub(crate) fn verify_ffmpeg_executable(candidate: &Path) -> Result<PathBuf, Stri
 pub(crate) fn verify_ffprobe_executable(candidate: &Path) -> Result<PathBuf, String> {
     verify_pinned_tool_executable(
         candidate,
-        VERIFIED_FFPROBE_SIZE_BYTES,
-        &VERIFIED_FFPROBE_SHA256,
+        &[
+            (VERIFIED_FFPROBE_SIZE_BYTES, VERIFIED_FFPROBE_SHA256),
+            (LEGACY_VERIFIED_FFPROBE_SIZE_BYTES, LEGACY_VERIFIED_FFPROBE_SHA256),
+        ],
         VERIFIED_FFPROBE_UNAVAILABLE_MSG,
     )
 }
@@ -707,8 +747,7 @@ fn verified_tool_cache()
 #[cfg(windows)]
 fn verify_pinned_tool_executable(
     candidate: &Path,
-    expected_size: u64,
-    expected_sha256: &[u8; 32],
+    allowed_pins: &[(u64, [u8; 32])],
     unavailable_msg: &'static str,
 ) -> Result<PathBuf, String> {
     use std::os::windows::fs::MetadataExt;
@@ -718,10 +757,15 @@ fn verify_pinned_tool_executable(
         std::fs::symlink_metadata(candidate).map_err(|_| unavailable_msg.to_owned())?;
     if !initial_meta.is_file()
         || initial_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || initial_meta.len() != expected_size
     {
         return Err(unavailable_msg.into());
     }
+    let Some(&(expected_size, expected_sha256)) = allowed_pins
+        .iter()
+        .find(|(size, _)| *size == initial_meta.len())
+    else {
+        return Err(unavailable_msg.into());
+    };
     let canonical = std::fs::canonicalize(candidate).map_err(|_| unavailable_msg.to_owned())?;
     let normalized = strip_verbatim_drive_prefix(&canonical);
     if !normalized.is_absolute() {
@@ -739,7 +783,7 @@ fn verify_pinned_tool_executable(
         size: canonical_meta.len(),
         last_write_time: canonical_meta.last_write_time(),
         creation_time: canonical_meta.creation_time(),
-        expected_sha256: *expected_sha256,
+        expected_sha256,
     };
     if let Ok(cache) = verified_tool_cache().lock() {
         if cache.get(&normalized).is_some_and(|cached| cached == &stamp) {
@@ -747,7 +791,7 @@ fn verify_pinned_tool_executable(
         }
     }
     let digest = sha256_file(&normalized, expected_size).map_err(|_| unavailable_msg.to_owned())?;
-    if &digest != expected_sha256 {
+    if digest != expected_sha256 {
         return Err(unavailable_msg.into());
     }
     if let Ok(mut cache) = verified_tool_cache().lock() {

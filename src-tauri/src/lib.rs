@@ -174,6 +174,7 @@ fn request_exit(app: &tauri::AppHandle, exit_started: &AtomicBool) {
     if exit_started.swap(true, Ordering::AcqRel) {
         return;
     }
+    app.state::<media::tool_setup::ToolSetupControl>().cancel();
     let monitor_running =
         network::request_quality_monitor_stop(&app.state::<network::QualityMonitorControl>());
     let (download_workers, _) = match download_manager::cancel_all_downloads(
@@ -221,6 +222,7 @@ pub fn run() {
         .manage(browser_bridge::BrowserBridge::default())
         .manage(PendingDialogHandoff::default())
         .manage(app_settings::AppSettingsState::default())
+        .manage(media::tool_setup::ToolSetupControl::default())
         .setup(move |app| {
             app.state::<app_settings::AppSettingsState>()
                 .initialize(app.handle())
@@ -364,18 +366,27 @@ pub fn run() {
                     window.hide().map_err(std::io::Error::other)?;
                 }
             }
-            // Part 41: Pre-warm verified tool SHA-256 stamps in a background thread so the
-            // first download starts immediately instead of stalling ~16s verifying 134 MB tools.
+            // Parts 41 & 47: Pre-warm verified tool SHA-256 stamps and silently bootstrap any
+            // missing pinned tools in the background (single-flight, zero UI interruption).
             #[cfg(windows)]
             {
                 let warm_handle = app.handle().clone();
-                let _ = std::thread::Builder::new()
+                let setup_ctrl = app
+                    .state::<media::tool_setup::ToolSetupControl>()
+                    .inner()
+                    .clone();
+                if let Err(error) = std::thread::Builder::new()
                     .name("fluxnet-tool-prewarm".into())
                     .spawn(move || {
-                        let _ = media::yt_dlp::resolve_verified_executable(Some(&warm_handle));
-                        let _ = media::ffmpeg::resolve_verified_ffmpeg_executable(Some(&warm_handle));
-                        let _ = media::ffmpeg::resolve_verified_ffprobe_executable(Some(&warm_handle));
-                    });
+                        let _ = setup_ctrl.trigger_background_setup(
+                            Some(warm_handle),
+                            media::tool_setup::SetupTrigger::Startup,
+                            false,
+                        );
+                    })
+                {
+                    eprintln!("Could not start background media tool setup: {error}");
+                }
             }
             Ok(())
         })
@@ -386,6 +397,8 @@ pub fn run() {
             app_settings::save_app_settings,
             app_settings::get_media_tools_status,
             app_settings::verify_media_tool,
+            media::tool_setup::trigger_media_tools_setup,
+            media::tool_setup::cancel_media_tools_setup,
             app_settings::open_downloaded_file,
             app_settings::open_downloaded_file_with,
             app_settings::probe_download_head_size,

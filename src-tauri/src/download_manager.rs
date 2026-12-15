@@ -73,6 +73,8 @@ pub struct WebsiteMediaInfo {
     pub container: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preparing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,7 +168,7 @@ async fn run_ytdlp_download_worker(
     state: &Arc<Mutex<DownloadState>>,
     concurrency: &Arc<ConcurrencyLimiter>,
     id: &str,
-    executable: PathBuf,
+    executable: Option<PathBuf>,
     download_plan: crate::media::yt_dlp::DownloadPlan,
     control: &Arc<DownloadTaskControl>,
     cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
@@ -240,6 +242,84 @@ async fn run_ytdlp_download_worker(
         return finish_cancelled_optional(app, state, id);
     }
 
+    // Part 47: If background tool setup is still fetching yt-dlp / ffmpeg / ffprobe,
+    // hold this download in "Preparing…" and proceed automatically the moment tools verify.
+    let needs_ffmpeg = !matches!(download_plan, crate::media::yt_dlp::DownloadPlan::Muxed(_));
+    let mut required_tools = Vec::with_capacity(3);
+    if executable.is_none() {
+        required_tools.push(crate::media::tool_setup::RequiredTool::YtDlp);
+    }
+    if needs_ffmpeg {
+        required_tools.push(crate::media::tool_setup::RequiredTool::Ffmpeg);
+        required_tools.push(crate::media::tool_setup::RequiredTool::Ffprobe);
+    }
+    if !required_tools.is_empty() && app.is_some() {
+        let set_preparing_flag = Arc::new(AtomicBool::new(false));
+        let flag_for_cb = Arc::clone(&set_preparing_flag);
+        let wait_res = crate::media::tool_setup::await_required_tools_for_app(
+            app,
+            &required_tools,
+            Some(control),
+            || {
+                flag_for_cb.store(true, Ordering::Release);
+                let _ = update_entry_optional(app, state, id, |entry| {
+                    if let Some(wm) = entry.website_media.as_mut() {
+                        wm.preparing = true;
+                    }
+                    Ok(())
+                });
+            },
+        )
+        .await;
+        if set_preparing_flag.load(Ordering::Acquire) {
+            let _ = update_entry_optional(app, state, id, |entry| {
+                if let Some(wm) = entry.website_media.as_mut() {
+                    wm.preparing = false;
+                }
+                Ok(())
+            });
+        }
+        if control.is_cancelled() {
+            let _ = std::fs::remove_file(partial_path(&destination));
+            return finish_cancelled_optional(app, state, id);
+        }
+        if control.is_shutdown_requested() {
+            return finish_shutdown_optional(state, id, |entry| {
+                entry.speed_bytes_per_second = 0.0;
+                entry.remaining_seconds = None;
+            });
+        }
+        if control.is_pause_requested() {
+            update_entry_optional(app, state, id, |entry| {
+                if entry.status == DownloadStatus::Downloading {
+                    transition(entry, DownloadStatus::Paused)?;
+                    entry.speed_bytes_per_second = 0.0;
+                    entry.remaining_seconds = None;
+                }
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        if let Err(tool_err) = wait_res {
+            return fail_entry_optional(app, state, id, tool_err).await;
+        }
+    }
+
+    let executable = match executable {
+        Some(exe) => exe,
+        None => match crate::media::yt_dlp::resolve_verified_executable(app) {
+            Ok(verified) => {
+                if let Ok(mut locked) = state.lock() {
+                    locked
+                        .website_executables
+                        .insert(id.to_owned(), verified.clone());
+                }
+                verified
+            }
+            Err(msg) => return fail_entry_optional(app, state, id, msg).await,
+        },
+    };
+
     let started = Instant::now();
     let first_byte_logged = Arc::new(AtomicBool::new(false));
     let app_for_progress = app.cloned();
@@ -308,13 +388,13 @@ async fn run_ytdlp_download_worker(
                     app_for_split.as_ref(),
                 ) {
                     Ok(p) => p,
-                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
                 };
                 let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
                     app_for_split.as_ref(),
                 ) {
                     Ok(p) => p,
-                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
                 };
                 #[cfg(debug_assertions)]
                 eprintln!(
@@ -344,13 +424,13 @@ async fn run_ytdlp_download_worker(
                     app_for_split.as_ref(),
                 ) {
                     Ok(p) => p,
-                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
                 };
                 let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
                     app_for_split.as_ref(),
                 ) {
                     Ok(p) => p,
-                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
                 };
                 crate::media::yt_dlp::download_scaled_video_with_cookies(
                     &executable,
@@ -375,13 +455,13 @@ async fn run_ytdlp_download_worker(
                     app_for_split.as_ref(),
                 ) {
                     Ok(p) => p,
-                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
                 };
                 let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
                     app_for_split.as_ref(),
                 ) {
                     Ok(p) => p,
-                    Err(_) => return Err(crate::media::yt_dlp::VideoDownloadError::ProcessFailed),
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
                 };
                 #[cfg(debug_assertions)]
                 eprintln!(
@@ -533,7 +613,7 @@ fn spawn_website_worker(
     concurrency: Arc<ConcurrencyLimiter>,
     worker_count: Arc<AtomicUsize>,
     id: String,
-    executable: PathBuf,
+    executable: Option<PathBuf>,
     download_plan: crate::media::yt_dlp::DownloadPlan,
     control: Arc<DownloadTaskControl>,
     cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
@@ -601,6 +681,10 @@ impl DownloadTaskControl {
         self.shutdown_requested.store(true, Ordering::Release);
         self.wake.notify_waiters();
         self.wake.notify_one();
+    }
+
+    pub(crate) fn wake_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake.notified()
     }
 }
 
@@ -772,7 +856,7 @@ impl DownloadManager {
             Standard,
             #[cfg(windows)]
             Website {
-                executable: PathBuf,
+                executable: Option<PathBuf>,
                 download_plan: crate::media::yt_dlp::DownloadPlan,
             },
         }
@@ -797,15 +881,25 @@ impl DownloadManager {
             let target = if let Some(website_media) = &original.website_media {
                 #[cfg(windows)]
                 {
-                    let cached_executable = state
-                        .website_executables
-                        .get(id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            "The yt-dlp executable for this paused website download is no longer available; start a new download to retry.".to_owned()
-                        })?;
-                    let executable =
-                        verify_website_executable_for_resume(&cached_executable, &original.url)?;
+                    let executable = match state.website_executables.get(id).cloned() {
+                        Some(cached_executable) => Some(verify_website_executable_for_resume(
+                            &cached_executable,
+                            &original.url,
+                        )?),
+                        None if app
+                            .and_then(|a| {
+                                a.try_state::<crate::media::tool_setup::ToolSetupControl>()
+                            })
+                            .is_some() =>
+                        {
+                            None
+                        }
+                        None => {
+                            return Err(
+                                "The yt-dlp executable for this paused website download is no longer available; start a new download to retry.".to_owned(),
+                            );
+                        }
+                    };
                     let download_plan = crate::media::yt_dlp::download_plan_from_info(
                         &website_media.format_id,
                         website_media.audio_format_id.as_deref(),
@@ -983,7 +1077,7 @@ impl DownloadManager {
             &self.state,
             &self.concurrency,
             id,
-            executable,
+            Some(executable),
             download_plan,
             control,
             None,
@@ -1127,12 +1221,6 @@ impl DownloadManager {
             }
         }
 
-        let executable = self.resolve_verified_ytdlp_executable(app)?;
-        let base_dir = app
-            .and_then(|app| app.path().app_cache_dir().ok())
-            .filter(|dir| std::fs::create_dir_all(dir).is_ok())
-            .unwrap_or_else(std::env::temp_dir);
-
         let control = Arc::new(DownloadTaskControl::default());
         let in_flight = InFlightDiscovery {
             control: Arc::clone(&control),
@@ -1143,15 +1231,46 @@ impl DownloadManager {
             map.insert(cache_key.clone(), in_flight.clone());
         }
 
-        let outcome = self
-            .run_website_discovery_with_cookies_and_control(
-                executable,
-                base_dir,
-                normalized_url,
-                cookies,
-                control,
-            )
-            .await;
+        let base_dir = app
+            .and_then(|app| app.path().app_cache_dir().ok())
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+
+        let executable_res = match self.resolve_verified_ytdlp_executable(app) {
+            Ok(exe) => Ok(exe),
+            Err(err) => {
+                if app.is_some() {
+                    match crate::media::tool_setup::await_required_tools_for_app(
+                        app,
+                        &[crate::media::tool_setup::RequiredTool::YtDlp],
+                        Some(&control),
+                        || {},
+                    )
+                    .await
+                    {
+                        Ok(()) => self.resolve_verified_ytdlp_executable(app),
+                        Err(_) if control.is_cancelled() => Err("Discovery was cancelled.".into()),
+                        Err(wait_err) => Err(wait_err),
+                    }
+                } else {
+                    Err(err)
+                }
+            }
+        };
+
+        let outcome = match executable_res {
+            Ok(executable) => {
+                self.run_website_discovery_with_cookies_and_control(
+                    executable,
+                    base_dir,
+                    normalized_url,
+                    cookies,
+                    control,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
 
         if let Ok(ref discovered) = outcome {
             if let Ok(mut cache) = self.discovery_cache.lock() {
@@ -1301,8 +1420,20 @@ impl DownloadManager {
             .map_err(|error| format!("Invalid public website URL: {error}"))?;
         let _ = crate::media::yt_dlp::select_download_plan(&catalog, &selection)
             .map_err(|error| error.to_string())?;
-        let executable = self.resolve_verified_ytdlp_executable(app)?;
-        self.start_website_download_with_cookies(
+        let executable = match self.resolve_verified_ytdlp_executable(app) {
+            Ok(exe) => Some(exe),
+            Err(err) => {
+                if app
+                    .and_then(|a| a.try_state::<crate::media::tool_setup::ToolSetupControl>())
+                    .is_some()
+                {
+                    None
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        self.start_website_download_inner(
             app,
             normalized_url,
             destination,
@@ -1346,13 +1477,36 @@ impl DownloadManager {
         selection: crate::media::yt_dlp::FormatSelection,
         cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
     ) -> Result<DownloadEntry, String> {
+        self.start_website_download_inner(
+            app,
+            url,
+            destination,
+            Some(executable),
+            catalog,
+            selection,
+            cookies,
+        )
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn start_website_download_inner(
+        &self,
+        app: Option<&tauri::AppHandle>,
+        url: String,
+        destination: String,
+        executable: Option<PathBuf>,
+        catalog: crate::media::yt_dlp::VideoDiscovery,
+        selection: crate::media::yt_dlp::FormatSelection,
+        cookies: Option<Vec<crate::media::yt_dlp::BrowserCookie>>,
+    ) -> Result<DownloadEntry, String> {
         if url.len() > MAX_URL_LENGTH {
             return Err("Download URL is too long.".into());
         }
-        {
+        if let Some(ref exe) = executable {
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            let meta = std::fs::symlink_metadata(&executable)
+            let meta = std::fs::symlink_metadata(exe)
                 .map_err(|_| crate::media::yt_dlp::VERIFIED_YTDLP_UNAVAILABLE_MSG.to_owned())?;
             if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(crate::media::yt_dlp::VERIFIED_YTDLP_UNAVAILABLE_MSG.into());
@@ -1465,6 +1619,7 @@ impl DownloadManager {
                     audio_format_id: download_plan.audio_format_id().map(str::to_owned),
                     container: download_plan.extension().to_string(),
                     height,
+                    preparing: false,
                 }),
                 segments: Vec::new(),
                 etag: None,
@@ -1475,9 +1630,9 @@ impl DownloadManager {
             };
             state.entries.push(entry.clone());
             state.controls.insert(id.clone(), Arc::clone(&control));
-            state
-                .website_executables
-                .insert(id.clone(), executable.clone());
+            if let Some(ref exe) = executable {
+                state.website_executables.insert(id.clone(), exe.clone());
+            }
             if let Err(error) = persist_locked(&state) {
                 state.entries.pop();
                 state.controls.remove(&id);
@@ -8248,6 +8403,7 @@ mod tests {
                 audio_format_id: None,
                 container: "mp4".into(),
                 height: Some(720),
+                preparing: false,
             })
         );
 
@@ -8452,6 +8608,7 @@ mod tests {
                     audio_format_id: None,
                     container: "mp4".into(),
                     height: Some(720),
+                    preparing: false,
                 }),
                 segments: Vec::new(),
                 etag: None,
@@ -8917,6 +9074,7 @@ mod tests {
             audio_format_id: None,
             container: "mp4".into(),
             height: Some(720),
+            preparing: false,
         };
         let info_json = serde_json::to_string(&entry_info).unwrap();
         assert_eq!(
@@ -9297,6 +9455,7 @@ mod tests {
                 audio_format_id: Some("140".into()),
                 container: "mp4".into(),
                 height: Some(1080),
+                preparing: false,
             })
         );
 
@@ -11070,6 +11229,7 @@ mod tests {
                         audio_format_id: None,
                         container: "mp4".into(),
                         height: Some(360),
+                        preparing: false,
                     }),
                     segments: Vec::new(),
                     etag: None,

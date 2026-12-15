@@ -5231,3 +5231,219 @@ html[data-color-scheme="light"] {
   justify-content: space-between;
   gap: 12px;
 }
+
+
+/* ==========================================================================
+   Part 46: First-Run Automatic Media Component Setup Modal & Settings Action
+   ========================================================================== */
+.settings-tools-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tool-setup-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1400;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(4, 9, 17, 0.78);
+  backdrop-filter: blur(5px);
+}
+
+.tool-setup-modal {
+  width: min(580px, 100%);
+  padding: 20px 22px;
+  border: 1px solid rgba(69, 214, 232, 0.28);
+  border-radius: 10px;
+  background: var(--theme-surface-elevated, #0d1624);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.6);
+  color: var(--theme-text, #e2ecf9);
+  display: grid;
+  gap: 14px;
+}
+
+.tool-setup-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tool-setup-header h2 {
+  margin: 4px 0 0;
+  font-size: 16px;
+  line-height: 1.35;
+  color: var(--theme-text, #eef5ff);
+}
+
+.tool-setup-total-badge {
+  padding: 4px 10px;
+  border: 1px solid rgba(69, 214, 232, 0.3);
+  border-radius: 999px;
+  background: rgba(69, 214, 232, 0.1);
+  color: var(--cyan, #45d6e8);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.tool-setup-copy {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--theme-text-secondary, #a7b6ca);
+}
+
+.tool-setup-overall {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--theme-border, rgba(144, 166, 199, 0.16));
+  border-radius: 7px;
+  background: var(--theme-surface-inset, rgba(7, 12, 20, 0.55));
+}
+
+.tool-setup-overall-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--theme-text-secondary, #b5c3d6);
+}
+
+.tool-setup-overall-meta strong {
+  color: var(--cyan, #45d6e8);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.tool-setup-track {
+  position: relative;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(125, 148, 181, 0.16);
+}
+
+.tool-setup-track.is-compact {
+  height: 6px;
+}
+
+.tool-setup-track > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #35c5dd, #45d6b1);
+  transition: width 160ms ease;
+}
+
+.tool-setup-list {
+  display: grid;
+  gap: 9px;
+}
+
+.tool-setup-row {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--theme-border, rgba(144, 166, 199, 0.15));
+  border-radius: 7px;
+  background: var(--theme-surface-inset, rgba(7, 12, 20, 0.45));
+}
+
+.tool-setup-row.is-verified {
+  border-color: rgba(69, 214, 177, 0.28);
+}
+
+.tool-setup-row.is-failed {
+  border-color: rgba(236, 126, 111, 0.34);
+}
+
+.tool-setup-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.tool-setup-phase {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--theme-text-muted, #8e9fb6);
+}
+
+.tool-setup-phase.phase-verified {
+  color: var(--theme-success, #45d6b1);
+}
+
+.tool-setup-phase.phase-downloading,
+.tool-setup-phase.phase-extracting,
+.tool-setup-phase.phase-verifying {
+  color: var(--cyan, #45d6e8);
+}
+
+.tool-setup-phase.phase-failed {
+  color: #e48377;
+}
+
+.tool-setup-row-bytes {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--theme-text-muted, #8495ad);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.tool-setup-error,
+.tool-setup-success {
+  margin: 0;
+  font-size: 11.5px;
+}
+
+.tool-setup-success {
+  border-color: rgba(69, 214, 177, 0.32);
+  background: rgba(69, 214, 177, 0.08);
+  color: #8ee3ca;
+}
+
+.tool-setup-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--theme-border, rgba(144, 166, 199, 0.12));
+}
+
+.tool-setup-license-note {
+  font-size: 10.5px;
+  color: var(--theme-text-muted, #8192aa);
+}
+
+.tool-setup-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+html[data-color-scheme="light"] .tool-setup-backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+html[data-color-scheme="light"] .tool-setup-modal {
+  background: #ffffff;
+  border-color: rgba(11, 139, 160, 0.3);
+  box-shadow: 0 20px 48px rgba(15, 23, 42, 0.2);
+}

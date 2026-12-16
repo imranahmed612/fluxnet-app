@@ -1,10 +1,10 @@
 {
     "platforms": {
         "windows-x86_64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOTJ6TEFPa3cwK0YyRUgySk1mOXFYazZVL0pWaGdZQ2R5VmdEUlZhRjFySVMwb0xHZlU3NjRvUHJmNW0vM2toaG55QjJuaGZqeCsyNUw4eWd0SHc2V1FBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzUyNzgxCWZpbGU6Rmx1eE5ldF8wLjEuNl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjYKdUtyOFd2VXNra1gzdE85VWdTTmMzUUlmdVZ1SlNGL3JEL0wwMGlCK05aMFpGRy93dHovTWEvWWh6d0VsS1RuSWlJZUZvRjVNZkhMNU5OMHRvcmZEQ3c9PQo=",
-            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.1.6/FluxNet_0.1.6_x64-setup.exe"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOTZtd1JtUU5tTWM3Z0dRM3ZZWGJTaWZPZVllYVMySHN3cHpRYkU5ekhwclFELzZvVE9iVUFHS0wxcVVUOWw0bVdGYmdoKzZsYjlJSnJXNEF0Y0JqN0FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzkzMDI2CWZpbGU6Rmx1eE5ldF8wLjEuN194NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjcKaWppdXdDaXpxTkZINlhGMmRlaW5LbzdKWFNjWDdxTlZJZ0pFemR0WmhncEx2emZ6NHh2ei9UM05NR0IySWxQeS9vRDE1Y2VXdmhjOUN5QlF3bURaRGc9PQo=",
+            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.1.7/FluxNet_0.1.7_x64-setup.exe"
         }
     },
-    "version": "0.1.6",
-    "notes": "FluxNet v0.1.6 — status-only extension popup & clean toolbar icon; honest tool/download errors with widened fallback; silent automatic first-run tool setup (pinned SHA-256 verified); overlay click-occlusion fix; fast single-pass downloads (~1s start via cached discovery info, parallel split streams with monotonic progress, honest Preparing status)."
+    "version": "0.1.7",
+    "notes": "FluxNet v0.1.7 — fix: large and multi-language videos no longer fail discovery (raised metadata/stdout limit to 32 MiB and info-JSON cache to 16 MiB/entry with graceful no-cache fallback; excess format lists capped instead of failing)."
 }

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::download_manager::DownloadTaskControl;
 
-const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FORMATS: usize = 2048;
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_TEXT_CHARS: usize = 128;
@@ -664,7 +664,18 @@ impl Drop for ScopedCookiesFile {
 
 /// Maximum raw `yt-dlp --dump-single-json` payload kept in memory for `--load-info-json`
 /// download reuse (skips redundant YouTube extraction on Start Download).
-pub(crate) const MAX_CACHED_INFO_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Sized at 16 MiB based on real multi-dub/4K YouTube videos (e.g. Bz5BR-ysC9s = 11.12 MiB).
+/// Payloads above this bound (up to MAX_METADATA_BYTES) still succeed discovery and simply
+/// skip caching so download falls back cleanly to the live-URL chain.
+pub(crate) const MAX_CACHED_INFO_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn select_cacheable_info_json(raw_json: Vec<u8>, max_bytes: usize) -> Option<Vec<u8>> {
+    if raw_json.is_empty() || raw_json.len() > max_bytes {
+        None
+    } else {
+        Some(raw_json)
+    }
+}
 
 /// RAII guard for a per-job cached info-json file written inside the job's private
 /// runtime temp directory so `yt-dlp --load-info-json` skips re-extraction.
@@ -802,11 +813,8 @@ pub(crate) fn discover_in_workspace_with_cookies_and_raw_json(
             Err(error) => return Err(error.to_string()),
         };
         let filtered = retain_downloadable_formats(discovery).map_err(|error| error.to_string())?;
-        if !raw_json.is_empty() && raw_json.len() <= MAX_CACHED_INFO_JSON_BYTES {
-            *winning_raw_json.borrow_mut() = Some(raw_json);
-        } else {
-            *winning_raw_json.borrow_mut() = None;
-        }
+        *winning_raw_json.borrow_mut() =
+            select_cacheable_info_json(raw_json, MAX_CACHED_INFO_JSON_BYTES);
         Ok(filtered)
     })?;
     Ok((discovery, winning_raw_json.into_inner()))
@@ -4067,16 +4075,17 @@ pub(crate) fn parse_discovery_json(bytes: &[u8]) -> Result<VideoDiscovery, Disco
         .get("formats")
         .and_then(|v| v.as_array())
         .ok_or(DiscoveryError::NoFormats)?;
-    if raw_formats.is_empty() || raw_formats.len() > MAX_FORMATS {
+    if raw_formats.is_empty() {
         return Err(DiscoveryError::NoFormats);
     }
-    let audio_exists = raw_formats.iter().any(|format| {
+    let bounded_formats = &raw_formats[..raw_formats.len().min(MAX_FORMATS)];
+    let audio_exists = bounded_formats.iter().any(|format| {
         codec(format.get("vcodec")) == Some("none")
             && codec(format.get("acodec")).is_some_and(|v| v != "none")
     });
-    let mut formats = Vec::with_capacity(raw_formats.len());
-    let mut ids = HashSet::with_capacity(raw_formats.len());
-    for format in raw_formats {
+    let mut formats = Vec::with_capacity(bounded_formats.len());
+    let mut ids = HashSet::with_capacity(bounded_formats.len());
+    for format in bounded_formats {
         let Some(id) = format
             .get("format_id")
             .and_then(|v| v.as_str())
@@ -6493,5 +6502,65 @@ mod tests {
         guard.cleanup().unwrap();
         assert!(!info_path.exists());
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn part50_oversize_info_json_succeeds_discovery_skips_cache_and_falls_back_to_live_url() {
+        // 1. Construct a valid ~17 MiB discovery JSON (> MAX_CACHED_INFO_JSON_BYTES = 16 MiB,
+        //    <= MAX_METADATA_BYTES = 32 MiB) simulating a huge multi-dub/caption YouTube video.
+        let pad_len = MAX_CACHED_INFO_JSON_BYTES + 256 * 1024;
+        let pad = "a".repeat(pad_len);
+        let huge_json = format!(
+            r#"{{"title":"Large Multi-Dub Video","duration":600,"extractor":"youtube","formats":[{{"format_id":"136","ext":"mp4","width":1280,"height":720,"vcodec":"avc1","acodec":"none","filesize":25000000}},{{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","filesize":4200000}}],"automatic_captions_pad":"{pad}"}}"#
+        );
+        let huge_bytes = huge_json.into_bytes();
+        assert!(huge_bytes.len() > MAX_CACHED_INFO_JSON_BYTES);
+        assert!(huge_bytes.len() <= MAX_METADATA_BYTES);
+
+        // Discovery MUST succeed with full catalog + file sizes (no OutputTooLarge error).
+        let catalog = parse_discovery_json(&huge_bytes).expect("oversize cache JSON must still parse");
+        assert_eq!(catalog.title, "Large Multi-Dub Video");
+        assert_eq!(catalog.formats.len(), 2);
+        assert_eq!(catalog.formats[0].file_size, Some(25_000_000));
+        assert_eq!(catalog.formats[1].file_size, Some(4_200_000));
+
+        // Cache selection skips storing oversize raw JSON so download falls back to live URL.
+        assert!(select_cacheable_info_json(huge_bytes, MAX_CACHED_INFO_JSON_BYTES).is_none());
+
+        // Normal JSON (including ~11.12 MiB Bz5BR-ysC9s size) IS cached for fast-path reuse.
+        let normal_bytes = vec![b' '; 11 * 1024 * 1024 + 200 * 1024];
+        assert!(select_cacheable_info_json(normal_bytes, MAX_CACHED_INFO_JSON_BYTES).is_some());
+
+        // When no cache is stored (None), download args fall back to the live-URL chain.
+        let live_args = yt_dlp_download_args_with_cookies_and_info(
+            "https://www.youtube.com/watch?v=Bz5BR-ysC9s",
+            "136",
+            MAX_VIDEO_DOWNLOAD_BYTES,
+            None,
+            None,
+        );
+        let arg_strs: Vec<String> = live_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!arg_strs.iter().any(|a| a == "--load-info-json"));
+        assert!(arg_strs.iter().any(|a| a == "https://www.youtube.com/watch?v=Bz5BR-ysC9s"));
+    }
+
+    #[test]
+    fn part50_excess_format_list_degrades_gracefully_without_hard_failing() {
+        let mut formats = Vec::with_capacity(MAX_FORMATS + 50);
+        for i in 0..(MAX_FORMATS + 50) {
+            formats.push(format!(
+                r#"{{"format_id":"f{i}","ext":"mp4","width":1280,"height":720,"vcodec":"avc1","acodec":"mp4a","filesize":1000000}}"#
+            ));
+        }
+        let json = format!(
+            r#"{{"title":"Many Formats","duration":120,"extractor":"youtube","formats":[{}]}}"#,
+            formats.join(",")
+        );
+        let catalog = parse_discovery_json(json.as_bytes())
+            .expect("excess format list should cap gracefully rather than hard-fail");
+        assert_eq!(catalog.formats.len(), MAX_FORMATS);
     }
 }

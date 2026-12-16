@@ -95,7 +95,7 @@ fn run_with_hooks(
     handler: Option<OutputHandler>,
     monitored_output: Option<MonitoredOutput>,
 ) -> io::Result<ProcessOutcome> {
-    if spec.stdout_limit > 4 * 1024 * 1024
+    if spec.stdout_limit > 32 * 1024 * 1024
         || spec.stderr_limit > 4 * 1024 * 1024
         || spec.timeout.is_zero()
         || spec.idle_timeout.is_some_and(|idle| idle.is_zero())

@@ -821,6 +821,7 @@ impl BandwidthLimiter {
 
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(300);
 const DISCOVERY_CACHE_MAX_ENTRIES: usize = 32;
+const DISCOVERY_CACHE_MAX_RAW_JSON_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 struct InFlightDiscovery {
@@ -1308,6 +1309,28 @@ impl DownloadManager {
                         cache_key.clone(),
                         (Instant::now(), discovered.clone(), raw_json.map(Arc::new)),
                     );
+                    // Enforce aggregate in-memory raw-JSON budget by evicting only the oldest
+                    // raw JSON blobs while keeping lightweight VideoDiscovery catalogs intact.
+                    loop {
+                        let total_raw_bytes: usize = cache
+                            .values()
+                            .filter_map(|(_, _, raw)| raw.as_ref().map(|b| b.len()))
+                            .sum();
+                        if total_raw_bytes <= DISCOVERY_CACHE_MAX_RAW_JSON_TOTAL_BYTES {
+                            break;
+                        }
+                        let Some(oldest_raw_key) = cache
+                            .iter()
+                            .filter(|(k, (_, _, raw))| raw.is_some() && *k != &cache_key)
+                            .min_by_key(|(_, (ts, _, _))| *ts)
+                            .map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        if let Some(entry) = cache.get_mut(&oldest_raw_key) {
+                            entry.2 = None;
+                        }
+                    }
                 }
                 Ok(discovered)
             }

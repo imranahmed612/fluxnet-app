@@ -12,6 +12,7 @@ html[data-color-scheme="dark"] {
   --os-surface-solid: #1b1e14;
   --os-surface-raised: rgba(255, 255, 255, 0.065);
   --os-surface-inset: rgba(0, 0, 0, 0.25);
+  --os-placeholder: #a4ac94;
   --os-border: rgba(255, 255, 255, 0.07);
   --os-border-hover: rgba(255, 255, 255, 0.16);
   --os-text: #f2f4ea;
@@ -39,7 +40,8 @@ html[data-color-scheme="light"] {
   --os-surface: rgba(24, 27, 18, 0.04);
   --os-surface-solid: #fcfbf7;
   --os-surface-raised: rgba(24, 27, 18, 0.068);
-  --os-surface-inset: rgba(24, 27, 18, 0.05);
+  --os-surface-inset: #ffffff;
+  --os-placeholder: #5a614c;
   --os-border: rgba(24, 27, 18, 0.1);
   --os-border-hover: rgba(24, 27, 18, 0.2);
   --os-text: #1b1e12;
@@ -299,9 +301,47 @@ button:disabled {
 }
 
 .main-content {
+  width: calc(100% - 204px);
+  max-width: none;
+  min-width: 0;
   margin-left: 204px;
-  padding: 22px 28px 36px;
-  max-width: 1120px;
+  padding: clamp(18px, 2.2vw, 30px) clamp(16px, 3vw, 40px) 36px;
+  box-sizing: border-box;
+}
+
+.bdix-page,
+.quality-page,
+.speed-test-page,
+.downloads-home,
+.settings-page,
+.network-hub {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}
+
+.speed-test-copy {
+  max-width: 72ch;
+}
+
+@media (min-width: 1480px) {
+  .settings-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .settings-folder-field {
+    grid-column: span 2;
+  }
+}
+
+@media (max-width: 960px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-folder-field {
+    grid-column: auto;
+  }
 }
 
 .brand {
@@ -467,18 +507,39 @@ html[data-color-scheme="light"] .website-discovery-result {
   color: var(--os-muted);
 }
 
-input[type="text"],
-input[type="url"],
-input[type="number"],
-input[type="search"],
-select,
-textarea {
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+textarea,
+.fn-input,
+.bdix-target-input,
+.bdix-add-form input,
+.bdix-server-entry input,
+.bdix-server-entry textarea,
+.quality-controls input,
+.diagnostic-controls input,
+.speed-endpoint-input,
+.download-form input,
+.settings-field input,
+.settings-folder-row input {
   background: var(--os-surface-inset);
   border: 1px solid var(--os-border);
   border-radius: 7px;
   color: var(--os-text);
   font-family: inherit;
   transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"])::placeholder,
+textarea::placeholder {
+  color: var(--os-placeholder);
+  opacity: 1;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus,
+textarea:focus {
+  border-color: var(--os-accent-border);
+  outline: 2px solid var(--os-accent);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 
 input:hover:not(:disabled),
@@ -1108,9 +1169,277 @@ select option {
 }
 
 /* --------------------------------------------------------------------------
+   Part 52b: Custom Olive & Sand Dropdown (replaces native <select>)
+   -------------------------------------------------------------------------- */
+:root,
+html[data-color-scheme="dark"] {
+  --os-dd-bg: #14160f;
+  --os-dd-shadow: 0 14px 34px rgba(0, 0, 0, 0.56);
+}
+
+html[data-color-scheme="light"] {
+  --os-dd-bg: #fcfbf7;
+  --os-dd-shadow: 0 14px 30px rgba(24, 27, 18, 0.16);
+}
+
+.fn-select-root {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.fn-select-trigger {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--os-border);
+  border-radius: 8px;
+  background: var(--os-surface-inset);
+  color: var(--os-text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.fn-select-trigger:hover:not(:disabled) {
+  border-color: var(--os-border-hover);
+  background: var(--os-surface-inset);
+  transform: none;
+  box-shadow: none;
+}
+
+.fn-select-trigger:active:not(:disabled) {
+  transform: none;
+}
+
+.fn-select-root.is-open .fn-select-trigger,
+.fn-select-trigger:focus-visible {
+  border-color: var(--os-accent-border);
+  outline: 2px solid var(--os-accent);
+  outline-offset: 1px;
+}
+
+.fn-select-trigger:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.fn-dialog-form .fn-select-trigger {
+  min-height: 32px;
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+
+.fn-select-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.fn-select-value-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fn-select-value-meta {
+  flex: 0 0 auto;
+  color: var(--os-muted);
+  font-size: 11.5px;
+}
+
+.fn-select-chevron {
+  flex: 0 0 auto;
+  color: var(--os-muted);
+  transition: transform 140ms ease, color 140ms ease;
+}
+
+.fn-select-root.is-open .fn-select-chevron {
+  transform: rotate(180deg);
+  color: var(--os-accent);
+}
+
+@keyframes fn-dd-in-bottom {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fn-dd-in-top {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.fn-select-menu {
+  position: fixed;
+  z-index: 2147483000;
+  padding: 6px;
+  border: 1px solid var(--os-border-hover);
+  border-radius: 12px;
+  background: var(--os-dd-bg);
+  color: var(--os-text);
+  box-shadow: var(--os-dd-shadow);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.fn-select-menu.is-bottom {
+  animation: fn-dd-in-bottom 140ms ease both;
+}
+
+.fn-select-menu.is-top {
+  animation: fn-dd-in-top 140ms ease both;
+}
+
+.fn-select-menu::-webkit-scrollbar {
+  width: 7px;
+}
+
+.fn-select-menu::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.fn-select-menu::-webkit-scrollbar-thumb {
+  background: var(--os-border-hover);
+  border-radius: 999px;
+}
+
+.fn-select-menu::-webkit-scrollbar-thumb:hover {
+  background: var(--os-muted);
+}
+
+.fn-select-group + .fn-select-group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--os-border);
+}
+
+.fn-select-group-label {
+  padding: 5px 10px 4px;
+  color: var(--os-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+.fn-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  color: var(--os-text-secondary);
+  font-size: 12.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.fn-select-option.is-active:not(.is-disabled),
+.fn-select-option:hover:not(.is-disabled) {
+  background: var(--os-surface-raised);
+  color: var(--os-text);
+}
+
+.fn-select-option.is-selected {
+  background: var(--os-accent-soft);
+  color: var(--os-text);
+  font-weight: 600;
+}
+
+.fn-select-option.is-selected.is-active,
+.fn-select-option.is-selected:hover {
+  background: var(--os-accent-soft);
+}
+
+.fn-select-option.is-disabled {
+  opacity: 0.44;
+  color: var(--os-muted);
+  cursor: not-allowed;
+}
+
+.fn-select-option-main {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.fn-select-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fn-select-option-hint {
+  color: var(--os-muted);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fn-select-option-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+}
+
+.fn-select-option-meta {
+  color: var(--os-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.fn-select-check {
+  color: var(--os-accent);
+  flex: 0 0 auto;
+}
+
+/* --------------------------------------------------------------------------
    Reduced Motion (disable lift/scale, preserve calm color fades)
    -------------------------------------------------------------------------- */
 @media (prefers-reduced-motion: reduce) {
+  .fn-select-menu.is-bottom,
+  .fn-select-menu.is-top {
+    animation: none !important;
+  }
+
+  .fn-select-chevron {
+    transition: none !important;
+  }
+
   button,
   .fn-btn,
   .fn-btn-primary,

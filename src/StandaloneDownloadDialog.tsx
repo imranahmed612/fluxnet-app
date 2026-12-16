@@ -5,6 +5,8 @@ import { createBrowserHandoffRunner } from "./browserHandoff.mjs";
 import {
   buildWebsiteFormatSelection,
   formatWebsiteDiscoveryError,
+  replaceMediaPathExtension,
+  resolveDefaultWebsiteSelection,
   resolveWebsiteContainerExtension,
   resolveWebsiteEstimatedFileSize,
   validateWebsiteDestinationPath,
@@ -130,10 +132,14 @@ export function StandaloneDownloadDialog() {
   ) => {
     let created: DialogDownloadEntry;
     if (req.kind === "website" && req.websiteCatalog) {
+      const resolvedSelection = resolveDefaultWebsiteSelection(
+        req.websiteCatalog,
+        req.websiteFormatSelection,
+      );
       const expectedExtension = resolveWebsiteContainerExtension(
         req.websiteCatalog,
-        req.websiteFormatSelection ?? "bestAvailable",
-      );
+        resolvedSelection,
+      ) ?? "mp4";
       const validated = validateWebsiteDestinationPath(destination, expectedExtension);
       if (!validated.ok) {
         throw new Error(validated.error);
@@ -142,7 +148,7 @@ export function StandaloneDownloadDialog() {
         url: req.url,
         destination: validated.destination,
         catalog: req.websiteCatalog,
-        selection: buildWebsiteFormatSelection(req.websiteFormatSelection ?? "bestAvailable"),
+        selection: buildWebsiteFormatSelection(resolvedSelection),
         cookieToken: req.cookieToken ?? null,
       });
     } else {
@@ -209,19 +215,18 @@ export function StandaloneDownloadDialog() {
 
       const isWebsite = resource.mediaType === "website-video";
       const selectionKey = resource.desiredQuality || "bestAvailable";
-      const isMp3Selection = selectionKey.trim().toLowerCase() === "mp3"
-        || selectionKey.trim().toLowerCase() === "audiomp3";
       const immediateExt = isWebsite
-        ? (isMp3Selection ? "mp3" : "mp4")
+        ? (resolveWebsiteContainerExtension(null, selectionKey) ?? "mp4")
         : (resource.mediaType === "video-only" ? "mp4" : (resource.mediaType || "mp4"));
       const immediateFilename = sanitizeImmediateFilename(resource.pageTitle, resource.filename, immediateExt);
+      const isAudioExt = (ext: string) => ["mp3", "m4a", "opus", "flac", "wav"].includes(ext);
 
       // Part 31: Open directly as File Info on Frame 1 — NO "Preparing download" window/state!
       const initialRequest: PendingFileInfoRequest = {
         kind: isWebsite ? "website" : "direct",
         url: resource.url,
         filename: immediateFilename,
-        mimeType: immediateExt === "mp3" ? "audio/mpeg" : (resource.mimeType ?? `video/${immediateExt}`),
+        mimeType: isAudioExt(immediateExt) ? `audio/${immediateExt === "mp3" ? "mpeg" : immediateExt}` : (resource.mimeType ?? `video/${immediateExt}`),
         fileSizeBytes: resource.totalBytes ?? resource.observedBytes ?? null,
         hlsPlaylist: resource.hlsPlaylist ?? null,
         websiteCatalog: null,
@@ -260,21 +265,25 @@ export function StandaloneDownloadDialog() {
           activeDiscoveryUrlRef.current = null;
 
           if (discovered) {
-            const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? immediateExt;
-            const resolvedSize = resolveWebsiteEstimatedFileSize(discovered, selectionKey);
+            const resolvedSelection = resolveDefaultWebsiteSelection(discovered, selectionKey);
+            const ext = resolveWebsiteContainerExtension(discovered, resolvedSelection) ?? immediateExt;
+            const resolvedSize = resolveWebsiteEstimatedFileSize(discovered, resolvedSelection);
+            const updatedFilename = replaceMediaPathExtension(initialRequest.filename, ext);
             const updatedRequest: PendingFileInfoRequest = {
               ...initialRequest,
-              mimeType: ext === "mp3" ? "audio/mpeg" : `video/${ext}`,
+              filename: updatedFilename,
+              mimeType: isAudioExt(ext) ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
               fileSizeBytes: resolvedSize,
               websiteCatalog: discovered,
-              websiteFormatSelection: selectionKey,
+              websiteFormatSelection: resolvedSelection,
             };
 
             const queuedAction = pendingEarlyActionRef.current;
             pendingEarlyActionRef.current = null;
             if (queuedAction) {
               try {
-                await executeDownloadStart(updatedRequest, queuedAction.mode, queuedAction.destination, resource.fallbackUrl);
+                const syncedDest = replaceMediaPathExtension(queuedAction.destination, ext);
+                await executeDownloadStart(updatedRequest, queuedAction.mode, syncedDest, resource.fallbackUrl);
                 return;
               } catch (startErr) {
                 setPhase({
@@ -481,6 +490,25 @@ export function StandaloneDownloadDialog() {
           discovering={phase.discovering}
           discoveryError={phase.discoveryError}
           onRememberCategoryPath={handleRememberCategoryPath}
+          onChangeWebsiteFormat={(nextKey) => {
+            setPhase((current) => {
+              if (current.kind !== "file-info" || !current.request.websiteCatalog) return current;
+              const ext = resolveWebsiteContainerExtension(current.request.websiteCatalog, nextKey) ?? "mp4";
+              const nextSize = resolveWebsiteEstimatedFileSize(current.request.websiteCatalog, nextKey);
+              const nextFilename = replaceMediaPathExtension(current.request.filename, ext);
+              const isAudio = ["mp3", "m4a", "opus", "flac", "wav"].includes(ext);
+              return {
+                ...current,
+                request: {
+                  ...current.request,
+                  filename: nextFilename,
+                  mimeType: isAudio ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
+                  fileSizeBytes: nextSize,
+                  websiteFormatSelection: nextKey,
+                },
+              };
+            });
+          }}
           onStartDownload={(dest) => handleFileInfoSubmit("start", dest)}
           onDownloadLater={(dest) => handleFileInfoSubmit("later", dest)}
           onCancel={() => void closeWindow()}

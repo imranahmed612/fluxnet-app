@@ -1,14 +1,39 @@
-var STANDARD_QUALITY_TIERS = [1080, 720, 360, 240, 144];
+var STANDARD_QUALITY_TIERS = [1080, 720, 480, 360, 240, 144];
+
+var AUDIO_QUALITY_CHOICES = [
+  { value: "website-video:mp3", label: "Audio — MP3 · Plays everywhere", quality: "mp3", group: "audio", hint: "Plays everywhere" },
+  { value: "website-video:mp3-320", label: "Audio — MP3 320 kbps · Highest MP3 quality", quality: "mp3-320", group: "audio", hint: "Highest MP3 quality" },
+  { value: "website-video:audio-original", label: "Audio — Original · Exact source quality, small file", quality: "audio-original", group: "audio", hint: "Exact source quality, small file" },
+  { value: "website-video:flac", label: "Audio — FLAC · Lossless", quality: "flac", group: "audio", hint: "Lossless" },
+  { value: "website-video:wav", label: "Audio — WAV · For editing", quality: "wav", group: "audio", hint: "For editing" },
+];
 
 function buildQualityChoices(maxHeight) {
   const height = Number.isInteger(maxHeight) && maxHeight > 0 ? maxHeight : null;
-  const tiers = height
-    ? STANDARD_QUALITY_TIERS.filter((tier) => tier <= height)
-    : STANDARD_QUALITY_TIERS;
-  const choices = tiers.length
-    ? tiers.map((tier) => ({ value: `website-video:${tier}`, label: `Video — ${tier}p`, quality: String(tier) }))
-    : [{ value: `website-video:${height}`, label: `Video — ${height}p`, quality: String(height) }];
-  choices.push({ value: "website-video:mp3", label: "Audio — MP3", quality: "mp3" });
+  const tiers = [...STANDARD_QUALITY_TIERS];
+  if (height && height >= 144 && height < 1080 && !tiers.includes(height)) {
+    tiers.push(height);
+    tiers.sort((a, b) => b - a);
+  }
+  const choices = tiers.map((tier) => {
+    const disabled = Boolean(height && tier > height);
+    const isSourceRung = Boolean(height && tier === height && !STANDARD_QUALITY_TIERS.includes(tier));
+    return {
+      value: `website-video:${tier}`,
+      label: disabled
+        ? `Video — ${tier}p (Source is ${height}p)`
+        : isSourceRung
+          ? `Video — ${tier}p (Source)`
+          : `Video — ${tier}p`,
+      quality: String(tier),
+      group: "video",
+      disabled,
+      isSourceRung,
+    };
+  });
+  for (const audio of AUDIO_QUALITY_CHOICES) {
+    choices.push({ ...audio, disabled: false });
+  }
   return choices;
 }
 

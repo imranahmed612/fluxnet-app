@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { CustomSelect } from "./CustomSelect";
 import {
   Activity,
   ArrowRight,
@@ -34,9 +35,13 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { createBrowserHandoffRunner } from "./browserHandoff.mjs";
 import {
+  AUDIO_SOURCE_HONEST_NOTE,
   buildWebsiteFormatSelection,
+  buildWebsiteQualityLadder,
   canRetryDownloadDirectly,
   formatDiscoveredFormatDetails,
+  replaceMediaPathExtension,
+  resolveDefaultWebsiteSelection,
   resolveWebsiteContainerExtension,
   resolveWebsiteEstimatedFileSize,
   formatWebsiteDiscoveryError,
@@ -1209,12 +1214,20 @@ function SettingsPage({
             <span><strong>Start minimized</strong><small>Applies on the next launch; FluxNet remains available from the tray.</small></span>
             <input type="checkbox" checked={settings.startMinimized} onChange={(event) => onSettingsChange({ ...settings, startMinimized: event.currentTarget.checked })} />
           </label>
-          <label className="settings-field">
+          <div className="settings-field">
             <span>Theme</span>
-            <select value={settings.theme} onChange={(event) => onSettingsChange({ ...settings, theme: event.currentTarget.value as AppSettings["theme"] })}>
-              <option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option>
-            </select>
-          </label>
+            <CustomSelect
+              value={settings.theme}
+              ariaLabel="Theme"
+              testId="settings-theme-select"
+              options={[
+                { value: "dark", label: "Dark" },
+                { value: "light", label: "Light" },
+                { value: "system", label: "System" },
+              ]}
+              onChange={(val) => onSettingsChange({ ...settings, theme: val as AppSettings["theme"] })}
+            />
+          </div>
         </div>
       </section>
 
@@ -1323,18 +1336,27 @@ function SettingsPage({
                 {settings.defaultDownloadDirectory && <button className="secondary-button" type="button" onClick={() => onSettingsChange({ ...settings, defaultDownloadDirectory: null })}>Clear</button>}
               </div>
             </div>
-            <label className="settings-field">
+            <div className="settings-field">
               <span>Maximum simultaneous downloads</span>
-              <select value={downloadSettings.maxConcurrent} onChange={(event) => updateDownloadSettings({ maxConcurrent: Number(event.currentTarget.value) })}>
-                {[1, 2, 3, 4].map((count) => <option key={count} value={count}>{count}</option>)}
-              </select>
-            </label>
-            <label className="settings-field">
+              <CustomSelect
+                value={String(downloadSettings.maxConcurrent)}
+                ariaLabel="Maximum simultaneous downloads"
+                options={[1, 2, 3, 4].map((count) => ({ value: String(count), label: String(count) }))}
+                onChange={(val) => updateDownloadSettings({ maxConcurrent: Number(val) })}
+              />
+            </div>
+            <div className="settings-field">
               <span>Download speed limit</span>
-              <select value={downloadSettings.bandwidthLimitMbps} onChange={(event) => updateDownloadSettings({ bandwidthLimitMbps: Number(event.currentTarget.value) })}>
-                {[0, 0.25, 0.5, 1, 2, 5, 10].map((limit) => <option key={limit} value={limit}>{limit === 0 ? "Unlimited" : `${limit} Mbps`}</option>)}
-              </select>
-            </label>
+              <CustomSelect
+                value={String(downloadSettings.bandwidthLimitMbps)}
+                ariaLabel="Download speed limit"
+                options={[0, 0.25, 0.5, 1, 2, 5, 10].map((limit) => ({
+                  value: String(limit),
+                  label: limit === 0 ? "Unlimited" : `${limit} Mbps`,
+                }))}
+                onChange={(val) => updateDownloadSettings({ bandwidthLimitMbps: Number(val) })}
+              />
+            </div>
             <label className="settings-choice">
               <span><strong>Download completed notifications</strong><small>Show a Windows notification after a download completes.</small></span>
               <input type="checkbox" checked={downloadSettings.notifyOnComplete} onChange={(event) => updateDownloadSettings({ notifyOnComplete: event.currentTarget.checked })} />
@@ -1495,12 +1517,15 @@ function SettingsPage({
       <section className="panel settings-section">
         <div className="panel-heading"><div><div className="eyebrow">WINDOWS ICMP</div><h2>Network monitoring</h2></div></div>
         <div className="settings-grid">
-          <label className="settings-field">
+          <div className="settings-field">
             <span>Monitoring interval</span>
-            <select value={settings.networkIntervalSeconds} onChange={(event) => onSettingsChange({ ...settings, networkIntervalSeconds: Number(event.currentTarget.value) })}>
-              {[1, 2, 5].map((value) => <option key={value} value={value}>{value} sec</option>)}
-            </select>
-          </label>
+            <CustomSelect
+              value={String(settings.networkIntervalSeconds)}
+              ariaLabel="Monitoring interval"
+              options={[1, 2, 5].map((value) => ({ value: String(value), label: `${value} sec` }))}
+              onChange={(val) => onSettingsChange({ ...settings, networkIntervalSeconds: Number(val) })}
+            />
+          </div>
           <label className="settings-field">
             <span>Ping timeout (milliseconds)</span>
             <input type="number" min={500} max={5000} step={500} value={settings.pingTimeoutMs} onChange={(event) => onSettingsChange({ ...settings, pingTimeoutMs: Number(event.currentTarget.value) })} />
@@ -1509,18 +1534,24 @@ function SettingsPage({
             <span><strong>Network alert notifications</strong><small>Alert after consecutive failed probes; packet loss remains part of quality statistics.</small></span>
             <input type="checkbox" checked={settings.networkAlertsEnabled} onChange={(event) => onSettingsChange({ ...settings, networkAlertsEnabled: event.currentTarget.checked })} />
           </label>
-          <label className="settings-field">
+          <div className="settings-field">
             <span>Failed probes before alert</span>
-            <select value={settings.networkAlertFailureThreshold} onChange={(event) => onSettingsChange({ ...settings, networkAlertFailureThreshold: Number(event.currentTarget.value) })}>
-              {[2, 3, 5, 10].map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
-          <label className="settings-field">
+            <CustomSelect
+              value={String(settings.networkAlertFailureThreshold)}
+              ariaLabel="Failed probes before alert"
+              options={[2, 3, 5, 10].map((value) => ({ value: String(value), label: String(value) }))}
+              onChange={(val) => onSettingsChange({ ...settings, networkAlertFailureThreshold: Number(val) })}
+            />
+          </div>
+          <div className="settings-field">
             <span>Network alert cooldown</span>
-            <select value={settings.networkAlertCooldownSeconds} onChange={(event) => onSettingsChange({ ...settings, networkAlertCooldownSeconds: Number(event.currentTarget.value) })}>
-              {[60, 300, 900].map((value) => <option key={value} value={value}>{value / 60} min</option>)}
-            </select>
-          </label>
+            <CustomSelect
+              value={String(settings.networkAlertCooldownSeconds)}
+              ariaLabel="Network alert cooldown"
+              options={[60, 300, 900].map((value) => ({ value: String(value), label: `${value / 60} min` }))}
+              onChange={(val) => onSettingsChange({ ...settings, networkAlertCooldownSeconds: Number(val) })}
+            />
+          </div>
         </div>
         <p className="settings-note">Monitoring interval and ping timeout are applied to Network Monitoring probes. Packet loss is always measured from probe outcomes and cannot be disabled separately.</p>
       </section>
@@ -2149,18 +2180,20 @@ function NetworkQualityPage({
           </label>
           <label>
             Probe interval
-            <select
-              value={intervalSeconds}
-              onChange={(event) => {
-                const nextInterval = Number(event.currentTarget.value);
+            <CustomSelect
+              value={String(intervalSeconds)}
+              ariaLabel="Probe interval"
+              options={[
+                { value: "1", label: "1 second" },
+                { value: "2", label: "2 seconds" },
+                { value: "5", label: "5 seconds" },
+              ]}
+              onChange={(val) => {
+                const nextInterval = Number(val);
                 setIntervalSeconds(nextInterval);
                 void persistMonitorOptions(target, nextInterval);
               }}
-            >
-              <option value={1}>1 second</option>
-              <option value={2}>2 seconds</option>
-              <option value={5}>5 seconds</option>
-            </select>
+            />
           </label>
           <div className="quality-actions">
             {!isRunning ? (
@@ -2192,28 +2225,32 @@ function NetworkQualityPage({
           </label>
           <label>
             Consecutive failed probes
-            <select
-              value={alertSettings.failureThreshold}
+            <CustomSelect
+              value={String(alertSettings.failureThreshold)}
+              ariaLabel="Consecutive failed probes"
               disabled={!alertSettingsLoaded}
-              onChange={(event) => setAlertSettings((current) => ({ ...current, failureThreshold: Number(event.currentTarget.value) }))}
-            >
-              <option value={2}>2 probes</option>
-              <option value={3}>3 probes</option>
-              <option value={5}>5 probes</option>
-              <option value={10}>10 probes</option>
-            </select>
+              options={[
+                { value: "2", label: "2 probes" },
+                { value: "3", label: "3 probes" },
+                { value: "5", label: "5 probes" },
+                { value: "10", label: "10 probes" },
+              ]}
+              onChange={(val) => setAlertSettings((current) => ({ ...current, failureThreshold: Number(val) }))}
+            />
           </label>
           <label>
             Notification cooldown
-            <select
-              value={alertSettings.cooldownSeconds}
+            <CustomSelect
+              value={String(alertSettings.cooldownSeconds)}
+              ariaLabel="Notification cooldown"
               disabled={!alertSettingsLoaded}
-              onChange={(event) => setAlertSettings((current) => ({ ...current, cooldownSeconds: Number(event.currentTarget.value) }))}
-            >
-              <option value={60}>1 minute</option>
-              <option value={300}>5 minutes</option>
-              <option value={900}>15 minutes</option>
-            </select>
+              options={[
+                { value: "60", label: "1 minute" },
+                { value: "300", label: "5 minutes" },
+                { value: "900", label: "15 minutes" },
+              ]}
+              onChange={(val) => setAlertSettings((current) => ({ ...current, cooldownSeconds: Number(val) }))}
+            />
           </label>
           <p>Notifications are sent only after the selected consecutive failures, then limited by the cooldown. Windows notification settings can also suppress alerts.</p>
         </div>
@@ -2419,20 +2456,32 @@ function BdixAnalysisPage({
           <div className="bdix-options">
             <label>
               Probe count
-              <select value={probeCount} disabled={isRunning} onChange={(event) => onProbeCountChange(Number(event.currentTarget.value))}>
-                <option value={4}>4 probes</option>
-                <option value={6}>6 probes</option>
-                <option value={10}>10 probes</option>
-              </select>
+              <CustomSelect
+                value={String(probeCount)}
+                ariaLabel="Probe count"
+                disabled={isRunning}
+                options={[
+                  { value: "4", label: "4 probes" },
+                  { value: "6", label: "6 probes" },
+                  { value: "10", label: "10 probes" },
+                ]}
+                onChange={(val) => onProbeCountChange(Number(val))}
+              />
             </label>
             <label>
               Timeout per probe
-              <select value={timeoutMs} disabled={isRunning} onChange={(event) => onTimeoutChange(Number(event.currentTarget.value))}>
-                <option value={1000}>1 second</option>
-                <option value={1500}>1.5 seconds</option>
-                <option value={3000}>3 seconds</option>
-                <option value={5000}>5 seconds</option>
-              </select>
+              <CustomSelect
+                value={String(timeoutMs)}
+                ariaLabel="Timeout per probe"
+                disabled={isRunning}
+                options={[
+                  { value: "1000", label: "1 second" },
+                  { value: "1500", label: "1.5 seconds" },
+                  { value: "3000", label: "3 seconds" },
+                  { value: "5000", label: "5 seconds" },
+                ]}
+                onChange={(val) => onTimeoutChange(Number(val))}
+              />
             </label>
             <div className="bdix-actions">
               {!isRunning ? (
@@ -2654,21 +2703,22 @@ function SpeedTestPage({
           Choose Cloudflare's public speed-test service or configure a custom HTTPS server you trust.
         </p>
         <label className="speed-endpoint-label" htmlFor="speed-test-provider">Test server</label>
-        <select
+        <CustomSelect
           id="speed-test-provider"
           className="speed-endpoint-input"
           value={provider}
+          ariaLabel="Test server"
           disabled={isRunning}
-          onChange={(event) => {
-            const selectedProvider = event.currentTarget.value;
+          options={[
+            { value: "cloudflare", label: "Cloudflare public speed test" },
+            { value: "custom", label: "Custom server" },
+          ]}
+          onChange={(selectedProvider) => {
             if (selectedProvider === "cloudflare" || selectedProvider === "custom") {
               onProviderChange(selectedProvider);
             }
           }}
-        >
-          <option value="cloudflare">Cloudflare public speed test</option>
-          <option value="custom">Custom server</option>
-        </select>
+        />
         {provider === "cloudflare" ? (
           <div className="speed-contract">
             <strong>Cloudflare endpoints</strong>
@@ -3097,11 +3147,7 @@ function DownloadManagerPage({
       });
       setWebsiteDiscovery(discovered);
       setDiscoveredWebsiteUrl(validated.url);
-      setSelectedWebsiteFormat(
-        discovered.bestAvailable
-          ? "bestAvailable"
-          : (discovered.formats[0]?.formatId ?? "bestAvailable"),
-      );
+      setSelectedWebsiteFormat(resolveDefaultWebsiteSelection(discovered, null));
     } catch (discoverError) {
       setWebsiteError(
         discoverError instanceof Error ? discoverError.message : String(discoverError),
@@ -3140,26 +3186,25 @@ function DownloadManagerPage({
       } catch {
         pageDomain = null;
       }
+      const resolvedSelection = resolveDefaultWebsiteSelection(websiteDiscovery, selectedWebsiteFormat);
+      const resolvedExt = resolveWebsiteContainerExtension(websiteDiscovery, resolvedSelection) ?? "mp4";
       const suggestedFilename = await invoke<string>("get_download_filename", {
         url: discoveredWebsiteUrl,
         pageTitle: websiteDiscovery.title,
         pageDomain,
-        mediaType: expectedExtension,
+        mediaType: resolvedExt,
         directory: defaultDownloadDirectory,
       });
-      const ensuredFilename = suggestedFilename.toLowerCase().endsWith(`.${expectedExtension}`)
-        ? suggestedFilename
-        : `${suggestedFilename.replace(/\.(mp4|webm)$/i, "")}.${expectedExtension}`;
-      const matchedFormat = websiteDiscovery.formats.find((fmt) => fmt.formatId === selectedWebsiteFormat)
-        ?? websiteDiscovery.formats[0];
+      const ensuredFilename = replaceMediaPathExtension(suggestedFilename, resolvedExt);
+      const isAudio = ["mp3", "m4a", "opus", "flac", "wav"].includes(resolvedExt);
       onOpenFileInfoDialog({
         kind: "website",
         url: discoveredWebsiteUrl,
         filename: ensuredFilename,
-        mimeType: `video/${expectedExtension}`,
-        fileSizeBytes: matchedFormat?.fileSize ?? null,
+        mimeType: isAudio ? `audio/${resolvedExt === "mp3" ? "mpeg" : resolvedExt}` : `video/${resolvedExt}`,
+        fileSizeBytes: resolveWebsiteEstimatedFileSize(websiteDiscovery, resolvedSelection),
         websiteCatalog: websiteDiscovery,
-        websiteFormatSelection: selectedWebsiteFormat,
+        websiteFormatSelection: resolvedSelection,
         onQueued: (created) => {
           upsertEntry(created);
           setFeedback({
@@ -3380,32 +3425,72 @@ function DownloadManagerPage({
             </div>
 
             <div className="website-format-picker">
-              <label htmlFor="website-format-select">
-                Format selection
-                <select
-                  id="website-format-select"
-                  value={selectedWebsiteFormat}
-                  disabled={websiteQueueing}
-                  onChange={(event) => {
-                    setSelectedWebsiteFormat(event.currentTarget.value);
-                    setWebsiteError(null);
-                  }}
-                >
-                  {websiteDiscovery.bestAvailable && (
-                    <option value="bestAvailable">
-                      Best Available ({(bestAvailableExtension ?? "mp4").toUpperCase()})
-                    </option>
-                  )}
-                  {websiteDiscovery.formats.map((format) => {
-                    const details = formatDiscoveredFormatDetails(format, formatDownloadBytes);
-                    return (
-                      <option key={format.formatId} value={format.formatId}>
-                        {details.label}
-                      </option>
-                    );
-                  })}
-                </select>
-              </label>
+              <div className="settings-field" title={AUDIO_SOURCE_HONEST_NOTE}>
+                <span>Quality / Audio format</span>
+                {(() => {
+                  const ladder = buildWebsiteQualityLadder(websiteDiscovery);
+                  const groups = [
+                    ...(websiteDiscovery.bestAvailable
+                      ? [{
+                          label: "",
+                          options: [{
+                            value: "bestAvailable",
+                            label: `Best Available (${(bestAvailableExtension ?? "mp4").toUpperCase()})`,
+                          }],
+                        }]
+                      : []),
+                    {
+                      label: "Video",
+                      options: ladder.videoRungs.map((rung) => ({
+                        value: rung.key,
+                        label: `Video — ${rung.height}p`,
+                        hint: rung.disabled && ladder.sourceMaxHeight
+                          ? `(Source is ${ladder.sourceMaxHeight}p)`
+                          : rung.isSourceRung
+                            ? "(Source)"
+                            : undefined,
+                        meta: rung.estimatedBytes
+                          ? `${rung.downscaled ? "~" : ""}${formatDownloadBytes(rung.estimatedBytes)}`
+                          : undefined,
+                        disabled: rung.disabled,
+                      })),
+                    },
+                    {
+                      label: "Audio",
+                      options: ladder.audioChoices.map((audio) => ({
+                        value: audio.key,
+                        label: audio.label,
+                        hint: audio.hint,
+                        meta: audio.estimatedBytes ? `~${formatDownloadBytes(audio.estimatedBytes)}` : undefined,
+                      })),
+                    },
+                    {
+                      label: "Raw stream IDs",
+                      options: websiteDiscovery.formats.map((format) => {
+                        const details = formatDiscoveredFormatDetails(format, formatDownloadBytes);
+                        return {
+                          value: format.formatId,
+                          label: details.label,
+                        };
+                      }),
+                    },
+                  ];
+                  return (
+                    <CustomSelect
+                      id="website-format-select"
+                      value={selectedWebsiteFormat}
+                      ariaLabel="Quality or audio format"
+                      disabled={websiteQueueing}
+                      title={AUDIO_SOURCE_HONEST_NOTE}
+                      groups={groups}
+                      onChange={(val) => {
+                        setSelectedWebsiteFormat(val);
+                        setWebsiteError(null);
+                      }}
+                    />
+                  );
+                })()}
+              </div>
             </div>
 
             <div className="website-download-actions">
@@ -3432,10 +3517,12 @@ function DownloadManagerPage({
           <div className="download-settings">
             <label>
               Concurrent downloads
-              <select
-                value={settings.maxConcurrent}
-                onChange={(event) => {
-                  const maxConcurrent = Number(event.currentTarget.value);
+              <CustomSelect
+                value={String(settings.maxConcurrent)}
+                ariaLabel="Concurrent downloads"
+                options={[1, 2, 3, 4].map((value) => ({ value: String(value), label: String(value) }))}
+                onChange={(val) => {
+                  const maxConcurrent = Number(val);
                   void runAction(async () => {
                     await invoke("configure_download_limits", {
                       maxConcurrent,
@@ -3444,16 +3531,19 @@ function DownloadManagerPage({
                     setSettings((current) => ({ ...current, maxConcurrent }));
                   });
                 }}
-              >
-                {[1, 2, 3, 4].map((value) => <option key={value} value={value}>{value}</option>)}
-              </select>
+              />
             </label>
             <label>
               Bandwidth limit
-              <select
-                value={settings.bandwidthLimitMbps}
-                onChange={(event) => {
-                  const bandwidthLimitMbps = Number(event.currentTarget.value);
+              <CustomSelect
+                value={String(settings.bandwidthLimitMbps)}
+                ariaLabel="Bandwidth limit"
+                options={[0, 0.25, 0.5, 1, 2, 5, 10].map((value) => ({
+                  value: String(value),
+                  label: value === 0 ? "Unlimited" : `${value} Mbps`,
+                }))}
+                onChange={(val) => {
+                  const bandwidthLimitMbps = Number(val);
                   void runAction(async () => {
                     await invoke("configure_download_limits", {
                       maxConcurrent: settings.maxConcurrent,
@@ -3462,11 +3552,7 @@ function DownloadManagerPage({
                     setSettings((current) => ({ ...current, bandwidthLimitMbps }));
                   });
                 }}
-              >
-                {[0, 0.25, 0.5, 1, 2, 5, 10].map((value) => (
-                  <option key={value} value={value}>{value === 0 ? "Unlimited" : `${value} Mbps`}</option>
-                ))}
-              </select>
+              />
             </label>
             <label className="download-notification-toggle">
               <input
@@ -4023,7 +4109,7 @@ function App() {
             }
 
             if (discovered) {
-              const selectionKey = resource.desiredQuality || "bestAvailable";
+              const selectionKey = resolveDefaultWebsiteSelection(discovered, resource.desiredQuality);
               const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? "mp4";
               const suggestedFilename = await invoke<string>("get_download_filename", {
                 url: resource.url,
@@ -4035,11 +4121,12 @@ function App() {
               });
               await invoke<void>("prepare_browser_download_dialog");
               navigateTo("Downloads");
+              const isAudio = ["mp3", "m4a", "opus", "flac", "wav"].includes(ext);
               setPendingFileInfo({
                 kind: "website",
                 url: resource.url,
-                filename: suggestedFilename,
-                mimeType: ext === "mp3" ? "audio/mpeg" : `video/${ext}`,
+                filename: replaceMediaPathExtension(suggestedFilename, ext),
+                mimeType: isAudio ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
                 fileSizeBytes: resolveWebsiteEstimatedFileSize(discovered, selectionKey),
                 websiteCatalog: discovered,
                 websiteFormatSelection: selectionKey,
@@ -4325,10 +4412,14 @@ function App() {
     const req = pendingFileInfo;
     let created: DownloadEntry;
     if (req.kind === "website" && req.websiteCatalog) {
+      const resolvedSelection = resolveDefaultWebsiteSelection(
+        req.websiteCatalog,
+        req.websiteFormatSelection,
+      );
       const expectedExtension = resolveWebsiteContainerExtension(
         req.websiteCatalog,
-        req.websiteFormatSelection ?? "bestAvailable",
-      );
+        resolvedSelection,
+      ) ?? "mp4";
       const validated = validateWebsiteDestinationPath(destination, expectedExtension);
       if (!validated.ok) {
         throw new Error(validated.error);
@@ -4337,7 +4428,7 @@ function App() {
         url: req.url,
         destination: validated.destination,
         catalog: req.websiteCatalog,
-        selection: buildWebsiteFormatSelection(req.websiteFormatSelection ?? "bestAvailable"),
+        selection: buildWebsiteFormatSelection(resolvedSelection),
         cookieToken: req.cookieToken ?? null,
       });
     } else {
@@ -4594,6 +4685,22 @@ function App() {
           defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
           categoryDirectories={appSettings.categoryDownloadDirectories ?? {}}
           onRememberCategoryPath={handleRememberCategoryPath}
+          onChangeWebsiteFormat={(nextKey) => {
+            setPendingFileInfo((current) => {
+              if (!current || !current.websiteCatalog) return current;
+              const ext = resolveWebsiteContainerExtension(current.websiteCatalog, nextKey) ?? "mp4";
+              const nextSize = resolveWebsiteEstimatedFileSize(current.websiteCatalog, nextKey);
+              const nextFilename = replaceMediaPathExtension(current.filename, ext);
+              const isAudio = ["mp3", "m4a", "opus", "flac", "wav"].includes(ext);
+              return {
+                ...current,
+                filename: nextFilename,
+                mimeType: isAudio ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
+                fileSizeBytes: nextSize,
+                websiteFormatSelection: nextKey,
+              };
+            });
+          }}
           onStartDownload={(dest) => handleFileInfoSubmit("start", dest)}
           onDownloadLater={(dest) => handleFileInfoSubmit("later", dest)}
           onCancel={() => {

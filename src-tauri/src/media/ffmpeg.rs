@@ -1423,11 +1423,69 @@ pub(crate) fn downscale_local_video(
 /// Extracts and converts audio from a local media file to MP3 (`libmp3lame`)
 /// under Job Object containment with `-protocol_whitelist file`.
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioOutputFormat {
+    Mp3Standard,
+    Mp3High320,
+    Flac,
+    Wav,
+}
+
+#[cfg(windows)]
+impl AudioOutputFormat {
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Mp3Standard | Self::Mp3High320 => "mp3",
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+        }
+    }
+
+    fn codec_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Mp3Standard => &["-c:a", "libmp3lame", "-q:a", "2"],
+            Self::Mp3High320 => &["-c:a", "libmp3lame", "-b:a", "320k"],
+            Self::Flac => &["-c:a", "flac"],
+            Self::Wav => &["-c:a", "pcm_s16le"],
+        }
+    }
+
+    fn matches_probed_codec(self, codec: Option<&str>) -> bool {
+        match self {
+            Self::Mp3Standard | Self::Mp3High320 => codec == Some("mp3"),
+            Self::Flac => codec == Some("flac"),
+            Self::Wav => codec.is_some_and(|c| c.starts_with("pcm_")),
+        }
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn convert_local_audio_to_mp3(
     ffmpeg_candidate: &Path,
     ffprobe_candidate: &Path,
     input_path: &Path,
     output_path: &Path,
+    base_directory: &Path,
+    control: &DownloadTaskControl,
+) -> Result<(u64, MediaProbeSummary), EngineError> {
+    convert_local_audio(
+        ffmpeg_candidate,
+        ffprobe_candidate,
+        input_path,
+        output_path,
+        AudioOutputFormat::Mp3Standard,
+        base_directory,
+        control,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn convert_local_audio(
+    ffmpeg_candidate: &Path,
+    ffprobe_candidate: &Path,
+    input_path: &Path,
+    output_path: &Path,
+    format: AudioOutputFormat,
     base_directory: &Path,
     control: &DownloadTaskControl,
 ) -> Result<(u64, MediaProbeSummary), EngineError> {
@@ -1456,29 +1514,30 @@ pub(crate) fn convert_local_audio_to_mp3(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "fluxnet-".into());
 
+    let mut args = vec![
+        OsString::from("-nostdin"),
+        OsString::from("-hide_banner"),
+        OsString::from("-loglevel"),
+        OsString::from("error"),
+        OsString::from("-y"),
+        OsString::from("-threads"),
+        OsString::from(FFMPEG_MAX_THREADS),
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file"),
+        OsString::from("-i"),
+        primary_str,
+        OsString::from("-vn"),
+        OsString::from("-map"),
+        OsString::from("0:a:0"),
+    ];
+    for flag in format.codec_args() {
+        args.push(OsString::from(*flag));
+    }
+    args.push(output_str);
+
     let spec = ProcessSpec {
         executable: verified_ffmpeg.clone(),
-        args: vec![
-            OsString::from("-nostdin"),
-            OsString::from("-hide_banner"),
-            OsString::from("-loglevel"),
-            OsString::from("error"),
-            OsString::from("-y"),
-            OsString::from("-threads"),
-            OsString::from(FFMPEG_MAX_THREADS),
-            OsString::from("-protocol_whitelist"),
-            OsString::from("file"),
-            OsString::from("-i"),
-            primary_str,
-            OsString::from("-vn"),
-            OsString::from("-map"),
-            OsString::from("0:a:0"),
-            OsString::from("-c:a"),
-            OsString::from("libmp3lame"),
-            OsString::from("-q:a"),
-            OsString::from("2"),
-            output_str,
-        ],
+        args,
         working_directory: working_dir,
         environment: minimal_tool_environment(runtime.path()),
         timeout: FFMPEG_WALL_TIMEOUT,
@@ -1520,11 +1579,35 @@ pub(crate) fn convert_local_audio_to_mp3(
         return Err(EngineError::OutputTooLarge);
     }
     let probe = probe_local_media(&verified_ffprobe, output_path, base_directory, control)?;
-    if !probe.has_audio || probe.audio_codec.as_deref() != Some("mp3") {
+    if !probe.has_audio || !format.matches_probed_codec(probe.audio_codec.as_deref()) {
         return Err(EngineError::ValidationFailed);
     }
     validate_full_decode(&verified_ffmpeg, output_path, base_directory, control)?;
     Ok((bytes, probe))
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_local_audio_file(
+    ffmpeg_candidate: &Path,
+    ffprobe_candidate: &Path,
+    audio_path: &Path,
+    base_directory: &Path,
+    control: &DownloadTaskControl,
+) -> Result<MediaProbeSummary, EngineError> {
+    if control.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    let verified_ffmpeg =
+        verify_ffmpeg_executable(ffmpeg_candidate).map_err(|_| EngineError::ToolUnavailable)?;
+    let verified_ffprobe =
+        verify_ffprobe_executable(ffprobe_candidate).map_err(|_| EngineError::ToolUnavailable)?;
+    let validated_input = validate_local_media_input_path(audio_path)?;
+    let probe = probe_local_media(&verified_ffprobe, &validated_input, base_directory, control)?;
+    if !probe.has_audio {
+        return Err(EngineError::ValidationFailed);
+    }
+    validate_full_decode(&verified_ffmpeg, &validated_input, base_directory, control)?;
+    Ok(probe)
 }
 
 #[cfg(windows)]

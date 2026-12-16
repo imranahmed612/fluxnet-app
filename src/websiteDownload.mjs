@@ -50,6 +50,25 @@ export function isMuxedWebsiteFormat(format) {
   );
 }
 
+export const STANDARD_VIDEO_RUNGS = [1080, 720, 480, 360, 240, 144];
+
+function parseTargetHeightKey(normalized) {
+  if (!/^\d{3,4}$/.test(normalized)) return null;
+  const num = Number(normalized);
+  return Number.isInteger(num) && num >= 144 && num <= 2160 ? num : null;
+}
+
+export const AUDIO_QUALITY_OPTIONS = [
+  { key: "mp3", label: "MP3", hint: "Plays everywhere", extension: "mp3", losslessNote: false },
+  { key: "mp3-320", label: "MP3 320 kbps", hint: "Highest MP3 quality", extension: "mp3", losslessNote: true },
+  { key: "audio-original", label: "Original audio", hint: "Exact source quality, small file", extension: "m4a", losslessNote: false },
+  { key: "flac", label: "FLAC", hint: "Lossless", extension: "flac", losslessNote: true },
+  { key: "wav", label: "WAV", hint: "For editing", extension: "wav", losslessNote: true },
+];
+
+export const AUDIO_SOURCE_HONEST_NOTE =
+  "Source audio is already compressed; FLAC, WAV, and 320 kbps preserve it without further loss and cannot add detail beyond the source.";
+
 export function buildWebsiteFormatSelection(selectionKey) {
   if (!selectionKey || selectionKey === "bestAvailable") {
     return "bestAvailable";
@@ -58,23 +77,53 @@ export function buildWebsiteFormatSelection(selectionKey) {
   if (normalized === "mp3" || normalized === "audiomp3") {
     return "audioMp3";
   }
-  if (/^(?:144|240|360|480|720|1080|1440|2160)$/.test(normalized)) {
-    return { targetHeight: Number(normalized) };
+  if (normalized === "mp3-320" || normalized === "audiomp3high") {
+    return "audioMp3High";
+  }
+  if (normalized === "audio-original" || normalized === "audiooriginal") {
+    return "audioOriginal";
+  }
+  if (normalized === "flac" || normalized === "audioflac") {
+    return "audioFlac";
+  }
+  if (normalized === "wav" || normalized === "audiowav") {
+    return "audioWav";
+  }
+  const parsedHeight = parseTargetHeightKey(normalized);
+  if (parsedHeight !== null) {
+    return { targetHeight: parsedHeight };
   }
   return { exact: String(selectionKey) };
 }
 
 export function resolveWebsiteContainerExtension(catalog, selectionKey) {
   const normalized = typeof selectionKey === "string" ? selectionKey.trim().toLowerCase() : "";
-  if (normalized === "mp3" || normalized === "audiomp3") {
+  if (normalized === "mp3" || normalized === "audiomp3" || normalized === "mp3-320" || normalized === "audiomp3high") {
     return "mp3";
   }
-  if (/^(?:144|240|360|480|720|1080|1440|2160)$/.test(normalized)) {
+  if (normalized === "flac" || normalized === "audioflac") {
+    return "flac";
+  }
+  if (normalized === "wav" || normalized === "audiowav") {
+    return "wav";
+  }
+  if (normalized === "audio-original" || normalized === "audiooriginal") {
+    const formats = Array.isArray(catalog?.formats) ? catalog.formats : [];
+    const bestAudio = formats
+      .filter((f) => f && f.hasAudio && !f.hasVideo && f.audioCodec !== "none")
+      .sort((a, b) => (b.fileSize ?? 0) - (a.fileSize ?? 0))[0];
+    const ext = typeof bestAudio?.container === "string" ? bestAudio.container.toLowerCase() : "";
+    if (ext === "opus" || ext === "webm" || ext === "m4a") return ext;
+    return "m4a";
+  }
+  if (parseTargetHeightKey(normalized) !== null) {
     return "mp4";
   }
   if (!catalog || !Array.isArray(catalog.formats)) return null;
   if (!selectionKey || selectionKey === "bestAvailable") {
-    if (!catalog.bestAvailable) return null;
+    if (!catalog.bestAvailable) {
+      return catalog.formats.some((format) => format && format.hasVideo) ? "mp4" : null;
+    }
     for (const ext of ["mp4", "webm"]) {
       const hasMatch = catalog.formats.some(
         (format) =>
@@ -84,7 +133,7 @@ export function resolveWebsiteContainerExtension(catalog, selectionKey) {
       );
       if (hasMatch) return ext;
     }
-    return null;
+    return catalog.formats.some((format) => format && format.hasVideo) ? "mp4" : null;
   }
   const exact = catalog.formats.find((format) => format.formatId === selectionKey);
   if (!exact || !isMuxedWebsiteFormat(exact) || typeof exact.container !== "string") {
@@ -103,6 +152,11 @@ export function resolveWebsiteEstimatedFileSize(catalog, selectionKey) {
     typeof f?.fileSize === "number" && Number.isFinite(f.fileSize) && f.fileSize > 0
       ? f.fileSize
       : null;
+  const duration = typeof catalog.durationSeconds === "number"
+    && Number.isFinite(catalog.durationSeconds)
+    && catalog.durationSeconds > 0
+    ? catalog.durationSeconds
+    : null;
 
   const audioOnly = formats.filter(
     (f) => f.hasAudio && !f.hasVideo && f.audioCodec !== "none",
@@ -119,14 +173,28 @@ export function resolveWebsiteEstimatedFileSize(catalog, selectionKey) {
 
   const normalized = typeof selectionKey === "string" ? selectionKey.trim().toLowerCase() : "";
   if (normalized === "mp3" || normalized === "audiomp3") {
+    return bestAudioSize ?? (duration ? Math.round((duration * 192_000) / 8) : validSize(formats[0]));
+  }
+  if (normalized === "mp3-320" || normalized === "audiomp3high") {
+    return duration ? Math.round((duration * 320_000) / 8) : (bestAudioSize ? Math.round(bestAudioSize * 2.2) : null);
+  }
+  if (normalized === "audio-original" || normalized === "audiooriginal") {
     return bestAudioSize ?? validSize(formats[0]);
   }
+  if (normalized === "flac" || normalized === "audioflac") {
+    return duration ? Math.round((duration * 750_000) / 8) : (bestAudioSize ? Math.round(bestAudioSize * 5) : null);
+  }
+  if (normalized === "wav" || normalized === "audiowav") {
+    // 16-bit 44.1 kHz stereo PCM = 1,411.2 kbps = 176,400 bytes/sec
+    return duration ? Math.round(duration * 176_400) : (bestAudioSize ? Math.round(bestAudioSize * 10) : null);
+  }
 
-  if (/^(?:144|240|360|480|720|1080|1440|2160)$/.test(normalized)) {
-    const targetHeight = Number(normalized);
-    // Prefer exact or closest <= target height video-only + best audio, or muxed at target height.
-    const muxedExact = formats.find(
-      (f) => isMuxedWebsiteFormat(f) && f.height === targetHeight && validSize(f) !== null,
+  const parsedTargetHeight = parseTargetHeightKey(normalized);
+  if (parsedTargetHeight !== null) {
+    const targetHeight = parsedTargetHeight;
+    const nearFloor = Math.floor((targetHeight * 85) / 100);
+    const muxedNear = formats.find(
+      (f) => isMuxedWebsiteFormat(f) && typeof f.height === "number" && f.height >= nearFloor && f.height <= targetHeight && validSize(f) !== null,
     );
     const videoOnlyCandidates = formats
       .filter((f) => f.hasVideo && !f.hasAudio && typeof f.height === "number" && f.height > 0)
@@ -134,13 +202,21 @@ export function resolveWebsiteEstimatedFileSize(catalog, selectionKey) {
     const exactVideo =
       videoOnlyCandidates.find((f) => f.height === targetHeight && typeof f.container === "string" && f.container.toLowerCase() === "mp4")
       ?? videoOnlyCandidates.find((f) => f.height === targetHeight)
-      ?? videoOnlyCandidates.find((f) => (f.height ?? 0) <= targetHeight);
+      ?? videoOnlyCandidates.find((f) => (f.height ?? 0) >= nearFloor && (f.height ?? 0) <= targetHeight);
 
     if (exactVideo && validSize(exactVideo) !== null) {
       return validSize(exactVideo) + (bestAudioSize ?? 0);
     }
-    if (muxedExact) {
-      return validSize(muxedExact);
+    if (muxedNear) {
+      return validSize(muxedNear);
+    }
+    // Missing intermediate rung: estimate downscaled size from smallest higher source
+    const higherVideo = [...videoOnlyCandidates]
+      .filter((f) => (f.height ?? 0) > targetHeight && validSize(f) !== null)
+      .sort((a, b) => (a.height ?? 0) - (b.height ?? 0))[0];
+    if (higherVideo) {
+      const ratio = Math.min(1, (targetHeight / (higherVideo.height ?? targetHeight)) ** 1.35);
+      return Math.round(validSize(higherVideo) * ratio) + (bestAudioSize ?? 0);
     }
     const highestVideo = videoOnlyCandidates.find((f) => validSize(f) !== null);
     if (highestVideo) {
@@ -157,7 +233,6 @@ export function resolveWebsiteEstimatedFileSize(catalog, selectionKey) {
     }
   }
 
-  // bestAvailable: prefer highest-height split (video + audio) or highest muxed
   const bestVideoOnly = formats
     .filter((f) => f.hasVideo && !f.hasAudio && validSize(f) !== null)
     .sort((a, b) => (b.height ?? 0) - (a.height ?? 0))[0];
@@ -170,14 +245,98 @@ export function resolveWebsiteEstimatedFileSize(catalog, selectionKey) {
   return validSize(bestMuxed) ?? validSize(formats[0]);
 }
 
+export function buildWebsiteQualityLadder(catalog) {
+  const formats = Array.isArray(catalog?.formats) ? catalog.formats : [];
+  const heights = formats
+    .filter((f) => f && f.hasVideo && typeof f.height === "number" && f.height > 0)
+    .map((f) => f.height);
+  const sourceMaxHeight = heights.length > 0 ? Math.max(...heights) : null;
+
+  const rungHeights = [...STANDARD_VIDEO_RUNGS];
+  if (
+    sourceMaxHeight !== null
+    && sourceMaxHeight >= 144
+    && sourceMaxHeight < 1080
+    && !rungHeights.includes(sourceMaxHeight)
+  ) {
+    rungHeights.push(sourceMaxHeight);
+    rungHeights.sort((a, b) => b - a);
+  }
+
+  const videoRungs = rungHeights.map((height) => {
+    const isSourceRung = Boolean(
+      sourceMaxHeight !== null
+      && height === sourceMaxHeight
+      && !STANDARD_VIDEO_RUNGS.includes(height),
+    );
+    const nearFloor = Math.floor((height * 85) / 100);
+    const hasNative = isSourceRung || heights.some((h) => h >= nearFloor && h <= height);
+    const hasHigher = heights.some((h) => h > height);
+    const disabled = Boolean(sourceMaxHeight && height > sourceMaxHeight);
+    const downscaled = !disabled && !hasNative && hasHigher;
+    const estimatedBytes = disabled ? null : resolveWebsiteEstimatedFileSize(catalog, String(height));
+    return {
+      key: String(height),
+      height,
+      label: disabled
+        ? `${height}p (Source is ${sourceMaxHeight}p)`
+        : isSourceRung
+          ? `${height}p (Source)`
+          : `${height}p`,
+      disabled,
+      downscaled,
+      isSourceRung,
+      estimatedBytes,
+    };
+  });
+
+  const audioChoices = AUDIO_QUALITY_OPTIONS.map((opt) => ({
+    key: opt.key,
+    label: opt.label,
+    hint: opt.hint,
+    extension: resolveWebsiteContainerExtension(catalog, opt.key) ?? opt.extension,
+    losslessNote: opt.losslessNote,
+    estimatedBytes: resolveWebsiteEstimatedFileSize(catalog, opt.key),
+  }));
+
+  return { sourceMaxHeight, videoRungs, audioChoices };
+}
+
+export function resolveDefaultWebsiteSelection(catalog, requestedKey = null) {
+  const ladder = buildWebsiteQualityLadder(catalog);
+  const normalized = typeof requestedKey === "string" ? requestedKey.trim().toLowerCase() : "";
+  if (normalized && normalized !== "bestavailable") {
+    const enabledVideo = ladder.videoRungs.find((r) => !r.disabled && r.key.toLowerCase() === normalized);
+    if (enabledVideo) return enabledVideo.key;
+    const audioMatch = ladder.audioChoices.find((a) => a.key.toLowerCase() === normalized);
+    if (audioMatch) return audioMatch.key;
+  }
+  const highestEnabled = ladder.videoRungs.find((r) => !r.disabled);
+  return highestEnabled ? highestEnabled.key : "1080";
+}
+
+export function replaceMediaPathExtension(pathValue, nextExtension) {
+  const raw = typeof pathValue === "string" ? pathValue : "";
+  const ext = typeof nextExtension === "string" ? nextExtension.trim().replace(/^\./, "").toLowerCase() : "";
+  if (!raw || !ext) return raw;
+  const lastSlash = Math.max(raw.lastIndexOf("\\"), raw.lastIndexOf("/"));
+  const dirPart = lastSlash >= 0 ? raw.slice(0, lastSlash + 1) : "";
+  const filePart = lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw;
+  if (!filePart) return raw;
+  const stripped = filePart.replace(/\.(mp4|webm|mp3|m4a|opus|flac|wav|mkv|mov|m4v)$/i, "");
+  return `${dirPart}${stripped || filePart}.${ext}`;
+}
+
+const ALLOWED_WEBSITE_EXTENSIONS = new Set(["mp4", "webm", "mp3", "m4a", "opus", "flac", "wav"]);
+
 export function validateWebsiteDestinationPath(destination, expectedExtension) {
   const raw = typeof destination === "string" ? destination : "";
   const trimmed = raw.trim();
   const ext = typeof expectedExtension === "string" ? expectedExtension.toLowerCase() : "";
-  if (!trimmed || (ext !== "mp4" && ext !== "webm" && ext !== "mp3")) {
+  if (!trimmed || !ALLOWED_WEBSITE_EXTENSIONS.has(ext)) {
     return {
       ok: false,
-      error: "Choose a valid .mp4, .webm, or .mp3 destination file.",
+      error: "Choose a valid destination file with a matching media extension.",
     };
   }
   if (/[. ]$/.test(raw)) {
@@ -190,7 +349,7 @@ export function validateWebsiteDestinationPath(destination, expectedExtension) {
   if (!normalized.endsWith(`.${ext}`)) {
     return {
       ok: false,
-      error: `The destination file extension must be .${ext} to match the selected ${ext.toUpperCase()} format. FluxNet never renames WebM to MP4 or vice versa.`,
+      error: `The destination file extension must be .${ext} to match the selected ${ext.toUpperCase()} format.`,
     };
   }
   return { ok: true, destination: raw };

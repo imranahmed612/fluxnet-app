@@ -494,6 +494,74 @@ async fn run_ytdlp_download_worker(
             .await
             .map_err(|_| "The video download worker could not finish.".to_owned())?
         }
+        crate::media::yt_dlp::DownloadPlan::AudioConvert {
+            format_id,
+            output_format,
+        } => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let ffmpeg_exe = match crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
+                };
+                let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
+                };
+                crate::media::yt_dlp::download_audio_converted_with_cookies_and_info(
+                    &executable,
+                    &ffmpeg_exe,
+                    &ffprobe_exe,
+                    &url,
+                    &destination_for_worker,
+                    &format_id,
+                    output_format,
+                    &process_control,
+                    cookies.as_deref(),
+                    cached_info_json.as_deref().map(Vec::as_slice),
+                    progress,
+                )
+            })
+            .await
+            .map_err(|_| "The video download worker could not finish.".to_owned())?
+        }
+        crate::media::yt_dlp::DownloadPlan::AudioOriginal {
+            format_id,
+            extension,
+        } => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let ffmpeg_exe = match crate::media::ffmpeg::resolve_verified_ffmpeg_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
+                };
+                let ffprobe_exe = match crate::media::ffmpeg::resolve_verified_ffprobe_executable(
+                    app_for_split.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => return Err(crate::media::yt_dlp::VideoDownloadError::ToolUnavailable(msg)),
+                };
+                crate::media::yt_dlp::download_audio_original_with_cookies_and_info(
+                    &executable,
+                    &ffmpeg_exe,
+                    &ffprobe_exe,
+                    &url,
+                    &destination_for_worker,
+                    &format_id,
+                    extension,
+                    &process_control,
+                    cookies.as_deref(),
+                    cached_info_json.as_deref().map(Vec::as_slice),
+                    progress,
+                )
+            })
+            .await
+            .map_err(|_| "The video download worker could not finish.".to_owned())?
+        }
     };
 
     let elapsed_ms =
@@ -1601,7 +1669,11 @@ impl DownloadManager {
                         .find(|f| &f.format_id == id)
                         .and_then(|f| f.height),
                     crate::media::yt_dlp::FormatSelection::TargetHeight(h) => Some(*h),
-                    crate::media::yt_dlp::FormatSelection::AudioMp3 => None,
+                    crate::media::yt_dlp::FormatSelection::AudioMp3
+                    | crate::media::yt_dlp::FormatSelection::AudioMp3High
+                    | crate::media::yt_dlp::FormatSelection::AudioOriginal
+                    | crate::media::yt_dlp::FormatSelection::AudioFlac
+                    | crate::media::yt_dlp::FormatSelection::AudioWav => None,
                     crate::media::yt_dlp::FormatSelection::BestAvailable => catalog
                         .formats
                         .iter()
@@ -1624,7 +1696,9 @@ impl DownloadManager {
                 | crate::media::yt_dlp::DownloadPlan::ScaledSplit { target_height, .. } => {
                     Some(*target_height)
                 }
-                crate::media::yt_dlp::DownloadPlan::AudioMp3 { .. } => None,
+                crate::media::yt_dlp::DownloadPlan::AudioMp3 { .. }
+                | crate::media::yt_dlp::DownloadPlan::AudioConvert { .. }
+                | crate::media::yt_dlp::DownloadPlan::AudioOriginal { .. } => None,
             };
 
             let estimated_total_bytes: Option<u64> = {

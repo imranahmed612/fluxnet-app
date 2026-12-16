@@ -24,8 +24,42 @@ export type VideoDiscovery = {
 export type FormatSelection =
   | "bestAvailable"
   | "audioMp3"
+  | "audioMp3High"
+  | "audioOriginal"
+  | "audioFlac"
+  | "audioWav"
   | { exact: string }
   | { targetHeight: number };
+
+export type WebsiteMediaExtension = "mp4" | "webm" | "mp3" | "m4a" | "opus" | "flac" | "wav";
+
+export type WebsiteQualityRung = {
+  key: string;
+  height: number;
+  label: string;
+  disabled: boolean;
+  downscaled: boolean;
+  isSourceRung: boolean;
+  estimatedBytes: number | null;
+};
+
+export type WebsiteAudioChoice = {
+  key: string;
+  label: string;
+  hint: string;
+  extension: WebsiteMediaExtension;
+  losslessNote: boolean;
+  estimatedBytes: number | null;
+};
+
+export type WebsiteQualityLadder = {
+  sourceMaxHeight: number | null;
+  videoRungs: WebsiteQualityRung[];
+  audioChoices: WebsiteAudioChoice[];
+};
+
+export const STANDARD_VIDEO_RUNGS: number[];
+export const AUDIO_SOURCE_HONEST_NOTE: string;
 
 export type WebsiteMediaInfo = {
   formatId: string;
@@ -45,16 +79,30 @@ export function buildWebsiteFormatSelection(selectionKey: string): FormatSelecti
 export function resolveWebsiteContainerExtension(
   catalog: VideoDiscovery | null,
   selectionKey: string,
-): "mp4" | "webm" | "mp3" | null;
+): WebsiteMediaExtension | null;
 
 export function resolveWebsiteEstimatedFileSize(
   catalog: VideoDiscovery | null,
   selectionKey: string,
 ): number | null;
 
+export function buildWebsiteQualityLadder(
+  catalog: VideoDiscovery | null,
+): WebsiteQualityLadder;
+
+export function resolveDefaultWebsiteSelection(
+  catalog: VideoDiscovery | null,
+  requestedKey?: string | null,
+): string;
+
+export function replaceMediaPathExtension(
+  pathValue: string,
+  nextExtension: string,
+): string;
+
 export function validateWebsiteDestinationPath(
   destination: string,
-  expectedExtension: "mp4" | "webm" | "mp3" | null,
+  expectedExtension: WebsiteMediaExtension | null,
 ): { ok: true; destination: string } | { ok: false; error: string };
 
 export function formatDiscoveredFormatDetails(

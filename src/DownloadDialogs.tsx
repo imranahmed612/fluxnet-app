@@ -1,7 +1,16 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import type { VideoDiscovery, WebsiteMediaInfo } from "./websiteDownload.mjs";
+import { CustomSelect } from "./CustomSelect";
+import {
+  AUDIO_SOURCE_HONEST_NOTE,
+  buildWebsiteQualityLadder,
+  replaceMediaPathExtension,
+  resolveDefaultWebsiteSelection,
+  resolveWebsiteContainerExtension,
+  type VideoDiscovery,
+  type WebsiteMediaInfo,
+} from "./websiteDownload.mjs";
 
 export type DownloadSegmentInfo = {
   index: number;
@@ -160,6 +169,7 @@ export function DownloadFileInfoDialog({
   discovering = false,
   discoveryError = null,
   onRememberCategoryPath,
+  onChangeWebsiteFormat,
   onStartDownload,
   onDownloadLater,
   onCancel,
@@ -170,6 +180,7 @@ export function DownloadFileInfoDialog({
   discovering?: boolean;
   discoveryError?: string | null;
   onRememberCategoryPath: (category: DownloadCategory, directory: string) => Promise<void>;
+  onChangeWebsiteFormat?: (selectionKey: string) => void;
   onStartDownload: (destination: string) => Promise<void>;
   onDownloadLater: (destination: string) => Promise<void>;
   onCancel: () => void;
@@ -221,11 +232,34 @@ export function DownloadFileInfoDialog({
   const [submitting, setSubmitting] = useState<"start" | "later" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const effectiveWebsiteSelection = request.kind === "website" && request.websiteCatalog
+    ? resolveDefaultWebsiteSelection(request.websiteCatalog, request.websiteFormatSelection)
+    : (request.websiteFormatSelection ?? "bestAvailable");
+
+  const effectiveWebsiteExtension = request.kind === "website" && request.websiteCatalog
+    ? (resolveWebsiteContainerExtension(request.websiteCatalog, effectiveWebsiteSelection) ?? "mp4")
+    : null;
+
   useEffect(() => {
-    if (typeof request.fileSizeBytes === "number" && request.fileSizeBytes > 0) {
+    if (!effectiveWebsiteExtension) return;
+    setSavePath((prev) => {
+      if (!prev.trim()) return prev;
+      return replaceMediaPathExtension(prev, effectiveWebsiteExtension);
+    });
+    setError(null);
+  }, [effectiveWebsiteExtension]);
+
+  useEffect(() => {
+    if (request.kind === "website") {
+      setFileSize(
+        typeof request.fileSizeBytes === "number" && request.fileSizeBytes > 0
+          ? request.fileSizeBytes
+          : null,
+      );
+    } else if (typeof request.fileSizeBytes === "number" && request.fileSizeBytes > 0) {
       setFileSize(request.fileSizeBytes);
     }
-  }, [request.fileSizeBytes]);
+  }, [request.kind, request.fileSizeBytes]);
 
   useEffect(() => {
     if (discoveryError) {
@@ -318,17 +352,13 @@ export function DownloadFileInfoDialog({
 
           <div className="fn-form-row">
             <label htmlFor="fn-fi-cat">Category</label>
-            <select
+            <CustomSelect
               id="fn-fi-cat"
-              className="fn-input"
               value={category}
-              aria-label="Download Category"
-              onChange={(event) => handleCategoryChange(event.currentTarget.value as DownloadCategory)}
-            >
-              {DOWNLOAD_CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>{cat}</option>
-              ))}
-            </select>
+              ariaLabel="Download Category"
+              options={DOWNLOAD_CATEGORIES.map((cat) => ({ value: cat, label: cat }))}
+              onChange={(val) => handleCategoryChange(val as DownloadCategory)}
+            />
           </div>
 
           <div className="fn-form-row">
@@ -363,17 +393,66 @@ export function DownloadFileInfoDialog({
             </label>
           </div>
 
-          <div className="fn-form-row">
-            <label htmlFor="fn-fi-desc">Description</label>
-            <input
-              id="fn-fi-desc"
-              className="fn-input"
-              value={description}
-              aria-label="Description"
-              onChange={(event) => setDescription(event.currentTarget.value)}
-              placeholder="Optional note for this download"
-            />
-          </div>
+          {request.kind === "website" && request.websiteCatalog && onChangeWebsiteFormat ? (
+            <div className="fn-form-row">
+              <label htmlFor="fn-fi-format" title={AUDIO_SOURCE_HONEST_NOTE}>Quality</label>
+              {(() => {
+                const ladder = buildWebsiteQualityLadder(request.websiteCatalog);
+                return (
+                  <CustomSelect
+                    id="fn-fi-format"
+                    value={effectiveWebsiteSelection}
+                    ariaLabel="Quality or audio format"
+                    title={AUDIO_SOURCE_HONEST_NOTE}
+                    disabled={submitting !== null}
+                    onChange={(nextKey) => {
+                      setError(null);
+                      onChangeWebsiteFormat(nextKey);
+                    }}
+                    groups={[
+                      {
+                        label: "Video",
+                        options: ladder.videoRungs.map((rung) => ({
+                          value: rung.key,
+                          label: `Video — ${rung.height}p`,
+                          hint: rung.disabled && ladder.sourceMaxHeight
+                            ? `(Source is ${ladder.sourceMaxHeight}p)`
+                            : rung.isSourceRung
+                              ? "(Source)"
+                              : undefined,
+                          meta: rung.estimatedBytes
+                            ? `${rung.downscaled ? "~" : ""}${formatBytesHuman(rung.estimatedBytes)}`
+                            : undefined,
+                          disabled: rung.disabled,
+                        })),
+                      },
+                      {
+                        label: "Audio",
+                        options: ladder.audioChoices.map((audio) => ({
+                          value: audio.key,
+                          label: audio.label,
+                          hint: audio.hint,
+                          meta: audio.estimatedBytes ? `~${formatBytesHuman(audio.estimatedBytes)}` : undefined,
+                        })),
+                      },
+                    ]}
+                  />
+                );
+              })()}
+            </div>
+          ) : (
+            <div className="fn-form-row">
+              <label htmlFor="fn-fi-desc">Description</label>
+              <input
+                id="fn-fi-desc"
+                className="fn-input"
+                value={description}
+                aria-label="Description"
+                onChange={(event) => setDescription(event.currentTarget.value)}
+                placeholder="Optional note for this download"
+              />
+            </div>
+          )}
 
           {error && <div className="download-entry-error fn-dialog-alert" role="alert">{error}</div>}
         </div>

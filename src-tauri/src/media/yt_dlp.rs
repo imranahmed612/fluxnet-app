@@ -239,6 +239,14 @@ pub enum FormatSelection {
     TargetHeight(u32),
     #[serde(alias = "AudioMp3", alias = "audio_mp3")]
     AudioMp3,
+    #[serde(alias = "AudioMp3High", alias = "audio_mp3_high", alias = "mp3-320")]
+    AudioMp3High,
+    #[serde(alias = "AudioOriginal", alias = "audio_original", alias = "audio-original")]
+    AudioOriginal,
+    #[serde(alias = "AudioFlac", alias = "audio_flac", alias = "flac")]
+    AudioFlac,
+    #[serde(alias = "AudioWav", alias = "audio_wav", alias = "wav")]
+    AudioWav,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -327,7 +335,15 @@ impl VideoDiscovery {
                 Ok(())
             }
             FormatSelection::TargetHeight(height) if (144..=2160).contains(height) => Ok(()),
-            FormatSelection::AudioMp3 if !self.formats.is_empty() => Ok(()),
+            FormatSelection::AudioMp3
+            | FormatSelection::AudioMp3High
+            | FormatSelection::AudioOriginal
+            | FormatSelection::AudioFlac
+            | FormatSelection::AudioWav
+                if !self.formats.is_empty() =>
+            {
+                Ok(())
+            }
             _ => Err(DiscoveryError::NoFormats),
         }
     }
@@ -1767,6 +1783,14 @@ pub(crate) enum DownloadPlan {
     AudioMp3 {
         format_id: String,
     },
+    AudioConvert {
+        format_id: String,
+        output_format: crate::media::ffmpeg::AudioOutputFormat,
+    },
+    AudioOriginal {
+        format_id: String,
+        extension: &'static str,
+    },
 }
 
 #[cfg(windows)]
@@ -1777,6 +1801,8 @@ impl DownloadPlan {
             Self::Split(s) => s.container,
             Self::ScaledMuxed { .. } | Self::ScaledSplit { .. } => "mp4",
             Self::AudioMp3 { .. } => "mp3",
+            Self::AudioConvert { output_format, .. } => output_format.extension(),
+            Self::AudioOriginal { extension, .. } => extension,
         }
     }
 
@@ -1786,13 +1812,19 @@ impl DownloadPlan {
             Self::Split(s) => &s.video_format_id,
             Self::ScaledMuxed { selected, .. } => &selected.selector,
             Self::ScaledSplit { split, .. } => &split.video_format_id,
-            Self::AudioMp3 { format_id } => format_id,
+            Self::AudioMp3 { format_id }
+            | Self::AudioConvert { format_id, .. }
+            | Self::AudioOriginal { format_id, .. } => format_id,
         }
     }
 
     pub(crate) fn audio_format_id(&self) -> Option<&str> {
         match self {
-            Self::Muxed(_) | Self::ScaledMuxed { .. } | Self::AudioMp3 { .. } => None,
+            Self::Muxed(_)
+            | Self::ScaledMuxed { .. }
+            | Self::AudioMp3 { .. }
+            | Self::AudioConvert { .. }
+            | Self::AudioOriginal { .. } => None,
             Self::Split(s) => Some(&s.audio_format_id),
             Self::ScaledSplit { split, .. } => Some(&split.audio_format_id),
         }
@@ -1805,15 +1837,43 @@ pub(crate) fn download_plan_from_info(
     audio_format_id: Option<&str>,
     container: &str,
 ) -> Result<DownloadPlan, VideoDownloadError> {
+    let valid_audio_id = |id: &str| {
+        id == "bestaudio/best" || id.starts_with("best[") || valid_format_id(id)
+    };
     if container.eq_ignore_ascii_case("mp3") {
-        if format_id != "bestaudio/best"
-            && !format_id.starts_with("best[")
-            && !valid_format_id(format_id)
-        {
+        if !valid_audio_id(format_id) {
             return Err(VideoDownloadError::InvalidSelection);
         }
         return Ok(DownloadPlan::AudioMp3 {
             format_id: format_id.to_owned(),
+        });
+    }
+    if container.eq_ignore_ascii_case("flac") {
+        if !valid_audio_id(format_id) {
+            return Err(VideoDownloadError::InvalidSelection);
+        }
+        return Ok(DownloadPlan::AudioConvert {
+            format_id: format_id.to_owned(),
+            output_format: crate::media::ffmpeg::AudioOutputFormat::Flac,
+        });
+    }
+    if container.eq_ignore_ascii_case("wav") {
+        if !valid_audio_id(format_id) {
+            return Err(VideoDownloadError::InvalidSelection);
+        }
+        return Ok(DownloadPlan::AudioConvert {
+            format_id: format_id.to_owned(),
+            output_format: crate::media::ffmpeg::AudioOutputFormat::Wav,
+        });
+    }
+    if container.eq_ignore_ascii_case("m4a") || container.eq_ignore_ascii_case("opus") {
+        if !valid_audio_id(format_id) {
+            return Err(VideoDownloadError::InvalidSelection);
+        }
+        let ext = if container.eq_ignore_ascii_case("opus") { "opus" } else { "m4a" };
+        return Ok(DownloadPlan::AudioOriginal {
+            format_id: format_id.to_owned(),
+            extension: ext,
         });
     }
     if let Some(audio_id) = audio_format_id {
@@ -2016,7 +2076,12 @@ pub(crate) fn select_split_format(
                 container,
             })
         }
-        FormatSelection::TargetHeight(_) | FormatSelection::AudioMp3 => {
+        FormatSelection::TargetHeight(_)
+        | FormatSelection::AudioMp3
+        | FormatSelection::AudioMp3High
+        | FormatSelection::AudioOriginal
+        | FormatSelection::AudioFlac
+        | FormatSelection::AudioWav => {
             Err(VideoDownloadError::InvalidSelection)
         }
     }
@@ -2031,20 +2096,68 @@ pub(crate) fn select_download_plan(
     selection: &FormatSelection,
 ) -> Result<DownloadPlan, VideoDownloadError> {
     match selection {
-        FormatSelection::AudioMp3 => {
-            if let Some(audio) = best_audio_for_container(&catalog.formats, true) {
-                return Ok(DownloadPlan::AudioMp3 {
+        FormatSelection::AudioMp3
+        | FormatSelection::AudioMp3High
+        | FormatSelection::AudioFlac
+        | FormatSelection::AudioWav => {
+            let best_id = if let Some(audio) = best_audio_for_container(&catalog.formats, true) {
+                audio.format_id.clone()
+            } else if let Ok(muxed) = select_muxed_format(catalog, &FormatSelection::BestAvailable)
+            {
+                muxed.selector
+            } else if let Some(any_valid) =
+                catalog.formats.iter().find(|f| valid_format_id(&f.format_id))
+            {
+                any_valid.format_id.clone()
+            } else {
+                return Err(VideoDownloadError::NoMuxedMp4);
+            };
+            match selection {
+                FormatSelection::AudioMp3 => Ok(DownloadPlan::AudioMp3 { format_id: best_id }),
+                FormatSelection::AudioMp3High => Ok(DownloadPlan::AudioConvert {
+                    format_id: best_id,
+                    output_format: crate::media::ffmpeg::AudioOutputFormat::Mp3High320,
+                }),
+                FormatSelection::AudioFlac => Ok(DownloadPlan::AudioConvert {
+                    format_id: best_id,
+                    output_format: crate::media::ffmpeg::AudioOutputFormat::Flac,
+                }),
+                FormatSelection::AudioWav => Ok(DownloadPlan::AudioConvert {
+                    format_id: best_id,
+                    output_format: crate::media::ffmpeg::AudioOutputFormat::Wav,
+                }),
+                _ => unreachable!(),
+            }
+        }
+        FormatSelection::AudioOriginal => {
+            // Prefer highest-bitrate audio-only stream without re-encoding (m4a / opus / webm).
+            let best_audio = catalog
+                .formats
+                .iter()
+                .filter(|f| is_audio_only_format(f))
+                .max_by_key(|f| {
+                    let container_rank = match f.container.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                        Some("m4a") => 2u8,
+                        Some("opus" | "webm") => 2u8,
+                        _ => 1u8,
+                    };
+                    (container_rank, f.file_size.unwrap_or(0))
+                });
+            if let Some(audio) = best_audio {
+                let ext = match audio.container.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("opus") => "opus",
+                    Some("webm") => "webm",
+                    _ => "m4a",
+                };
+                return Ok(DownloadPlan::AudioOriginal {
                     format_id: audio.format_id.clone(),
+                    extension: ext,
                 });
             }
             if let Ok(muxed) = select_muxed_format(catalog, &FormatSelection::BestAvailable) {
-                return Ok(DownloadPlan::AudioMp3 {
+                return Ok(DownloadPlan::AudioOriginal {
                     format_id: muxed.selector,
-                });
-            }
-            if let Some(any_valid) = catalog.formats.iter().find(|f| valid_format_id(&f.format_id)) {
-                return Ok(DownloadPlan::AudioMp3 {
-                    format_id: any_valid.format_id.clone(),
+                    extension: if muxed.extension == "webm" { "webm" } else { "m4a" },
                 });
             }
             Err(VideoDownloadError::NoMuxedMp4)
@@ -2128,27 +2241,32 @@ pub(crate) fn select_download_plan(
                 return Ok(muxed_plan_for_target(exact_webm_muxed));
             }
 
-            // Tier 2: Any codec at or below target height (target is a maximum, never upscales).
-            // Compares best muxed <= target vs best split <= target and picks the highest resolution <= target.
-            let best_muxed_below = catalog
+            // Tier 1b: Near-target ultrawide / aspect-ratio match (85%..=100% of target height,
+            // e.g. 1280x640 for 720p or 1920x960 for 1080p) — direct download without re-encoding.
+            let near_floor = target.saturating_mul(85) / 100;
+            let near_muxed = catalog
                 .formats
                 .iter()
-                .filter(|f| is_muxed_mp4_webm(f) && f.height.is_some_and(|h| h <= target))
+                .filter(|f| {
+                    is_muxed_mp4_webm(f)
+                        && f.height.is_some_and(|h| h >= near_floor && h <= target)
+                })
                 .max_by_key(|f| (f.height.unwrap_or(0), is_mp4_container(f), f.file_size.unwrap_or(0)));
-            let best_split_below = catalog
+            let near_split = catalog
                 .formats
                 .iter()
-                .filter(|f| is_video_only_format(f) && f.height.is_some_and(|h| h <= target))
+                .filter(|f| {
+                    is_video_only_format(f)
+                        && f.height.is_some_and(|h| h >= near_floor && h <= target)
+                })
                 .max_by_key(|f| (f.height.unwrap_or(0), is_mp4_friendly_video(f), f.file_size.unwrap_or(0)))
                 .and_then(|video| {
                     let prefer_mp4 = is_mp4_friendly_video(video);
                     best_audio_for_container(&catalog.formats, prefer_mp4).map(|audio| (video, audio))
                 });
-            match (best_muxed_below, best_split_below) {
+            match (near_muxed, near_split) {
                 (Some(muxed), Some((video, audio))) => {
-                    let mh = muxed.height.unwrap_or(0);
-                    let vh = video.height.unwrap_or(0);
-                    if vh > mh {
+                    if video.height.unwrap_or(0) > muxed.height.unwrap_or(0) {
                         return Ok(DownloadPlan::Split(SplitFormatSelection {
                             video_format_id: video.format_id.clone(),
                             audio_format_id: audio.format_id.clone(),
@@ -2168,7 +2286,8 @@ pub(crate) fn select_download_plan(
                 (None, None) => {}
             }
 
-            // Tier 3: Smallest format above target (any codec) -> FFmpeg downscales to target (never upscales).
+            // Tier 2 (Part 52): Missing intermediate rung with a higher source available ->
+            // downscale the smallest higher source to exact target_height via FFmpeg (never upscale).
             let higher_muxed = catalog
                 .formats
                 .iter()
@@ -2207,6 +2326,45 @@ pub(crate) fn select_download_plan(
                         },
                         target_height: target,
                     });
+                }
+                (None, None) => {}
+            }
+
+            // Tier 3: No higher source exists (never upscale!) -> highest available <= target.
+            let best_muxed_below = catalog
+                .formats
+                .iter()
+                .filter(|f| is_muxed_mp4_webm(f) && f.height.is_some_and(|h| h <= target))
+                .max_by_key(|f| (f.height.unwrap_or(0), is_mp4_container(f), f.file_size.unwrap_or(0)));
+            let best_split_below = catalog
+                .formats
+                .iter()
+                .filter(|f| is_video_only_format(f) && f.height.is_some_and(|h| h <= target))
+                .max_by_key(|f| (f.height.unwrap_or(0), is_mp4_friendly_video(f), f.file_size.unwrap_or(0)))
+                .and_then(|video| {
+                    let prefer_mp4 = is_mp4_friendly_video(video);
+                    best_audio_for_container(&catalog.formats, prefer_mp4).map(|audio| (video, audio))
+                });
+            match (best_muxed_below, best_split_below) {
+                (Some(muxed), Some((video, audio))) => {
+                    let mh = muxed.height.unwrap_or(0);
+                    let vh = video.height.unwrap_or(0);
+                    if vh > mh {
+                        return Ok(DownloadPlan::Split(SplitFormatSelection {
+                            video_format_id: video.format_id.clone(),
+                            audio_format_id: audio.format_id.clone(),
+                            container: "mp4",
+                        }));
+                    }
+                    return Ok(muxed_plan_for_target(muxed));
+                }
+                (Some(muxed), None) => return Ok(muxed_plan_for_target(muxed)),
+                (None, Some((video, audio))) => {
+                    return Ok(DownloadPlan::Split(SplitFormatSelection {
+                        video_format_id: video.format_id.clone(),
+                        audio_format_id: audio.format_id.clone(),
+                        container: "mp4",
+                    }));
                 }
                 (None, None) => {}
             }
@@ -2498,6 +2656,37 @@ pub(crate) fn download_audio_mp3_with_cookies_and_info(
     cached_info_json: Option<&[u8]>,
     on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
 ) -> Result<VideoDownloadResult, VideoDownloadError> {
+    download_audio_converted_with_cookies_and_info(
+        ytdlp_executable,
+        ffmpeg_executable,
+        ffprobe_executable,
+        page_url,
+        destination,
+        format_id,
+        crate::media::ffmpeg::AudioOutputFormat::Mp3Standard,
+        control,
+        cookies,
+        cached_info_json,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_audio_converted_with_cookies_and_info(
+    ytdlp_executable: &Path,
+    ffmpeg_executable: &Path,
+    ffprobe_executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    format_id: &str,
+    output_format: crate::media::ffmpeg::AudioOutputFormat,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
+    let expected_ext = output_format.extension();
     let normalized_url =
         validate_public_page_url(page_url).map_err(|_| VideoDownloadError::InvalidUrl)?;
     let destination_text = destination
@@ -2509,7 +2698,7 @@ pub(crate) fn download_audio_mp3_with_cookies_and_info(
     if validated_destination
         .extension()
         .and_then(|v| v.to_str())
-        .is_none_or(|ext| !ext.eq_ignore_ascii_case("mp3"))
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case(expected_ext))
     {
         return Err(VideoDownloadError::InvalidDestination);
     }
@@ -2585,12 +2774,13 @@ pub(crate) fn download_audio_mp3_with_cookies_and_info(
             job_stage.path().to_path_buf()
         }
     };
-    let mp3_out = stage_clean.join("output.mp3");
-    let mp3_bytes = match crate::media::ffmpeg::convert_local_audio_to_mp3(
+    let converted_out = stage_clean.join(format!("output.{expected_ext}"));
+    let converted_bytes = match crate::media::ffmpeg::convert_local_audio(
         ffmpeg_executable,
         ffprobe_executable,
         &raw_audio_path,
-        &mp3_out,
+        &converted_out,
+        output_format,
         job_stage.path(),
         control,
     ) {
@@ -2611,13 +2801,13 @@ pub(crate) fn download_audio_mp3_with_cookies_and_info(
     };
     #[cfg(debug_assertions)]
     eprintln!(
-        "[FluxNet][finish-timing] mp3_convert_ms={} bytes={mp3_bytes}",
+        "[FluxNet][finish-timing] audio_convert_ext={expected_ext} ms={} bytes={converted_bytes}",
         finish_started.elapsed().as_millis()
     );
     let _ = finish_started;
     let _ = audio_stage.cleanup();
 
-    let transfer_path = match create_transfer_link(&mp3_out, &parent) {
+    let transfer_path = match create_transfer_link(&converted_out, &parent) {
         Ok(path) => path,
         Err(err) => {
             let _ = job_stage.cleanup();
@@ -2637,15 +2827,160 @@ pub(crate) fn download_audio_mp3_with_cookies_and_info(
         return Err(VideoDownloadError::Filesystem);
     }
     on_progress(VideoDownloadProgress {
-        downloaded_bytes: mp3_bytes,
-        total_bytes: Some(mp3_bytes),
+        downloaded_bytes: converted_bytes,
+        total_bytes: Some(converted_bytes),
         speed_bytes_per_second: None,
         eta_seconds: Some(0.0),
         percent: Some(100.0),
     });
     Ok(VideoDownloadResult {
         destination: final_destination,
-        bytes: mp3_bytes,
+        bytes: converted_bytes,
+    })
+}
+
+/// Downloads the best source audio stream WITHOUT re-encoding, validates it fail-closed
+/// with verified `ffprobe` + full decode, and commits atomically to `destination`.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_audio_original_with_cookies_and_info(
+    ytdlp_executable: &Path,
+    ffmpeg_executable: &Path,
+    ffprobe_executable: &Path,
+    page_url: &str,
+    destination: &Path,
+    format_id: &str,
+    expected_ext: &str,
+    control: &DownloadTaskControl,
+    cookies: Option<&[BrowserCookie]>,
+    cached_info_json: Option<&[u8]>,
+    on_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync>,
+) -> Result<VideoDownloadResult, VideoDownloadError> {
+    let normalized_url =
+        validate_public_page_url(page_url).map_err(|_| VideoDownloadError::InvalidUrl)?;
+    let destination_text = destination
+        .to_str()
+        .ok_or(VideoDownloadError::InvalidDestination)?;
+    let (validated_destination, filename) =
+        crate::download_manager::validate_resumable_download_destination(destination_text)
+            .map_err(|_| VideoDownloadError::InvalidDestination)?;
+    if validated_destination
+        .extension()
+        .and_then(|v| v.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case(expected_ext))
+    {
+        return Err(VideoDownloadError::InvalidDestination);
+    }
+    let parent = validated_destination
+        .parent()
+        .ok_or(VideoDownloadError::InvalidDestination)?;
+    let parent =
+        std::fs::canonicalize(parent).map_err(|_| VideoDownloadError::InvalidDestination)?;
+    let final_destination = parent.join(filename);
+    if final_destination.exists() {
+        return Err(VideoDownloadError::DestinationExists);
+    }
+
+    let job_stage =
+        RuntimeTempDir::create(&parent).map_err(|_| VideoDownloadError::TemporaryCleanupFailed)?;
+    let audio_stage = match RuntimeTempDir::create(job_stage.path()) {
+        Ok(dir) => dir,
+        Err(_) => {
+            let _ = job_stage.cleanup();
+            return Err(VideoDownloadError::TemporaryCleanupFailed);
+        }
+    };
+    let audio_progress: std::sync::Arc<dyn Fn(VideoDownloadProgress) + Send + Sync> = {
+        let cb = std::sync::Arc::clone(&on_progress);
+        std::sync::Arc::new(move |mut p: VideoDownloadProgress| {
+            if p.percent.is_some_and(|pct| pct >= 100.0) {
+                p.percent = Some(99.0);
+            }
+            if let Some(total) = p.total_bytes {
+                if total > 0 && p.downloaded_bytes >= total {
+                    p.downloaded_bytes = total.saturating_sub(1);
+                }
+            }
+            cb(p);
+        })
+    };
+    let (raw_audio_path, raw_audio_bytes) = match run_ytdlp_stream_into_dir(
+        ytdlp_executable,
+        &normalized_url,
+        format_id,
+        "audio",
+        audio_stage.path(),
+        MAX_VIDEO_DOWNLOAD_BYTES,
+        control,
+        cookies,
+        cached_info_json,
+        audio_progress,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = audio_stage.cleanup();
+            let _ = job_stage.cleanup();
+            return Err(err);
+        }
+    };
+
+    // Signal 100% -> UI shows "Finishing..." while ffprobe validates the stream.
+    on_progress(VideoDownloadProgress {
+        downloaded_bytes: raw_audio_bytes,
+        total_bytes: Some(raw_audio_bytes.max(1)),
+        speed_bytes_per_second: None,
+        eta_seconds: Some(0.0),
+        percent: Some(100.0),
+    });
+
+    if let Err(err) = crate::media::ffmpeg::validate_local_audio_file(
+        ffmpeg_executable,
+        ffprobe_executable,
+        &raw_audio_path,
+        job_stage.path(),
+        control,
+    ) {
+        let _ = audio_stage.cleanup();
+        let _ = job_stage.cleanup();
+        return Err(match err {
+            crate::media::ffmpeg::EngineError::Cancelled => VideoDownloadError::Cancelled,
+            crate::media::ffmpeg::EngineError::TimedOut => VideoDownloadError::TimedOut,
+            crate::media::ffmpeg::EngineError::IdleTimedOut => VideoDownloadError::IdleTimedOut,
+            _ => VideoDownloadError::InvalidMedia,
+        });
+    }
+
+    let transfer_path = match create_transfer_link(&raw_audio_path, &parent) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = audio_stage.cleanup();
+            let _ = job_stage.cleanup();
+            return Err(err);
+        }
+    };
+    let _ = audio_stage.cleanup();
+    if job_stage.cleanup().is_err() {
+        let _ = std::fs::remove_file(&transfer_path);
+        return Err(VideoDownloadError::TemporaryCleanupFailed);
+    }
+    if final_destination.exists() {
+        let _ = std::fs::remove_file(&transfer_path);
+        return Err(VideoDownloadError::DestinationExists);
+    }
+    if std::fs::rename(&transfer_path, &final_destination).is_err() {
+        let _ = std::fs::remove_file(&transfer_path);
+        return Err(VideoDownloadError::Filesystem);
+    }
+    on_progress(VideoDownloadProgress {
+        downloaded_bytes: raw_audio_bytes,
+        total_bytes: Some(raw_audio_bytes),
+        speed_bytes_per_second: None,
+        eta_seconds: Some(0.0),
+        percent: Some(100.0),
+    });
+    Ok(VideoDownloadResult {
+        destination: final_destination,
+        bytes: raw_audio_bytes,
     })
 }
 
@@ -3623,7 +3958,12 @@ pub(crate) fn select_muxed_format(
                 extension,
             })
         }
-        FormatSelection::TargetHeight(_) | FormatSelection::AudioMp3 => {
+        FormatSelection::TargetHeight(_)
+        | FormatSelection::AudioMp3
+        | FormatSelection::AudioMp3High
+        | FormatSelection::AudioOriginal
+        | FormatSelection::AudioFlac
+        | FormatSelection::AudioWav => {
             Err(VideoDownloadError::InvalidSelection)
         }
     }
@@ -6562,5 +6902,129 @@ mod tests {
         let catalog = parse_discovery_json(json.as_bytes())
             .expect("excess format list should cap gracefully rather than hard-fail");
         assert_eq!(catalog.formats.len(), MAX_FORMATS);
+    }
+
+    #[test]
+    fn part52_quality_ladder_downscales_missing_rung_and_selects_all_five_audio_plans() {
+        let mk = |id: &str, h: Option<u32>, ext: &str, vc: &str, ac: &str, sz: u64| DiscoveredFormat {
+            format_id: id.into(),
+            resolution: h.map(|hh| format!("{}x{hh}", hh * 16 / 9)),
+            height: h,
+            fps: Some(30.0),
+            video_codec: Some(vc.into()),
+            audio_codec: Some(ac.into()),
+            container: Some(ext.into()),
+            file_size: Some(sz),
+            has_video: vc != "none",
+            has_audio: ac != "none",
+            requires_separate_audio: vc != "none" && ac == "none",
+        };
+
+        // 1. Missing intermediate rung: source has 1080p + 360p (no 480p) -> 480p MUST downscale 1080p -> 480p
+        let missing_480 = VideoDiscovery {
+            title: "Missing 480p".into(),
+            duration_seconds: Some(120.0),
+            extractor: "youtube".into(),
+            formats: vec![
+                mk("137", Some(1080), "mp4", "avc1", "none", 40_000_000),
+                mk("18", Some(360), "mp4", "avc1", "mp4a", 8_000_000),
+                mk("140", None, "m4a", "none", "mp4a.40.2", 3_000_000),
+            ],
+            best_available: true,
+            anonymous_fallback: false,
+        };
+        let plan_480 = select_download_plan(&missing_480, &FormatSelection::TargetHeight(480)).unwrap();
+        assert!(
+            matches!(
+                plan_480,
+                DownloadPlan::ScaledSplit { ref split, target_height: 480 }
+                    if split.video_format_id == "137" && split.audio_format_id == "140"
+            ),
+            "expected ScaledSplit 137->480p, got {plan_480:?}"
+        );
+
+        // 2. 4K source (2160p + 1440p only) asking for 1080p -> downscales smallest higher (1440p) to 1080p
+        let four_k = VideoDiscovery {
+            title: "4K Demo".into(),
+            duration_seconds: Some(180.0),
+            extractor: "youtube".into(),
+            formats: vec![
+                mk("313", Some(2160), "webm", "vp9", "none", 200_000_000),
+                mk("271", Some(1440), "webm", "vp9", "none", 110_000_000),
+                mk("140", None, "m4a", "none", "mp4a.40.2", 4_000_000),
+            ],
+            best_available: true,
+            anonymous_fallback: false,
+        };
+        let plan_1080 = select_download_plan(&four_k, &FormatSelection::TargetHeight(1080)).unwrap();
+        assert!(
+            matches!(
+                plan_1080,
+                DownloadPlan::ScaledSplit { ref split, target_height: 1080 }
+                    if split.video_format_id == "271"
+            ),
+            "expected ScaledSplit 271->1080p, got {plan_1080:?}"
+        );
+
+        // 3. All 5 audio plans
+        assert_eq!(
+            select_download_plan(&missing_480, &FormatSelection::AudioMp3).unwrap().extension(),
+            "mp3"
+        );
+        assert_eq!(
+            select_download_plan(&missing_480, &FormatSelection::AudioMp3High).unwrap(),
+            DownloadPlan::AudioConvert {
+                format_id: "140".into(),
+                output_format: crate::media::ffmpeg::AudioOutputFormat::Mp3High320,
+            }
+        );
+        assert_eq!(
+            select_download_plan(&missing_480, &FormatSelection::AudioOriginal).unwrap(),
+            DownloadPlan::AudioOriginal {
+                format_id: "140".into(),
+                extension: "m4a",
+            }
+        );
+        assert_eq!(
+            select_download_plan(&missing_480, &FormatSelection::AudioFlac).unwrap(),
+            DownloadPlan::AudioConvert {
+                format_id: "140".into(),
+                output_format: crate::media::ffmpeg::AudioOutputFormat::Flac,
+            }
+        );
+
+        // 4. Part 52c: 640p non-standard source rung selects exact 640p without downscale, while 480p downscales 640->480
+        let source_640 = VideoDiscovery {
+            title: "640p Source".into(),
+            duration_seconds: Some(100.0),
+            extractor: "facebook".into(),
+            formats: vec![
+                mk("v640", Some(640), "mp4", "avc1", "none", 18_000_000),
+                mk("a140", None, "m4a", "none", "mp4a.40.2", 2_000_000),
+            ],
+            best_available: true,
+            anonymous_fallback: false,
+        };
+        let plan_640 = select_download_plan(&source_640, &FormatSelection::TargetHeight(640)).unwrap();
+        assert!(
+            matches!(plan_640, DownloadPlan::Split(ref split) if split.video_format_id == "v640"),
+            "expected exact Split v640 without downscale, got {plan_640:?}"
+        );
+        let plan_640_to_480 = select_download_plan(&source_640, &FormatSelection::TargetHeight(480)).unwrap();
+        assert!(
+            matches!(
+                plan_640_to_480,
+                DownloadPlan::ScaledSplit { ref split, target_height: 480 }
+                    if split.video_format_id == "v640"
+            ),
+            "expected ScaledSplit v640->480p, got {plan_640_to_480:?}"
+        );
+        assert_eq!(
+            select_download_plan(&missing_480, &FormatSelection::AudioWav).unwrap(),
+            DownloadPlan::AudioConvert {
+                format_id: "140".into(),
+                output_format: crate::media::ffmpeg::AudioOutputFormat::Wav,
+            }
+        );
     }
 }

@@ -3824,26 +3824,38 @@ test("part 19: popup has no engine names and offers per-video qualities plus MP3
   assert.doesNotMatch(vsSource, /yt-dlp|ffmpeg/i);
   assert.doesNotMatch(contentSource, /manifestStatus:\s*"[^"]*(?:yt-dlp|ffmpeg)/i);
 
-  // 2. Quality choices filter to <= source height and always include Audio — MP3
+  // 2. Part 52 full ladder: 1080p-144p always present, above-source disabled with hint, plus 5 audio choices
   const { buildQualityChoices, videoSourceLabel } = globalThis.FluxNetVideoSources;
   assert.equal(videoSourceLabel({ mediaType: "website-video", height: 720 }), "720p · Video");
   assert.equal(videoSourceLabel({ mediaType: "website-video", height: null }), "Detected video");
 
-  const q720 = buildQualityChoices(720).map((c) => c.label);
-  assert.deepEqual(q720, ["Video — 720p", "Video — 360p", "Video — 240p", "Video — 144p", "Audio — MP3"]);
+  const q720 = buildQualityChoices(720);
+  assert.deepEqual(
+    q720.filter((c) => !c.disabled && c.group === "video").map((c) => c.quality),
+    ["720", "480", "360", "240", "144"],
+  );
+  assert.equal(q720[0].disabled, true);
+  assert.match(q720[0].label, /Source is 720p/);
+  assert.deepEqual(
+    q720.filter((c) => c.group === "audio").map((c) => c.quality),
+    ["mp3", "mp3-320", "audio-original", "flac", "wav"],
+  );
 
-  const q240 = buildQualityChoices(240).map((c) => c.label);
-  assert.deepEqual(q240, ["Video — 240p", "Video — 144p", "Audio — MP3"]);
+  const q240 = buildQualityChoices(240);
+  assert.deepEqual(
+    q240.filter((c) => !c.disabled && c.group === "video").map((c) => c.quality),
+    ["240", "144"],
+  );
+  assert.deepEqual(
+    q240.filter((c) => c.disabled).map((c) => c.quality),
+    ["1080", "720", "480", "360"],
+  );
 
-  const q1080 = buildQualityChoices(1080).map((c) => c.label);
-  assert.deepEqual(q1080, [
-    "Video — 1080p",
-    "Video — 720p",
-    "Video — 360p",
-    "Video — 240p",
-    "Video — 144p",
-    "Audio — MP3",
-  ]);
+  const q1080 = buildQualityChoices(1080);
+  assert.deepEqual(
+    q1080.filter((c) => !c.disabled && c.group === "video").map((c) => c.quality),
+    ["1080", "720", "480", "360", "240", "144"],
+  );
 });
 
 test("part 20: video-only filter excludes GIFs/images/segments and suppresses duplicate browser downloads", async () => {
@@ -5405,9 +5417,202 @@ test("Part 49: resolveWebsiteEstimatedFileSize sums split video+audio for target
   assert.equal(resolveWebsiteEstimatedFileSize(catalog, "bestAvailable"), 25_980_000);
 
   const standaloneSrc = await readFile(new URL("../../src/StandaloneDownloadDialog.tsx", import.meta.url), "utf8");
-  assert.match(standaloneSrc, /resolveWebsiteEstimatedFileSize\(discovered, selectionKey\)/);
+  assert.match(standaloneSrc, /resolveWebsiteEstimatedFileSize\(discovered,\s*(?:selectionKey|resolvedSelection)\)/);
   assert.match(standaloneSrc, /preparing:\s*true/);
 });
+
+test("Part 52: full 1080p-144p ladder with disabled above-source rungs, downscale estimates, and all 5 audio choices", async () => {
+  const {
+    buildWebsiteQualityLadder,
+    buildWebsiteFormatSelection,
+    resolveWebsiteContainerExtension,
+    validateWebsiteDestinationPath,
+  } = await import("../../src/websiteDownload.mjs");
+
+  // 720p source missing 480p -> 1080p disabled with "Source is 720p", 480p marked downscaled
+  const catalog720 = {
+    title: "720p Video",
+    durationSeconds: 100,
+    extractor: "youtube",
+    bestAvailable: true,
+    formats: [
+      { formatId: "136", height: 720, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 20_000_000, requiresSeparateAudio: true },
+      { formatId: "18", height: 360, hasVideo: true, hasAudio: true, videoCodec: "avc1", audioCodec: "mp4a", container: "mp4", fileSize: 7_000_000, requiresSeparateAudio: false },
+      { formatId: "140", height: null, hasVideo: false, hasAudio: true, videoCodec: "none", audioCodec: "mp4a", container: "m4a", fileSize: 2_000_000, requiresSeparateAudio: false },
+    ],
+  };
+
+  const ladder720 = buildWebsiteQualityLadder(catalog720);
+  assert.deepEqual(ladder720.videoRungs.map((r) => r.height), [1080, 720, 480, 360, 240, 144]);
+  assert.equal(ladder720.videoRungs[0].disabled, true);
+  assert.match(ladder720.videoRungs[0].label, /Source is 720p/);
+  assert.equal(ladder720.videoRungs[1].disabled, false);
+  assert.equal(ladder720.videoRungs[1].downscaled, false);
+  assert.equal(ladder720.videoRungs[2].height, 480);
+  assert.equal(ladder720.videoRungs[2].disabled, false);
+  assert.equal(ladder720.videoRungs[2].downscaled, true);
+  assert.ok(ladder720.videoRungs[2].estimatedBytes > 0);
+
+  // All 5 audio choices present with purpose hints, extensions, and valid destinations
+  assert.deepEqual(ladder720.audioChoices.map((a) => a.key), ["mp3", "mp3-320", "audio-original", "flac", "wav"]);
+  assert.equal(buildWebsiteFormatSelection("mp3"), "audioMp3");
+  assert.equal(buildWebsiteFormatSelection("mp3-320"), "audioMp3High");
+  assert.equal(buildWebsiteFormatSelection("audio-original"), "audioOriginal");
+  assert.equal(buildWebsiteFormatSelection("flac"), "audioFlac");
+  assert.equal(buildWebsiteFormatSelection("wav"), "audioWav");
+
+  assert.equal(resolveWebsiteContainerExtension(catalog720, "mp3"), "mp3");
+  assert.equal(resolveWebsiteContainerExtension(catalog720, "mp3-320"), "mp3");
+  assert.equal(resolveWebsiteContainerExtension(catalog720, "audio-original"), "m4a");
+  assert.equal(resolveWebsiteContainerExtension(catalog720, "flac"), "flac");
+  assert.equal(resolveWebsiteContainerExtension(catalog720, "wav"), "wav");
+
+  for (const ext of ["mp4", "webm", "mp3", "m4a", "opus", "flac", "wav"]) {
+    assert.equal(validateWebsiteDestinationPath(`C:\\Downloads\\sample.${ext}`, ext).ok, true);
+  }
+});
+
+test("part 52b: overlay and app use custom Olive & Sand dropdowns with zero native <select> elements", async () => {
+  const contentSrc = await readFile(new URL("../content.js", import.meta.url), "utf8");
+  const appSrc = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
+  const dialogSrc = await readFile(new URL("../../src/DownloadDialogs.tsx", import.meta.url), "utf8");
+  const customSelectSrc = await readFile(new URL("../../src/CustomSelect.tsx", import.meta.url), "utf8");
+
+  assert.equal(/<select[\s>]/i.test(contentSrc), false, "content.js must not render native <select>");
+  assert.equal(/<select[\s>]/i.test(appSrc), false, "App.tsx must not render native <select>");
+  assert.equal(/<select[\s>]/i.test(dialogSrc), false, "DownloadDialogs.tsx must not render native <select>");
+  assert.match(contentSrc, /class="fn-dd quality"/);
+  assert.match(contentSrc, /class="fn-dd format"/);
+  assert.match(contentSrc, /role", "listbox"/);
+  assert.match(contentSrc, /role", "option"/);
+  assert.match(customSelectSrc, /role="listbox"/);
+  assert.match(customSelectSrc, /role="option"/);
+  assert.match(customSelectSrc, /aria-haspopup="listbox"/);
+});
+
+test("part 52c: quality ladder inserts non-standard source height (640p) in sorted order, preserves standard ladders (720p/2160p/240p)", async () => {
+  const {
+    buildWebsiteQualityLadder,
+    buildWebsiteFormatSelection,
+    resolveWebsiteContainerExtension,
+    resolveWebsiteEstimatedFileSize,
+  } = await import("../../src/websiteDownload.mjs");
+
+  const sourcesSrc = await readFile(new URL("../video-sources.js", import.meta.url), "utf8");
+  const ctx = {};
+  new Script(sourcesSrc).runInNewContext(ctx);
+  const { buildQualityChoices } = ctx;
+
+  // 1. Source 640p -> [1080 greyed, 720 greyed, 640 enabled (Source), 480, 360, 240, 144]
+  const ext640 = Array.from(buildQualityChoices(640)).filter((c) => c.group === "video");
+  assert.deepEqual(ext640.map((c) => c.quality), ["1080", "720", "640", "480", "360", "240", "144"]);
+  assert.deepEqual(ext640.map((c) => c.disabled), [true, true, false, false, false, false, false]);
+  assert.equal(ext640[2].label, "Video — 640p (Source)");
+  assert.equal(ext640[2].isSourceRung, true);
+
+  const catalog640 = {
+    title: "640p Reel",
+    durationSeconds: 120,
+    extractor: "facebook",
+    bestAvailable: true,
+    formats: [
+      { formatId: "sd640", height: 640, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 18_000_000, requiresSeparateAudio: true },
+      { formatId: "aud", height: null, hasVideo: false, hasAudio: true, videoCodec: "none", audioCodec: "mp4a", container: "m4a", fileSize: 2_000_000, requiresSeparateAudio: false },
+    ],
+  };
+  const ladder640 = buildWebsiteQualityLadder(catalog640);
+  assert.deepEqual(ladder640.videoRungs.map((r) => r.height), [1080, 720, 640, 480, 360, 240, 144]);
+  assert.deepEqual(ladder640.videoRungs.map((r) => r.disabled), [true, true, false, false, false, false, false]);
+  assert.equal(ladder640.videoRungs[2].label, "640p (Source)");
+  assert.equal(ladder640.videoRungs[2].isSourceRung, true);
+  assert.equal(ladder640.videoRungs[2].downscaled, false);
+  assert.equal(ladder640.videoRungs[2].estimatedBytes, 20_000_000);
+  assert.equal(ladder640.videoRungs[3].height, 480);
+  assert.equal(ladder640.videoRungs[3].downscaled, true);
+  assert.deepEqual(buildWebsiteFormatSelection("640"), { targetHeight: 640 });
+  assert.equal(resolveWebsiteContainerExtension(catalog640, "640"), "mp4");
+  assert.equal(resolveWebsiteEstimatedFileSize(catalog640, "640"), 20_000_000);
+
+  // 2. Source 720p -> standard ladder unchanged (no duplicate 720)
+  const ext720 = Array.from(buildQualityChoices(720)).filter((c) => c.group === "video");
+  assert.deepEqual(ext720.map((c) => c.quality), ["1080", "720", "480", "360", "240", "144"]);
+  assert.deepEqual(ext720.map((c) => c.disabled), [true, false, false, false, false, false]);
+
+  // 3. Source 2160p (4K) -> tops at 1080 (no 2160 rung)
+  const ext4k = Array.from(buildQualityChoices(2160)).filter((c) => c.group === "video");
+  assert.deepEqual(ext4k.map((c) => c.quality), ["1080", "720", "480", "360", "240", "144"]);
+  assert.deepEqual(ext4k.map((c) => c.disabled), [false, false, false, false, false, false]);
+
+  // 4. Source 240p -> 240 enabled, above greyed
+  const ext240 = Array.from(buildQualityChoices(240)).filter((c) => c.group === "video");
+  assert.deepEqual(ext240.map((c) => c.quality), ["1080", "720", "480", "360", "240", "144"]);
+  assert.deepEqual(ext240.map((c) => c.disabled), [true, true, true, true, false, false]);
+});
+
+test("part 52d: File Info always preselects a valid rung, computes rung-specific size, and syncs destination extension without losing user edits", async () => {
+  const {
+    resolveDefaultWebsiteSelection,
+    resolveWebsiteContainerExtension,
+    resolveWebsiteEstimatedFileSize,
+    replaceMediaPathExtension,
+    validateWebsiteDestinationPath,
+  } = await import("../../src/websiteDownload.mjs");
+
+  // 4K split-only catalog (like Bz5BR-ysC9s)
+  const catalog4k = {
+    title: "Long 4K Video",
+    durationSeconds: 3600,
+    extractor: "youtube",
+    bestAvailable: false,
+    formats: [
+      { formatId: "313", height: 2160, hasVideo: true, hasAudio: false, videoCodec: "vp9", audioCodec: "none", container: "webm", fileSize: 914_650_000, requiresSeparateAudio: true },
+      { formatId: "137", height: 1080, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 180_000_000, requiresSeparateAudio: true },
+      { formatId: "135", height: 480, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 45_000_000, requiresSeparateAudio: true },
+      { formatId: "140", height: null, hasVideo: false, hasAudio: true, videoCodec: "none", audioCodec: "mp4a", container: "m4a", fileSize: 12_000_000, requiresSeparateAudio: false },
+    ],
+  };
+
+  // No choice / "bestAvailable" -> preselects 1080 (never "bestAvailable" or unselected)
+  const def4k = resolveDefaultWebsiteSelection(catalog4k, "bestAvailable");
+  assert.equal(def4k, "1080");
+  assert.equal(resolveWebsiteContainerExtension(catalog4k, def4k), "mp4");
+  assert.equal(resolveWebsiteEstimatedFileSize(catalog4k, def4k), 192_000_000); // 1080p + audio, NOT 914 MB 4K!
+
+  // Overlay-chosen 480p is preserved
+  assert.equal(resolveDefaultWebsiteSelection(catalog4k, "480"), "480");
+  assert.equal(resolveWebsiteEstimatedFileSize(catalog4k, "480"), 57_000_000);
+
+  // 640p source with no choice -> preselects 640 (Source)
+  const catalog640 = {
+    title: "640p Clip",
+    durationSeconds: 60,
+    extractor: "facebook",
+    bestAvailable: false,
+    formats: [
+      { formatId: "v640", height: 640, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 15_000_000, requiresSeparateAudio: true },
+      { formatId: "a140", height: null, hasVideo: false, hasAudio: true, videoCodec: "none", audioCodec: "mp4a", container: "m4a", fileSize: 1_500_000, requiresSeparateAudio: false },
+    ],
+  };
+  assert.equal(resolveDefaultWebsiteSelection(catalog640, null), "640");
+  assert.equal(resolveDefaultWebsiteSelection(catalog640, "1080"), "640"); // disabled 1080 falls back to highest enabled 640
+
+  // Extension sync preserves custom folder + user-edited base name
+  const customPath = "D:\\My Videos\\Custom Name.mp4";
+  const mp3Path = replaceMediaPathExtension(customPath, "mp3");
+  assert.equal(mp3Path, "D:\\My Videos\\Custom Name.mp3");
+  assert.equal(validateWebsiteDestinationPath(mp3Path, "mp3").ok, true);
+
+  const flacPath = replaceMediaPathExtension(mp3Path, "flac");
+  assert.equal(flacPath, "D:\\My Videos\\Custom Name.flac");
+  assert.equal(validateWebsiteDestinationPath(flacPath, "flac").ok, true);
+
+  const backToMp4 = replaceMediaPathExtension(flacPath, "mp4");
+  assert.equal(backToMp4, "D:\\My Videos\\Custom Name.mp4");
+  assert.equal(validateWebsiteDestinationPath(backToMp4, "mp4").ok, true);
+});
+
+
+
 
 
 

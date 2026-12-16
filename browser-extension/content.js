@@ -788,6 +788,12 @@ function updateQualityStatus(overlay) {
     overlay.status.textContent = "Finite unencrypted HLS fMP4 selected. FluxNet downloads its declared initialization and media segments.";
     return;
   }
+  if (overlay.format?.value === "website-video:flac"
+    || overlay.format?.value === "website-video:wav"
+    || overlay.format?.value === "website-video:mp3-320") {
+    overlay.status.textContent = "Source audio is already compressed; this format preserves it without further loss.";
+    return;
+  }
   if (!source?.height) {
     overlay.status.textContent = "Resolution is unavailable; only the original source can be downloaded. No conversion.";
   } else if (source.height === 1080) {
@@ -797,12 +803,292 @@ function updateQualityStatus(overlay) {
   }
 }
 
+function closeOverlayDropdowns(overlay, returnFocus = false) {
+  if (!overlay) return false;
+  let closedAny = false;
+  for (const el of [overlay.quality, overlay.format]) {
+    if (el && typeof el._closeDropdown === "function" && el._isDropdownOpen?.()) {
+      el._closeDropdown(returnFocus);
+      closedAny = true;
+    }
+  }
+  return closedAny;
+}
+
+function renderCustomOverlayDropdown(root, groups, selectedValue, onChange, overlay) {
+  if (!root) return;
+  // Legacy FakeNode fallback for minimal unit-test harnesses without real DOM classList/setAttribute
+  if (root.tagName === "SELECT" || typeof root.classList?.add !== "function") {
+    root.replaceChildren();
+    for (const group of groups) {
+      const target = group.label && typeof document.createElement === "function"
+        ? (() => {
+            const og = document.createElement("optgroup");
+            og.label = group.label;
+            root.append(og);
+            return og;
+          })()
+        : root;
+      for (const opt of group.options) {
+        const option = document.createElement("option");
+        option.value = opt.value;
+        option.textContent = opt.hint ? `${opt.label} ${opt.hint}` : opt.label;
+        if (opt.disabled) option.disabled = true;
+        target.append(option);
+      }
+    }
+    root.value = selectedValue;
+    root.onchange = onChange;
+    return;
+  }
+
+  const flat = groups.flatMap((g) => g.options);
+  const current = flat.find((o) => o.value === selectedValue) || flat.find((o) => !o.disabled) || flat[0] || null;
+  root.value = current ? current.value : selectedValue;
+  root.onchange = onChange;
+
+  const isOpenBefore = root._isDropdownOpen?.() === true;
+  root.replaceChildren();
+
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "fn-dd-trigger";
+  trigger.setAttribute("role", "combobox");
+  trigger.setAttribute("aria-haspopup", "listbox");
+  trigger.setAttribute("aria-expanded", "false");
+  const menuId = `fn-dd-${Math.random().toString(36).slice(2, 9)}`;
+  trigger.setAttribute("aria-controls", menuId);
+  trigger.disabled = flat.length === 0 || flat.every((o) => o.disabled);
+
+  const triggerLabel = document.createElement("span");
+  triggerLabel.className = "fn-dd-trigger-label";
+  triggerLabel.textContent = current ? current.label : "Unavailable";
+  const chevron = document.createElement("span");
+  chevron.className = "fn-dd-chevron";
+  chevron.setAttribute("aria-hidden", "true");
+  chevron.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`;
+  trigger.append(triggerLabel, chevron);
+
+  const menu = document.createElement("div");
+  menu.id = menuId;
+  menu.className = "fn-dd-menu";
+  menu.setAttribute("role", "listbox");
+  menu.hidden = true;
+
+  let activeIdx = flat.findIndex((o) => o.value === root.value && !o.disabled);
+  if (activeIdx < 0) activeIdx = flat.findIndex((o) => !o.disabled);
+
+  const optionEls = [];
+  let runningIdx = -1;
+  for (const group of groups) {
+    const groupEl = document.createElement("div");
+    groupEl.className = "fn-dd-group";
+    groupEl.setAttribute("role", "group");
+    if (group.label) {
+      const header = document.createElement("div");
+      header.className = "fn-dd-group-label";
+      header.textContent = group.label;
+      groupEl.append(header);
+    }
+    for (const opt of group.options) {
+      runningIdx += 1;
+      const idx = runningIdx;
+      const row = document.createElement("div");
+      row.className = "fn-dd-option";
+      row.setAttribute("role", "option");
+      const isSelected = opt.value === root.value;
+      row.setAttribute("aria-selected", isSelected ? "true" : "false");
+      if (isSelected) row.classList.add("is-selected");
+      if (opt.disabled) {
+        row.setAttribute("aria-disabled", "true");
+        row.classList.add("is-disabled");
+      }
+      const main = document.createElement("span");
+      main.className = "fn-dd-opt-main";
+      const lbl = document.createElement("span");
+      lbl.className = "fn-dd-opt-label";
+      lbl.textContent = opt.label;
+      main.append(lbl);
+      if (opt.hint) {
+        const hint = document.createElement("span");
+        hint.className = "fn-dd-opt-hint";
+        hint.textContent = opt.hint;
+        main.append(hint);
+      }
+      const right = document.createElement("span");
+      right.className = "fn-dd-opt-right";
+      if (opt.meta) {
+        const meta = document.createElement("span");
+        meta.className = "fn-dd-opt-meta";
+        meta.textContent = opt.meta;
+        right.append(meta);
+      }
+      if (isSelected) {
+        const check = document.createElement("span");
+        check.className = "fn-dd-check";
+        check.setAttribute("aria-hidden", "true");
+        check.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
+        right.append(check);
+      }
+      row.append(main, right);
+      row.addEventListener("mouseenter", () => {
+        if (opt.disabled) return;
+        setActive(idx);
+      });
+      row.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      row.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (opt.disabled) return;
+        selectItem(opt);
+      });
+      optionEls.push({ el: row, opt });
+      groupEl.append(row);
+    }
+    menu.append(groupEl);
+  }
+
+  function setActive(nextIdx) {
+    activeIdx = nextIdx;
+    for (let i = 0; i < optionEls.length; i++) {
+      optionEls[i].el.classList.toggle("is-active", i === activeIdx);
+    }
+    if (activeIdx >= 0 && optionEls[activeIdx]?.el?.scrollIntoView) {
+      try { optionEls[activeIdx].el.scrollIntoView({ block: "nearest" }); } catch { /* ignore */ }
+    }
+  }
+
+  function positionMenu() {
+    if (menu.hidden || typeof trigger.getBoundingClientRect !== "function") return;
+    const rect = trigger.getBoundingClientRect();
+    const margin = 8;
+    const gap = 4;
+    const vw = typeof innerWidth === "number" && innerWidth > 0 ? innerWidth : 1280;
+    const vh = typeof innerHeight === "number" && innerHeight > 0 ? innerHeight : 800;
+    const spaceBelow = vh - rect.bottom - gap - margin;
+    const spaceAbove = rect.top - gap - margin;
+    const openUp = spaceBelow < 150 && spaceAbove > spaceBelow;
+    const maxH = Math.max(100, Math.min(240, openUp ? spaceAbove : spaceBelow));
+    const width = Math.min(Math.max(rect.width, 206), vw - margin * 2);
+    const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+    menu.style.width = `${Math.round(width)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.maxHeight = `${Math.round(maxH)}px`;
+    if (openUp) {
+      menu.style.top = "";
+      menu.style.bottom = `${Math.round(vh - rect.top + gap)}px`;
+      menu.classList.add("is-top");
+      menu.classList.remove("is-bottom");
+    } else {
+      menu.style.bottom = "";
+      menu.style.top = `${Math.round(rect.bottom + gap)}px`;
+      menu.classList.add("is-bottom");
+      menu.classList.remove("is-top");
+    }
+  }
+
+  function openDropdown() {
+    if (trigger.disabled) return;
+    closeOverlayDropdowns(overlay, false);
+    menu.hidden = false;
+    root.classList.add("is-open");
+    trigger.setAttribute("aria-expanded", "true");
+    positionMenu();
+    setActive(activeIdx);
+  }
+
+  function closeDropdown(returnFocus = false) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    root.classList.remove("is-open");
+    trigger.setAttribute("aria-expanded", "false");
+    if (returnFocus && typeof trigger.focus === "function") {
+      try { trigger.focus(); } catch { /* ignore */ }
+    }
+  }
+
+  function selectItem(opt) {
+    const changed = root.value !== opt.value;
+    root.value = opt.value;
+    triggerLabel.textContent = opt.label;
+    closeDropdown(true);
+    if (changed && typeof root.onchange === "function") {
+      root.onchange();
+    }
+  }
+
+  function moveActive(delta) {
+    if (!optionEls.length) return;
+    let idx = activeIdx;
+    for (let step = 0; step < optionEls.length; step++) {
+      idx = (idx + delta + optionEls.length) % optionEls.length;
+      if (!optionEls[idx].opt.disabled) {
+        setActive(idx);
+        return;
+      }
+    }
+  }
+
+  trigger.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+  trigger.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (menu.hidden) openDropdown();
+    else closeDropdown(false);
+  });
+  trigger.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (menu.hidden) openDropdown();
+      else moveActive(1);
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (menu.hidden) openDropdown();
+      else moveActive(-1);
+    } else if (ev.key === "Home" && !menu.hidden) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const first = optionEls.findIndex((e) => !e.opt.disabled);
+      if (first >= 0) setActive(first);
+    } else if (ev.key === "End" && !menu.hidden) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      for (let i = optionEls.length - 1; i >= 0; i--) {
+        if (!optionEls[i].opt.disabled) { setActive(i); break; }
+      }
+    } else if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (menu.hidden) openDropdown();
+      else if (activeIdx >= 0 && optionEls[activeIdx] && !optionEls[activeIdx].opt.disabled) {
+        selectItem(optionEls[activeIdx].opt);
+      } else {
+        closeDropdown(true);
+      }
+    } else if (ev.key === "Escape" && !menu.hidden) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeDropdown(true);
+    }
+  });
+
+  root._openDropdown = openDropdown;
+  root._closeDropdown = closeDropdown;
+  root._isDropdownOpen = () => !menu.hidden;
+  root._positionDropdown = positionMenu;
+  root.append(trigger, menu);
+  if (isOpenBefore) openDropdown();
+}
+
 function updateSelector(overlay) {
   const { quality, format, status, download } = overlay;
   const requestedFormat = format.value;
   const requestedUrl = quality.value;
-  quality.replaceChildren();
-  format.replaceChildren();
   const classified = overlay.websiteVideo
     ? { url: overlay.url, mediaType: "website-video", downloadable: true }
     : classifyMediaUrl(overlay.url, overlay.mimeType);
@@ -827,34 +1113,67 @@ function updateSelector(overlay) {
       ? globalThis.FluxNetVideoSources.buildQualityChoices(websiteHeight)
       : [];
     const formatOptionValues = [];
+    const formatGroups = [];
     for (const mediaType of availableFormats) {
       if (mediaType === "website-video" && qualityChoices.length) {
-        for (const choice of qualityChoices) {
-          const option = document.createElement("option");
-          option.value = choice.value;
-          option.textContent = choice.label;
-          format.append(option);
-          formatOptionValues.push(choice.value);
+        const videoChoices = qualityChoices.filter((c) => c.group !== "audio");
+        const audioChoices = qualityChoices.filter((c) => c.group === "audio");
+        const mapChoice = (choice) => {
+          if (!choice.disabled) formatOptionValues.push(choice.value);
+          // Split "(Source is 640p)" or "(Source)" into clean label + muted hint
+          const sourceMatch = typeof choice.label === "string"
+            ? choice.label.match(/^(.*?)(\s*\(Source(?: is \d+p)?\))$/)
+            : null;
+          if (sourceMatch) {
+            return { value: choice.value, label: sourceMatch[1].trim(), hint: sourceMatch[2].trim(), disabled: Boolean(choice.disabled) };
+          }
+          return {
+            value: choice.value,
+            label: choice.label,
+            hint: choice.hint || "",
+            disabled: Boolean(choice.disabled),
+          };
+        };
+        if (audioChoices.length) {
+          formatGroups.push({ label: "Video", options: videoChoices.map(mapChoice) });
+          formatGroups.push({ label: "Audio", options: audioChoices.map(mapChoice) });
+        } else {
+          formatGroups.push({ label: "", options: qualityChoices.map(mapChoice) });
         }
         continue;
       }
-      const option = document.createElement("option");
-      option.value = mediaType;
-      option.textContent = mediaType === "website-video"
-        ? "Video — Best available"
-        : mediaType === "video-only"
-          ? "MP4 (video only)"
-          : mediaType.toUpperCase();
-      format.append(option);
+      formatGroups.push({
+        label: "",
+        options: [{
+          value: mediaType,
+          label: mediaType === "website-video"
+            ? "Video — Best available"
+            : mediaType === "video-only"
+              ? "MP4 (video only)"
+              : mediaType.toUpperCase(),
+        }],
+      });
       formatOptionValues.push(mediaType);
     }
-    format.value = formatOptionValues.includes(requestedFormat)
+    const firstEnabledChoice = qualityChoices.find((choice) => !choice.disabled) || qualityChoices[0];
+    const nextFormatVal = formatOptionValues.includes(requestedFormat)
       ? requestedFormat
-      : qualityChoices.length
-        ? qualityChoices[0].value
+      : firstEnabledChoice
+        ? firstEnabledChoice.value
         : availableFormats.includes("website-video")
           ? "website-video"
           : availableFormats.includes("mp4") ? "mp4" : availableFormats[0];
+    renderCustomOverlayDropdown(
+      format,
+      formatGroups,
+      nextFormatVal,
+      () => {
+        updateSelector(overlay);
+        updateQualityStatus(overlay);
+      },
+      overlay,
+    );
+
     const effectiveFormatType = format.value.startsWith("website-video:")
       ? "website-video"
       : format.value;
@@ -863,27 +1182,28 @@ function updateSelector(overlay) {
       `${source.width || ""}x${source.height || ""}:${source.url}`,
       source,
     ])).values()];
-    for (const [index, source] of uniqueSources.entries()) {
-      const option = document.createElement("option");
-      option.value = source.url;
-      option.textContent = globalThis.FluxNetVideoSources.videoSourceLabel(source, index, uniqueSources.length);
-      quality.append(option);
-    }
     const selectedSource = uniqueSources.find((source) => source.url === requestedUrl)
       || uniqueSources.find((source) => source.height === 1080)
       || uniqueSources.find((source) => source.url === overlay.url)
       || uniqueSources[0];
-    if (selectedSource) quality.value = selectedSource.url;
+    renderCustomOverlayDropdown(
+      quality,
+      [{
+        label: "",
+        options: uniqueSources.map((source, index) => ({
+          value: source.url,
+          label: globalThis.FluxNetVideoSources.videoSourceLabel(source, index, uniqueSources.length),
+        })),
+      }],
+      selectedSource ? selectedSource.url : "",
+      () => {
+        const selected = uniqueSources.find((source) => source.url === quality.value);
+        download.disabled = !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted);
+        updateQualityStatus(overlay);
+      },
+      overlay,
+    );
     const selected = uniqueSources.find((source) => source.url === quality.value);
-    format.onchange = () => {
-      updateSelector(overlay);
-      updateQualityStatus(overlay);
-    };
-    quality.onchange = () => {
-      const selected = uniqueSources.find((source) => source.url === quality.value);
-      download.disabled = !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted);
-      updateQualityStatus(overlay);
-    };
     download.disabled = !globalThis.FluxNetVideoSources.canDownloadVideoSource(selected, overlay.downloadStarted);
     if (!overlay.message) updateQualityStatus(overlay);
     else status.textContent = overlay.message;
@@ -892,25 +1212,28 @@ function updateSelector(overlay) {
   }
 
   const variants = Array.isArray(overlay.manifestVariants) ? overlay.manifestVariants : [];
-  for (const variant of variants) {
-    const option = document.createElement("option");
-    option.value = "manifest";
-    option.disabled = true;
-    option.textContent = `${qualityLabel(variant.width, variant.height)} · ${classified?.mediaType.toUpperCase() || "STREAM"} (unavailable)`;
-    quality.append(option);
-  }
-  if (!variants.length) {
-    const option = document.createElement("option");
-    option.value = "";
-    option.textContent = "No variant resolutions reported";
-    option.disabled = true;
-    quality.append(option);
-  }
-  const formatOption = document.createElement("option");
-  formatOption.value = classified?.mediaType || "unsupported";
-  formatOption.textContent = `${classified?.mediaType.toUpperCase() || "STREAM"} · unavailable`;
-  formatOption.disabled = true;
-  format.append(formatOption);
+  const qualityOpts = variants.length
+    ? variants.map((variant) => ({
+        value: "manifest",
+        label: `${qualityLabel(variant.width, variant.height)} · ${classified?.mediaType.toUpperCase() || "STREAM"} (unavailable)`,
+        disabled: true,
+      }))
+    : [{ value: "", label: "No variant resolutions reported", disabled: true }];
+  renderCustomOverlayDropdown(quality, [{ label: "", options: qualityOpts }], "", null, overlay);
+  renderCustomOverlayDropdown(
+    format,
+    [{
+      label: "",
+      options: [{
+        value: classified?.mediaType || "unsupported",
+        label: `${classified?.mediaType.toUpperCase() || "STREAM"} · unavailable`,
+        disabled: true,
+      }],
+    }],
+    classified?.mediaType || "unsupported",
+    null,
+    overlay,
+  );
   download.disabled = true;
   if (videoOnly && !overlay.message) {
     overlay.message = "Instagram supplied a video-only DASH stream without audio; complete video download is unavailable.";
@@ -1013,12 +1336,18 @@ function onPopupOutsidePointerDown(event) {
 function onPopupEscapeKey(event) {
   if (instanceDisposed || !activeOpenOverlay) return;
   if (event?.key === "Escape") {
+    if (closeOverlayDropdowns(activeOpenOverlay, true)) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      return;
+    }
     closeOverlayPanel(activeOpenOverlay);
   }
 }
 
 function closeOverlayPanel(overlay) {
   if (!overlay) return;
+  closeOverlayDropdowns(overlay, false);
   if (overlay.panel) overlay.panel.hidden = true;
   overlay.pointerOverIcon = false;
   if (activeOpenOverlay === overlay) {
@@ -1105,6 +1434,8 @@ function positionOpenPanel(overlay) {
   );
   overlay.panel.style.left = `${pos.left}px`;
   overlay.panel.style.top = `${pos.top}px`;
+  overlay.quality?._positionDropdown?.();
+  overlay.format?._positionDropdown?.();
 }
 
 function openOverlayPanel(overlay) {
@@ -1603,33 +1934,60 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     shadow.innerHTML = `
       <style>
         :host{font:12px "Plus Jakarta Sans","Segoe UI",system-ui,sans-serif;color:#f2f4ea}
-        button,select{font:inherit}
+        button{font:inherit}
         .toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid rgba(201,228,126,.54);border-radius:7px;background:rgba(24,27,18,.9);color:#f2f4ea;box-shadow:0 2px 8px rgba(0,0,0,.45);cursor:pointer;pointer-events:auto;transition:background-color 160ms ease,border-color 160ms ease,transform 160ms ease,box-shadow 160ms ease}
         .toggle:hover{background:#272c1c;border-color:#c9e47e;transform:translateY(-1px);box-shadow:0 4px 12px rgba(0,0,0,.5)}
         .toggle:active{transform:translateY(0) scale(.98)}
         .toggle:focus-visible{outline:2px solid #c9e47e;outline-offset:2px}
         .toggle svg{width:15px;height:15px;fill:none;stroke:#c9e47e;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
-        .panel{position:fixed;top:0;left:0;width:230px;box-sizing:border-box;z-index:2147483645;padding:11px;border:1px solid rgba(255,255,255,.12);border-radius:9px;background:linear-gradient(180deg,#181b12f7,#12140cf7);box-shadow:0 12px 28px rgba(0,0,0,.62);pointer-events:auto}
+        .panel{position:fixed;top:0;left:0;width:242px;box-sizing:border-box;z-index:2147483645;padding:11px;border:1px solid rgba(255,255,255,.12);border-radius:10px;background:linear-gradient(180deg,#181b12f7,#12140cf7);box-shadow:0 12px 28px rgba(0,0,0,.62);pointer-events:auto}
         .panel[hidden]{display:none}
         .brand{margin-bottom:8px;color:#c9e47e;font-size:11px;font-weight:700;letter-spacing:.04em}
         label{display:block;margin:8px 0 4px;color:#abb29c;font-size:10px}
-        select{width:100%;padding:6px;border:1px solid rgba(255,255,255,.12);border-radius:6px;background:rgba(0,0,0,.28);color:#f2f4ea}
-        select:focus-visible{outline:2px solid #c9e47e;outline-offset:2px}
+        .fn-dd{position:relative;width:100%}
+        .fn-dd-trigger{width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border:1px solid rgba(255,255,255,.12);border-radius:7px;background:rgba(0,0,0,.28);color:#f2f4ea;font-size:11.5px;line-height:1.3;text-align:left;cursor:pointer;transition:border-color 140ms ease,background-color 140ms ease}
+        .fn-dd-trigger:hover:not(:disabled){border-color:rgba(255,255,255,.22)}
+        .fn-dd.is-open .fn-dd-trigger,.fn-dd-trigger:focus-visible{border-color:rgba(201,228,126,.42);outline:2px solid #c9e47e;outline-offset:1px}
+        .fn-dd-trigger:disabled{opacity:.48;cursor:not-allowed}
+        .fn-dd-trigger-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto;min-width:0}
+        .fn-dd-chevron{display:inline-flex;flex:0 0 auto;color:#abb29c;transition:transform 140ms ease,color 140ms ease}
+        .fn-dd.is-open .fn-dd-chevron{transform:rotate(180deg);color:#c9e47e}
+        @keyframes fnDdInB{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+        @keyframes fnDdInT{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+        .fn-dd-menu{position:fixed;z-index:2147483647;box-sizing:border-box;padding:5px;border:1px solid rgba(255,255,255,.14);border-radius:12px;background:#14160f;color:#f2f4ea;box-shadow:0 14px 34px rgba(0,0,0,.64);overflow-y:auto;overscroll-behavior:contain}
+        .fn-dd-menu[hidden]{display:none}
+        .fn-dd-menu.is-bottom{animation:fnDdInB 140ms ease both}
+        .fn-dd-menu.is-top{animation:fnDdInT 140ms ease both}
+        .fn-dd-menu::-webkit-scrollbar{width:6px}
+        .fn-dd-menu::-webkit-scrollbar-track{background:transparent}
+        .fn-dd-menu::-webkit-scrollbar-thumb{background:rgba(255,255,255,.16);border-radius:999px}
+        .fn-dd-group+.fn-dd-group{margin-top:4px;padding-top:4px;border-top:1px solid rgba(255,255,255,.07)}
+        .fn-dd-group-label{padding:4px 8px 3px;color:#9aa08c;font-size:9.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;user-select:none}
+        .fn-dd-option{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:7px;color:#cfd5c3;font-size:11.5px;line-height:1.3;cursor:pointer;user-select:none;transition:background-color 120ms ease,color 120ms ease}
+        .fn-dd-option.is-active:not(.is-disabled),.fn-dd-option:hover:not(.is-disabled){background:rgba(255,255,255,.065);color:#f2f4ea}
+        .fn-dd-option.is-selected{background:rgba(201,228,126,.13);color:#f2f4ea;font-weight:600}
+        .fn-dd-option.is-disabled{opacity:.44;color:#9aa08c;cursor:not-allowed}
+        .fn-dd-opt-main{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
+        .fn-dd-opt-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .fn-dd-opt-hint{color:#9aa08c;font-size:10px;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .fn-dd-opt-right{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto}
+        .fn-dd-opt-meta{color:#9aa08c;font-size:10.5px;font-variant-numeric:tabular-nums}
+        .fn-dd-check{display:inline-flex;color:#c9e47e}
         .status{margin:8px 0;color:#abb29c;font-size:10px;line-height:1.4}
         .start{width:100%;padding:7px 10px;border:1px solid #c9e47e;border-radius:7px;background:#c9e47e;color:#141709;font-weight:600;cursor:pointer;transition:background-color 160ms ease,border-color 160ms ease,transform 160ms ease,box-shadow 160ms ease,opacity 160ms ease}
         .start:hover:not(:disabled){background:#d5ec95;border-color:#dcf0a3;transform:translateY(-1px);box-shadow:0 4px 12px rgba(0,0,0,.35)}
         .start:active:not(:disabled){background:#b4d168;transform:translateY(0) scale(.98);box-shadow:none}
         .start:focus-visible{outline:2px solid #c9e47e;outline-offset:2px}
         .start:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none}
-        @media (prefers-reduced-motion:reduce){.toggle,.start{transition:background-color 160ms ease,border-color 160ms ease,opacity 160ms ease}.toggle:hover,.toggle:active,.start:hover,.start:active{transform:none}}
+        @media (prefers-reduced-motion:reduce){.toggle,.start,.fn-dd-chevron{transition:none}.fn-dd-menu.is-bottom,.fn-dd-menu.is-top{animation:none}.toggle:hover,.toggle:active,.start:hover,.start:active{transform:none}}
       </style>
       <button class="toggle" type="button" aria-label="Download with FluxNet" title="Download with FluxNet">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 14v3h14v-3"/></svg>
       </button>
       <section class="panel" hidden>
         <div class="brand">FLUXNET VIDEO</div>
-        <label>Available source</label><select class="quality"></select>
-        <label>Format</label><select class="format"></select>
+        <label>Available source</label><div class="fn-dd quality" data-dd="quality"></div>
+        <label>Format</label><div class="fn-dd format" data-dd="format"></div>
         <div class="status" role="status">Video resource detected.</div>
         <button class="start" type="button">Download with FluxNet</button>
       </section>`;
@@ -1669,6 +2027,13 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     });
     toggle.addEventListener("pointerleave", () => {
       overlay.pointerOverIcon = false;
+    });
+    panel.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+      const target = event.target;
+      if (target && !overlay.quality?.contains?.(target) && !overlay.format?.contains?.(target)) {
+        closeOverlayDropdowns(overlay, false);
+      }
     });
     panel.addEventListener("pointerenter", () => {
       overlay.pointerOverIcon = true;

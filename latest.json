@@ -1,10 +1,10 @@
 {
     "platforms": {
         "windows-x86_64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOTZtd1JtUU5tTWM3Z0dRM3ZZWGJTaWZPZVllYVMySHN3cHpRYkU5ekhwclFELzZvVE9iVUFHS0wxcVVUOWw0bVdGYmdoKzZsYjlJSnJXNEF0Y0JqN0FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzkzMDI2CWZpbGU6Rmx1eE5ldF8wLjEuN194NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjcKaWppdXdDaXpxTkZINlhGMmRlaW5LbzdKWFNjWDdxTlZJZ0pFemR0WmhncEx2emZ6NHh2ei9UM05NR0IySWxQeS9vRDE1Y2VXdmhjOUN5QlF3bURaRGc9PQo=",
-            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.1.7/FluxNet_0.1.7_x64-setup.exe"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRa1F1SkxTTVdvOTVnUjZ6RlgzSWsySWZJYW15aWZkTTNlNEc1U0VyNHdxbFpuRktRWWpJc0wrYmd3Qk9ONXdnZCtRU2VjY0I5NWdnQWFpZVMyRXlSdHZTZTZyeUJBUndJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDA1MDMzCWZpbGU6Rmx1eE5ldF8wLjIuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjAKL0tmby9wdGxQcUZMYU0xRUFzd3JONVFVVnh4TWRCTkVYa3ZpQ2RKTHFUTkhibHA2bHZZS3dadVViQ1BVSUFzUUdLb25Xd2lmYzNRTUh0R0xEa2tZQ0E9PQo=",
+            "url": "https://github.com/imranahmed612/fluxnet-app/releases/download/v0.2.0/FluxNet_0.2.0_x64-setup.exe"
         }
     },
-    "version": "0.1.7",
-    "notes": "FluxNet v0.1.7 — fix: large and multi-language videos no longer fail discovery (raised metadata/stdout limit to 32 MiB and info-JSON cache to 16 MiB/entry with graceful no-cache fallback; excess format lists capped instead of failing)."
+    "version": "0.2.0",
+    "notes": "FluxNet v0.2.0 — Olive & Sand minimal 3-section UI with Plus Jakarta Sans; full quality ladder (1080p-144p + exact source rung) with 5 audio formats and custom Olive & Sand dropdowns; smart defaults (remembered quality, duplicate detection, optional auto-sort folders); live system tray download speed; Live Connections table and light-theme polish."
 }

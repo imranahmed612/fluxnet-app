@@ -1602,24 +1602,26 @@ function addPlayerOverlay(video, url, mimeType = "", metadata = {}) {
     const shadow = host.attachShadow({ mode: "closed" });
     shadow.innerHTML = `
       <style>
-        :host{font:12px "Segoe UI",sans-serif;color:#e5f6f7}
+        :host{font:12px "Plus Jakarta Sans","Segoe UI",system-ui,sans-serif;color:#f2f4ea}
         button,select{font:inherit}
-        .toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid #45c5cf;border-radius:7px;background:#0b1521d9;color:#d9fbfc;box-shadow:0 2px 8px #0007;cursor:pointer;pointer-events:auto;transition:background 140ms ease,border-color 140ms ease,transform 80ms ease}
-        .toggle:hover{background:#12313a;border-color:#7beaf2}
-        .toggle:active{transform:translateY(1px)}
-        .toggle:focus-visible{outline:2px solid #53d2df;outline-offset:2px}
-        .toggle svg{width:15px;height:15px;fill:none;stroke:#67e3e5;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-        .panel{position:fixed;top:0;left:0;width:230px;box-sizing:border-box;z-index:2147483645;padding:11px;border:1px solid #294452;border-radius:9px;background:#0b111cf5;box-shadow:0 8px 28px #000b;pointer-events:auto}
+        .toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid rgba(201,228,126,.54);border-radius:7px;background:rgba(24,27,18,.9);color:#f2f4ea;box-shadow:0 2px 8px rgba(0,0,0,.45);cursor:pointer;pointer-events:auto;transition:background-color 160ms ease,border-color 160ms ease,transform 160ms ease,box-shadow 160ms ease}
+        .toggle:hover{background:#272c1c;border-color:#c9e47e;transform:translateY(-1px);box-shadow:0 4px 12px rgba(0,0,0,.5)}
+        .toggle:active{transform:translateY(0) scale(.98)}
+        .toggle:focus-visible{outline:2px solid #c9e47e;outline-offset:2px}
+        .toggle svg{width:15px;height:15px;fill:none;stroke:#c9e47e;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+        .panel{position:fixed;top:0;left:0;width:230px;box-sizing:border-box;z-index:2147483645;padding:11px;border:1px solid rgba(255,255,255,.12);border-radius:9px;background:linear-gradient(180deg,#181b12f7,#12140cf7);box-shadow:0 12px 28px rgba(0,0,0,.62);pointer-events:auto}
         .panel[hidden]{display:none}
-        .brand{margin-bottom:8px;color:#67e3e5;font-size:11px;font-weight:700;letter-spacing:.04em}
-        label{display:block;margin:8px 0 4px;color:#aab8c8;font-size:10px}
-        select{width:100%;padding:6px;border:1px solid #35485b;border-radius:5px;background:#101b29;color:#e5f6f7}
-        .status{margin:8px 0;color:#aab8c8;font-size:10px;line-height:1.4}
-        .start{width:100%;padding:7px 10px;border:1px solid rgba(103,227,229,.45);border-radius:6px;background:#36b8c2;color:#04161a;font-weight:700;cursor:pointer;transition:background 140ms ease,border-color 140ms ease,transform 80ms ease,opacity 140ms ease}
-        .start:hover:not(:disabled){background:#4fd0da;border-color:#84eff7}
-        .start:active:not(:disabled){background:#2aa2ac;transform:translateY(1px)}
-        .start:focus-visible{outline:2px solid #67e3e5;outline-offset:2px}
-        .start:disabled{opacity:.42;filter:grayscale(.3);cursor:not-allowed;transform:none}
+        .brand{margin-bottom:8px;color:#c9e47e;font-size:11px;font-weight:700;letter-spacing:.04em}
+        label{display:block;margin:8px 0 4px;color:#abb29c;font-size:10px}
+        select{width:100%;padding:6px;border:1px solid rgba(255,255,255,.12);border-radius:6px;background:rgba(0,0,0,.28);color:#f2f4ea}
+        select:focus-visible{outline:2px solid #c9e47e;outline-offset:2px}
+        .status{margin:8px 0;color:#abb29c;font-size:10px;line-height:1.4}
+        .start{width:100%;padding:7px 10px;border:1px solid #c9e47e;border-radius:7px;background:#c9e47e;color:#141709;font-weight:600;cursor:pointer;transition:background-color 160ms ease,border-color 160ms ease,transform 160ms ease,box-shadow 160ms ease,opacity 160ms ease}
+        .start:hover:not(:disabled){background:#d5ec95;border-color:#dcf0a3;transform:translateY(-1px);box-shadow:0 4px 12px rgba(0,0,0,.35)}
+        .start:active:not(:disabled){background:#b4d168;transform:translateY(0) scale(.98);box-shadow:none}
+        .start:focus-visible{outline:2px solid #c9e47e;outline-offset:2px}
+        .start:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none}
+        @media (prefers-reduced-motion:reduce){.toggle,.start{transition:background-color 160ms ease,border-color 160ms ease,opacity 160ms ease}.toggle:hover,.toggle:active,.start:hover,.start:active{transform:none}}
       </style>
       <button class="toggle" type="button" aria-label="Download with FluxNet" title="Download with FluxNet">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 14v3h14v-3"/></svg>

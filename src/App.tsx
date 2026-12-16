@@ -1,4 +1,31 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  Activity,
+  ArrowRight,
+  Check,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Gauge,
+  Globe,
+  LayoutDashboard,
+  Link,
+  Network,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  Shield,
+  Signal,
+  SlidersHorizontal,
+  Trash2,
+  TrendingUp,
+  Upload,
+  Video,
+  X,
+} from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -10,7 +37,6 @@ import {
   buildWebsiteFormatSelection,
   canRetryDownloadDirectly,
   formatDiscoveredFormatDetails,
-  formatWebsiteMediaBadge,
   resolveWebsiteContainerExtension,
   resolveWebsiteEstimatedFileSize,
   formatWebsiteDiscoveryError,
@@ -306,120 +332,31 @@ type IconProps = {
 };
 
 const navigation: { label: string; icon: IconName }[] = [
-  { label: "Dashboard", icon: "dashboard" },
-  { label: "Network Interfaces", icon: "interfaces" },
-  { label: "BDIX Analysis", icon: "analysis" },
-  { label: "Network Monitoring", icon: "monitor" },
-  { label: "Download Manager", icon: "download" },
+  { label: "Downloads", icon: "download" },
+  { label: "Network", icon: "monitor" },
   { label: "Settings", icon: "settings" },
 ];
 
-function Icon({ name, size = 20 }: IconProps) {
-  const paths: Record<IconName, ReactNode> = {
-    dashboard: (
-      <>
-        <rect x="3" y="3" width="7" height="7" rx="1.5" />
-        <rect x="14" y="3" width="7" height="7" rx="1.5" />
-        <rect x="3" y="14" width="7" height="7" rx="1.5" />
-        <rect x="14" y="14" width="7" height="7" rx="1.5" />
-      </>
-    ),
-    interfaces: (
-      <>
-        <rect x="3" y="4" width="18" height="13" rx="2" />
-        <path d="M8 21h8M12 17v4M7 9h3M7 13h7M17 9h.01" />
-      </>
-    ),
-    speed: (
-      <>
-        <path d="M4.93 19a9 9 0 1 1 14.14 0" />
-        <path d="m12 13 4-4M7 19h10" />
-        <circle cx="12" cy="13" r="1" />
-      </>
-    ),
-    analysis: (
-      <>
-        <path d="M3 3v18h18M7 14l4-4 4 3 6-7" />
-        <path d="M17 6h4v4" />
-      </>
-    ),
-    monitor: (
-      <>
-        <path d="M3 12h4l2.2-6 4.2 12 2.2-6H21" />
-        <path d="M4 20h16" />
-      </>
-    ),
-    settings: (
-      <>
-        <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" />
-        <path d="m19.4 15 .1.1a1.8 1.8 0 1 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .9v.2a1.8 1.8 0 1 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.9l-.1.1a1.8 1.8 0 1 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.9-3H3.7a1.8 1.8 0 1 1 0-3.6h.2a1.8 1.8 0 0 0 .9-3l-.1-.1a1.8 1.8 0 1 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.9v-.2a1.8 1.8 0 1 1 3.6 0v.2a1.8 1.8 0 0 0 3 .9l.1-.1a1.8 1.8 0 1 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .9 3h.2a1.8 1.8 0 1 1 0 3.6h-.2a1.8 1.8 0 0 0-.9 3Z" />
-      </>
-    ),
-    globe: (
-      <>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
-      </>
-    ),
-    download: (
-      <>
-        <path d="M12 3v12m0 0 4-4m-4 4-4-4" />
-        <path d="M5 17v3h14v-3" />
-      </>
-    ),
-    video: (
-      <>
-        <rect x="3" y="5" width="13" height="14" rx="2" />
-        <path d="m16 10 5-3v10l-5-3" />
-      </>
-    ),
-    upload: (
-      <>
-        <path d="M12 15V3m0 0L8 7m4-4 4 4" />
-        <path d="M5 17v3h14v-3" />
-      </>
-    ),
-    latency: (
-      <>
-        <path d="M3 12h4l3-8 4 16 3-8h4" />
-      </>
-    ),
-    packet: (
-      <>
-        <path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z" />
-        <path d="M9 12h6" />
-      </>
-    ),
-    arrow: <path d="M5 12h14m-6-6 6 6-6 6" />,
-    signal: (
-      <>
-        <path d="M3 20h18M6 16v-3M10 16V9M14 16V5M18 16V2" />
-      </>
-    ),
-    chevron: <path d="m9 18 6-6-6-6" />,
-    refresh: (
-      <>
-        <path d="M20 7v5h-5M4 17v-5h5" />
-        <path d="M5.5 9a7 7 0 0 1 11.6-2L20 12M4 12l2.9 5a7 7 0 0 0 11.6-2" />
-      </>
-    ),
-  };
-
-  return (
-    <svg
-      aria-hidden="true"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      {paths[name]}
-    </svg>
-  );
+function Icon({ name, size = 18 }: IconProps) {
+  const props = { size, strokeWidth: 1.75, "aria-hidden": true as const };
+  switch (name) {
+    case "dashboard": return <LayoutDashboard {...props} />;
+    case "interfaces": return <Network {...props} />;
+    case "speed": return <Gauge {...props} />;
+    case "analysis": return <TrendingUp {...props} />;
+    case "monitor": return <Activity {...props} />;
+    case "settings": return <Settings {...props} />;
+    case "globe": return <Globe {...props} />;
+    case "download": return <Download {...props} />;
+    case "video": return <Video {...props} />;
+    case "upload": return <Upload {...props} />;
+    case "latency": return <Activity {...props} />;
+    case "packet": return <Shield {...props} />;
+    case "arrow": return <ArrowRight {...props} />;
+    case "signal": return <Signal {...props} />;
+    case "chevron": return <ChevronRight {...props} />;
+    case "refresh": return <RefreshCw {...props} />;
+  }
 }
 
 function BrandMark() {
@@ -447,14 +384,13 @@ function Sidebar({
         aria-disabled={navigationDisabled}
         onClick={(event) => {
           event.preventDefault();
-          if (!navigationDisabled) onNavigate("Dashboard");
+          if (!navigationDisabled) onNavigate("Downloads");
         }}
       >
         <BrandMark />
         <span className="brand-name">flux<span>net</span></span>
       </a>
 
-      <div className="sidebar-label">WORKSPACE</div>
       <nav className="navigation" aria-label="Main navigation">
         {navigation.map((item) => (
           <button
@@ -464,7 +400,7 @@ function Sidebar({
             disabled={navigationDisabled}
             type="button"
           >
-            <Icon name={item.icon} size={19} />
+            <Icon name={item.icon} size={18} />
             <span>{item.label}</span>
             {activePage === item.label && <span className="active-indicator" />}
           </button>
@@ -472,17 +408,9 @@ function Sidebar({
       </nav>
 
       <div className="sidebar-bottom">
-        <div className="sidebar-status">
-          <span className="status-orb" />
-          <div>
-            <strong>Network interfaces</strong>
-            <span>{interfaceSummary}</span>
-          </div>
-        </div>
         <div className="sidebar-footer">
-          <span>FLUXNET DESKTOP</span>
-          <span>v{installedVersion ?? "..."}</span>
-          <span className="sidebar-credit">Developed by Imran</span>
+          <span>FluxNet v{installedVersion ?? "..."}</span>
+          <span className="sidebar-credit">{interfaceSummary}</span>
         </div>
       </div>
     </aside>
@@ -785,7 +713,7 @@ function QuickActions({ onNavigate }: { onNavigate: (page: string) => void }) {
   );
 }
 
-function Dashboard({
+export function _UnusedLegacyDashboard({
   onNavigate,
   interfaces,
   isLoading,
@@ -909,7 +837,7 @@ function Dashboard({
   );
 }
 
-function ComingSoon({ page }: { page: string }) {
+export function _UnusedLegacyComingSoon({ page }: { page: string }) {
   const active = navigation.find((item) => item.label === page);
   return (
     <section className="coming-soon">
@@ -3052,6 +2980,8 @@ function DownloadManagerPage({
   });
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<{ kind: "success" | "cancelled" | "error"; message: string } | null>(null);
+  const [inputMode, setInputMode] = useState<"direct" | "website">("direct");
+  const [showLimits, setShowLimits] = useState(false);
 
   const upsertEntry = useCallback((incoming: DownloadEntry) => {
     setEntries((current) => {
@@ -3264,101 +3194,162 @@ function DownloadManagerPage({
     entry.status === "queued" || entry.status === "downloading"
   )).length;
   const completedCount = entries.filter((entry) => entry.status === "completed").length;
+  const totalSpeedBps = entries.reduce(
+    (sum, entry) => (entry.status === "downloading" ? sum + Math.max(0, entry.speedBytesPerSecond || 0) : sum),
+    0,
+  );
+  const formattedTotalSpeed = totalSpeedBps >= 1_000_000
+    ? `${(totalSpeedBps / 1_000_000).toFixed(2)} MB/s`
+    : totalSpeedBps >= 1_000
+      ? `${(totalSpeedBps / 1_000).toFixed(0)} KB/s`
+      : "0.0 MB/s";
   const sortedEntries = [...entries].sort((a, b) => b.createdAtMs - a.createdAtMs);
 
   return (
-    <div className="page download-page">
-      <header className="page-header">
-        <div>
-          <div className="eyebrow">FILE TRANSFERS</div>
-          <h1>Download Manager</h1>
-          <p>Stream HTTP and HTTPS files to a location you choose. Downloads are never opened automatically.</p>
+    <div className="page download-page downloads-home">
+      <header className="dl-topbar">
+        <div className="dl-topbar-left">
+          <h1 className="dl-topbar-title">Downloads</h1>
+          <span className="dl-topbar-count tabular-nums">
+            {activeCount > 0 ? `${activeCount} active` : `${entries.length} total`}
+          </span>
         </div>
-        <button className="refresh-button" type="button" onClick={() => void refresh()} disabled={loading}>
-          <Icon name="refresh" size={14} />
-          {loading ? "Loading" : "Refresh"}
-        </button>
+        <div className="dl-topbar-right">
+          <span
+            className={`dl-topbar-speed${totalSpeedBps > 0 ? "" : " is-idle"}`}
+            title="Live combined download speed"
+          >
+            <Download size={14} strokeWidth={1.75} aria-hidden="true" />
+            {formattedTotalSpeed}
+          </span>
+          <button
+            className="dl-icon-btn"
+            type="button"
+            title="Download limits & notifications"
+            aria-label="Download limits and notifications"
+            aria-expanded={showLimits}
+            onClick={() => setShowLimits((open) => !open)}
+          >
+            <SlidersHorizontal size={17} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <button
+            className="dl-icon-btn"
+            type="button"
+            title="Refresh downloads"
+            aria-label="Refresh downloads"
+            onClick={() => void refresh()}
+            disabled={loading}
+          >
+            <RefreshCw size={17} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
       </header>
 
-      <section className="panel download-add-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">NEW DOWNLOAD</div>
-            <h2>Download a file</h2>
-          </div>
-          <span className="download-queue-count">{activeCount} active</span>
-        </div>
-        <form className="download-form" onSubmit={(event) => void startDownload(event)}>
-          <label htmlFor="download-url">HTTP or HTTPS URL</label>
-          <div className="download-form-row">
-            <input
-              id="download-url"
-              type="url"
-              inputMode="url"
-              maxLength={8192}
-              autoComplete="url"
-              placeholder="https://example.com/file.zip"
-              value={url}
-              onChange={(event) => setUrl(event.currentTarget.value)}
-              required
-            />
-            <button className="test-connection-button" type="submit" disabled={!url.trim()}>
-              <Icon name="download" size={16} />
-              Choose destination
+      <section className="dl-paste-bar" aria-label="Add download">
+        {inputMode === "direct" ? (
+          <form className="dl-paste-row" onSubmit={(event) => void startDownload(event)}>
+            <div className="dl-paste-input-wrap">
+              <span className="dl-paste-input-icon"><Link size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <input
+                id="download-url"
+                className="dl-paste-input"
+                type="url"
+                inputMode="url"
+                maxLength={8192}
+                autoComplete="url"
+                placeholder="Paste a direct file URL (https://example.com/file.zip)"
+                aria-label="Direct file URL"
+                value={url}
+                onChange={(event) => setUrl(event.currentTarget.value)}
+                required
+              />
+            </div>
+            <button className="fn-btn-primary dl-paste-btn" type="submit" disabled={!url.trim()}>
+              <Download size={16} strokeWidth={1.75} aria-hidden="true" />
+              Download
             </button>
-          </div>
-          <p>FluxNet verifies TLS normally, follows HTTP redirects, and streams data to a partial file before committing it.</p>
-        </form>
-      </section>
-
-      <section className="panel download-website-panel" aria-labelledby="website-download-heading">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">WEBSITE VIDEO DOWNLOAD</div>
-            <h2 id="website-download-heading">Website Video Download</h2>
-          </div>
-          <span className="download-queue-count">Muxed MP4 / WebM · Public URLs only</span>
-        </div>
-        <form className="download-form" onSubmit={(event) => void discoverWebsiteVideo(event)}>
-          <label htmlFor="website-download-url">Public video page URL</label>
-          <div className="download-form-row">
-            <input
-              id="website-download-url"
-              type="url"
-              inputMode="url"
-              maxLength={8192}
-              autoComplete="url"
-              placeholder="https://example.com/watch?v=..."
-              value={websiteUrl}
-              disabled={websiteDiscovering || websiteQueueing}
-              onChange={(event) => {
-                const nextValue = event.currentTarget.value;
-                setWebsiteUrl(nextValue);
-                setWebsiteError(null);
-                if (discoveredWebsiteUrl && nextValue.trim() !== discoveredWebsiteUrl) {
-                  setWebsiteDiscovery(null);
-                  setDiscoveredWebsiteUrl(null);
-                }
-              }}
-              required
-            />
+          </form>
+        ) : (
+          <form className="dl-paste-row" onSubmit={(event) => void discoverWebsiteVideo(event)}>
+            <div className="dl-paste-input-wrap">
+              <span className="dl-paste-input-icon"><Video size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <input
+                id="website-download-url"
+                className="dl-paste-input"
+                type="url"
+                inputMode="url"
+                maxLength={8192}
+                autoComplete="url"
+                placeholder="Paste a public video page URL (https://youtube.com/watch?v=...)"
+                aria-label="Website video page URL"
+                value={websiteUrl}
+                disabled={websiteDiscovering || websiteQueueing}
+                onChange={(event) => {
+                  const nextValue = event.currentTarget.value;
+                  setWebsiteUrl(nextValue);
+                  setWebsiteError(null);
+                  if (discoveredWebsiteUrl && nextValue.trim() !== discoveredWebsiteUrl) {
+                    setWebsiteDiscovery(null);
+                    setDiscoveredWebsiteUrl(null);
+                  }
+                }}
+                required
+              />
+            </div>
             <button
-              className="test-connection-button"
+              className="fn-btn-primary dl-paste-btn"
               type="submit"
               disabled={websiteDiscovering || websiteQueueing || !websiteUrl.trim()}
             >
-              <Icon name="video" size={16} />
+              <Video size={16} strokeWidth={1.75} aria-hidden="true" />
               {websiteDiscovering ? "Discovering…" : "Discover"}
             </button>
+          </form>
+        )}
+
+        <div className="dl-paste-tools">
+          <div className="dl-mode-pills" role="tablist" aria-label="Download input mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === "direct"}
+              className={`dl-mode-pill${inputMode === "direct" ? " active" : ""}`}
+              onClick={() => setInputMode("direct")}
+            >
+              Direct link
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === "website"}
+              className={`dl-mode-pill${inputMode === "website" ? " active" : ""}`}
+              onClick={() => setInputMode("website")}
+            >
+              Website video
+            </button>
           </div>
-          <p>
-            Probes a single public video page for available muxed MP4 or WebM formats. No cookies, browser credentials, DRM bypass, or playlist downloads are used.
-          </p>
-        </form>
+          {completedCount > 0 && (
+            <button
+              className="fn-btn-ghost"
+              type="button"
+              style={{ padding: "4px 10px", fontSize: "12px" }}
+              onClick={() => void runAction(
+                async () => {
+                  await invoke("clear_completed_downloads");
+                  setEntries((current) => current.filter((entry) => entry.status !== "completed"));
+                },
+                "Completed history cleared. Downloaded files were not deleted.",
+              )}
+            >
+              <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
+              Clear completed ({completedCount})
+            </button>
+          )}
+        </div>
 
         {websiteDiscovering && (
           <div className="diagnostic-message is-pending website-discovery-message" role="status" aria-live="polite">
-            Inspecting public page metadata for available muxed MP4/WebM formats. No files are downloaded during discovery…
+            Inspecting public page metadata for available formats…
           </div>
         )}
 
@@ -3383,7 +3374,7 @@ function DownloadManagerPage({
                   <span>Duration {formatDuration(websiteDiscovery.durationSeconds)}</span>
                 )}
                 <span>
-                  {websiteDiscovery.formats.length} muxed format{websiteDiscovery.formats.length === 1 ? "" : "s"}
+                  {websiteDiscovery.formats.length} format{websiteDiscovery.formats.length === 1 ? "" : "s"}
                 </span>
               </div>
             </div>
@@ -3402,7 +3393,7 @@ function DownloadManagerPage({
                 >
                   {websiteDiscovery.bestAvailable && (
                     <option value="bestAvailable">
-                      Best Available ({(bestAvailableExtension ?? "mp4").toUpperCase()} · highest muxed quality)
+                      Best Available ({(bestAvailableExtension ?? "mp4").toUpperCase()})
                     </option>
                   )}
                   {websiteDiscovery.formats.map((format) => {
@@ -3417,168 +3408,103 @@ function DownloadManagerPage({
               </label>
             </div>
 
-            <div className="website-format-list" role="list" aria-label="Available muxed formats">
-              {websiteDiscovery.bestAvailable && (
-                <button
-                  type="button"
-                  role="listitem"
-                  className={`website-format-item${selectedWebsiteFormat === "bestAvailable" ? " is-selected" : ""}`}
-                  disabled={websiteQueueing}
-                  onClick={() => {
-                    setSelectedWebsiteFormat("bestAvailable");
-                    setWebsiteError(null);
-                  }}
-                >
-                  <div className="website-format-item-title">
-                    <strong>Best Available</strong>
-                    <span>{(bestAvailableExtension ?? "mp4").toUpperCase()}</span>
-                  </div>
-                  <div className="website-format-item-meta">
-                    <span>Automatic best muxed stream</span>
-                    <span>.{bestAvailableExtension ?? "mp4"} container</span>
-                  </div>
-                </button>
-              )}
-              {websiteDiscovery.formats.map((format) => {
-                const details = formatDiscoveredFormatDetails(format, formatDownloadBytes);
-                const isSelected = selectedWebsiteFormat === format.formatId;
-                return (
-                  <button
-                    key={format.formatId}
-                    type="button"
-                    role="listitem"
-                    className={`website-format-item${isSelected ? " is-selected" : ""}`}
-                    disabled={websiteQueueing}
-                    onClick={() => {
-                      setSelectedWebsiteFormat(format.formatId);
-                      setWebsiteError(null);
-                    }}
-                  >
-                    <div className="website-format-item-title">
-                      <strong>{details.resolution}</strong>
-                      <span>{details.container}</span>
-                    </div>
-                    <div className="website-format-item-meta">
-                      <span>{details.fps}</span>
-                      <span>{details.size}</span>
-                      <span>Format {format.formatId}</span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
             <div className="website-download-actions">
               <span>
-                Destination must use a <code>.{selectedWebsiteExtension ?? "mp4"}</code> extension matching the selected container.
+                Destination uses <code>.{selectedWebsiteExtension ?? "mp4"}</code>.
               </span>
               <button
-                className="test-connection-button"
+                className="fn-btn-primary"
                 type="button"
+                style={{ padding: "8px 14px" }}
                 disabled={websiteQueueing || !selectedWebsiteExtension}
                 onClick={() => void startWebsiteDownload()}
               >
-                <Icon name="download" size={16} />
-                {websiteQueueing
-                  ? "Choosing save location…"
-                  : `Choose .${selectedWebsiteExtension ?? "mp4"} save location & download`}
+                <Download size={16} strokeWidth={1.75} aria-hidden="true" />
+                {websiteQueueing ? "Opening…" : `Download .${selectedWebsiteExtension ?? "mp4"}`}
               </button>
             </div>
           </div>
         )}
       </section>
 
-      <section className="panel download-settings-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">RESOURCE LIMITS</div>
-            <h2>Download settings</h2>
+      {showLimits && (
+        <section className="dl-inline-disclosure" aria-label="Download limits and notifications">
+          <div className="download-settings">
+            <label>
+              Concurrent downloads
+              <select
+                value={settings.maxConcurrent}
+                onChange={(event) => {
+                  const maxConcurrent = Number(event.currentTarget.value);
+                  void runAction(async () => {
+                    await invoke("configure_download_limits", {
+                      maxConcurrent,
+                      bandwidthLimitMbps: settings.bandwidthLimitMbps,
+                    });
+                    setSettings((current) => ({ ...current, maxConcurrent }));
+                  });
+                }}
+              >
+                {[1, 2, 3, 4].map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </label>
+            <label>
+              Bandwidth limit
+              <select
+                value={settings.bandwidthLimitMbps}
+                onChange={(event) => {
+                  const bandwidthLimitMbps = Number(event.currentTarget.value);
+                  void runAction(async () => {
+                    await invoke("configure_download_limits", {
+                      maxConcurrent: settings.maxConcurrent,
+                      bandwidthLimitMbps,
+                    });
+                    setSettings((current) => ({ ...current, bandwidthLimitMbps }));
+                  });
+                }}
+              >
+                {[0, 0.25, 0.5, 1, 2, 5, 10].map((value) => (
+                  <option key={value} value={value}>{value === 0 ? "Unlimited" : `${value} Mbps`}</option>
+                ))}
+              </select>
+            </label>
+            <label className="download-notification-toggle">
+              <input
+                type="checkbox"
+                checked={settings.notifyOnComplete}
+                onChange={(event) => {
+                  const notifyOnComplete = event.currentTarget.checked;
+                  void runAction(async () => {
+                    await invoke("configure_download_notification_preferences", {
+                      notifyOnComplete,
+                      notifyOnFailure: settings.notifyOnFailure,
+                    });
+                    setSettings((current) => ({ ...current, notifyOnComplete }));
+                  });
+                }}
+              />
+              Completion notifications
+            </label>
+            <label className="download-notification-toggle">
+              <input
+                type="checkbox"
+                checked={settings.notifyOnFailure}
+                onChange={(event) => {
+                  const notifyOnFailure = event.currentTarget.checked;
+                  void runAction(async () => {
+                    await invoke("configure_download_notification_preferences", {
+                      notifyOnComplete: settings.notifyOnComplete,
+                      notifyOnFailure,
+                    });
+                    setSettings((current) => ({ ...current, notifyOnFailure }));
+                  });
+                }}
+              />
+              Failure notifications
+            </label>
           </div>
-        </div>
-        <div className="download-settings">
-          <label>
-            Concurrent downloads
-            <select
-              value={settings.maxConcurrent}
-              onChange={(event) => {
-                const maxConcurrent = Number(event.currentTarget.value);
-                void runAction(async () => {
-                  await invoke("configure_download_limits", {
-                    maxConcurrent,
-                    bandwidthLimitMbps: settings.bandwidthLimitMbps,
-                  });
-                  setSettings((current) => ({ ...current, maxConcurrent }));
-                });
-              }}
-            >
-              {[1, 2, 3, 4].map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
-          <label>
-            Bandwidth limit
-            <select
-              value={settings.bandwidthLimitMbps}
-              onChange={(event) => {
-                const bandwidthLimitMbps = Number(event.currentTarget.value);
-                void runAction(async () => {
-                  await invoke("configure_download_limits", {
-                    maxConcurrent: settings.maxConcurrent,
-                    bandwidthLimitMbps,
-                  });
-                  setSettings((current) => ({ ...current, bandwidthLimitMbps }));
-                });
-              }}
-            >
-              {[0, 0.25, 0.5, 1, 2, 5, 10].map((value) => (
-                <option key={value} value={value}>{value === 0 ? "Unlimited" : `${value} Mbps`}</option>
-              ))}
-            </select>
-          </label>
-          <label className="download-notification-toggle">
-            <input
-              type="checkbox"
-              checked={settings.notifyOnComplete}
-              onChange={(event) => {
-                const notifyOnComplete = event.currentTarget.checked;
-                void runAction(async () => {
-                  await invoke("configure_download_notification_preferences", {
-                    notifyOnComplete,
-                    notifyOnFailure: settings.notifyOnFailure,
-                  });
-                  setSettings((current) => ({
-                    ...current,
-                    notifyOnComplete,
-                  }));
-                });
-              }}
-            />
-            Completion notifications
-          </label>
-          <label className="download-notification-toggle">
-            <input
-              type="checkbox"
-              checked={settings.notifyOnFailure}
-              onChange={(event) => {
-                const notifyOnFailure = event.currentTarget.checked;
-                void runAction(async () => {
-                  await invoke("configure_download_notification_preferences", {
-                    notifyOnComplete: settings.notifyOnComplete,
-                    notifyOnFailure,
-                  });
-                  setSettings((current) => ({
-                    ...current,
-                    notifyOnFailure,
-                  }));
-                });
-              }}
-            />
-            Failure notifications
-          </label>
-        </div>
-        <p className="download-settings-note">
-          Bandwidth limits apply across active downloads. Notifications also depend on Windows notification settings.
-        </p>
-      </section>
+        </section>
+      )}
 
       {feedback && (
         <div className={`download-feedback is-${feedback.kind}`} role={feedback.kind === "error" ? "alert" : "status"}>
@@ -3586,130 +3512,234 @@ function DownloadManagerPage({
         </div>
       )}
 
-      <section className="panel download-list-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">QUEUE AND HISTORY</div>
-            <h2>Downloads <span className="download-history-count">{entries.length}</span></h2>
-          </div>
-          <button
-            className="quality-export-button"
-            type="button"
-            disabled={completedCount === 0}
-            onClick={() => void runAction(
-              async () => {
-                await invoke("clear_completed_downloads");
-                setEntries((current) => current.filter((entry) => entry.status !== "completed"));
-              },
-              "Completed history cleared. Downloaded files were not deleted.",
-            )}
-          >
-            Clear completed history
-          </button>
+      {loading && entries.length === 0 ? (
+        <div className="dl-empty">
+          <strong>Loading downloads…</strong>
         </div>
-        {loading && entries.length === 0 ? (
-          <div className="download-empty-state">Loading saved download history…</div>
-        ) : sortedEntries.length === 0 ? (
-          <div className="download-empty-state">
-            <Icon name="download" size={24} />
-            <strong>No downloads yet</strong>
-            <span>Enter an HTTP or HTTPS URL above to add a file.</span>
-          </div>
-        ) : (
-          <div className="download-list">
-            {sortedEntries.map((entry) => {
-              const percent = entry.totalBytes && entry.totalBytes > 0
-                ? Math.min(100, (entry.downloadedBytes / entry.totalBytes) * 100)
-                : null;
-              const websiteMediaBadge = formatWebsiteMediaBadge(entry.websiteMedia);
-              return (
-                <article className="download-entry" key={entry.id}>
-                  <div className="download-entry-heading">
-                    <div className="download-file-icon"><Icon name={entry.websiteMedia ? "video" : "download"} size={18} /></div>
-                    <div
-                      className="download-file-name"
-                      style={{ cursor: ["queued", "downloading", "paused"].includes(entry.status) ? "pointer" : undefined }}
-                      onClick={() => {
-                        if (["queued", "downloading", "paused"].includes(entry.status)) {
-                          onOpenProgressDialog(entry.id);
-                        }
-                      }}
-                    >
-                      <strong title={entry.destination}>{entry.filename}</strong>
-                      <span title="Query parameters are hidden to protect URL tokens">{displayDownloadUrl(entry.url)}</span>
+      ) : sortedEntries.length === 0 ? (
+        <div className="dl-empty">
+          <Download size={22} strokeWidth={1.75} aria-hidden="true" />
+          <strong>No downloads yet</strong>
+          <span>Paste a link above or click the FluxNet icon on any video.</span>
+        </div>
+      ) : (
+        <div className="dl-list" role="list" aria-label="Downloads">
+          {sortedEntries.map((entry) => {
+            const percent = entry.totalBytes && entry.totalBytes > 0
+              ? Math.min(100, (entry.downloadedBytes / entry.totalBytes) * 100)
+              : null;
+            const isActive = entry.status === "queued" || entry.status === "downloading" || entry.status === "paused";
+            const isCompleted = entry.status === "completed";
+            const isFailed = entry.status === "failed" || entry.status === "cancelled";
+            const qualityLabel = entry.websiteMedia
+              ? [
+                  entry.websiteMedia.height ? `${entry.websiteMedia.height}p` : null,
+                  entry.websiteMedia.container.toUpperCase(),
+                ].filter(Boolean).join(" ")
+              : null;
+            const sizeLabel = isCompleted
+              ? formatDownloadBytes(entry.totalBytes ?? entry.downloadedBytes)
+              : `${formatDownloadBytes(entry.downloadedBytes)} / ${formatDownloadBytes(entry.totalBytes)}`;
+            const speedLabel = entry.status === "downloading" && entry.speedBytesPerSecond > 0
+              ? `${(entry.speedBytesPerSecond / 1_000_000).toFixed(2)} MB/s`
+              : null;
+            const etaLabel = entry.status === "downloading" && entry.remainingSeconds !== null && entry.remainingSeconds > 0
+              ? `${formatDuration(entry.remainingSeconds)} left`
+              : entry.status === "paused"
+                ? "Paused"
+                : entry.status === "queued"
+                  ? (entry.websiteMedia?.preparing ? "Preparing…" : "Queued")
+                  : entry.status === "cancelled"
+                    ? "Cancelled"
+                    : entry.status === "failed"
+                      ? "Failed"
+                      : null;
+
+            return (
+              <article
+                className={`dl-row${isActive ? " is-active" : ""}${isCompleted ? " is-completed" : ""}${isFailed ? " is-failed" : ""}`}
+                key={entry.id}
+                role="listitem"
+              >
+                <div className="dl-row-thumb" aria-hidden="true">
+                  {isCompleted ? (
+                    <Check size={17} strokeWidth={1.75} />
+                  ) : entry.websiteMedia ? (
+                    <Video size={17} strokeWidth={1.75} />
+                  ) : (
+                    <Download size={17} strokeWidth={1.75} />
+                  )}
+                </div>
+
+                <div
+                  className="dl-row-main"
+                  style={{ cursor: isActive ? "pointer" : undefined }}
+                  onClick={() => {
+                    if (isActive) onOpenProgressDialog(entry.id);
+                  }}
+                >
+                  <div className="dl-row-header">
+                    <span className="dl-row-title" title={`${entry.destination} (${displayDownloadUrl(entry.url)})`}>{entry.filename}</span>
+                  </div>
+                  <div className="dl-row-meta">
+                    {qualityLabel && <span>{qualityLabel}</span>}
+                    {qualityLabel && <span>·</span>}
+                    <span>{sizeLabel}</span>
+                    {speedLabel && <><span>·</span><span>{speedLabel}</span></>}
+                    {etaLabel && <><span>·</span><span>{etaLabel}</span></>}
+                  </div>
+                  {isActive && (
+                    <div className="dl-row-progress-wrap">
+                      <div className="dl-row-progress-track" aria-label="Download progress">
+                        <span className="dl-row-progress-fill" style={{ width: `${percent ?? 0}%` }} />
+                      </div>
+                      <span className="dl-row-percent">
+                        {percent === null ? "…" : `${Math.round(percent)}%`}
+                      </span>
                     </div>
-                    <span className={`download-status status-${entry.status}`}>{entry.status}</span>
-                  </div>
-                  <div className="download-progress-track" aria-label="Download progress">
-                    <span style={{ width: `${percent ?? 0}%` }} />
-                    {percent === null && entry.status === "downloading" && <i />}
-                  </div>
-                  <div className="download-details">
-                    {websiteMediaBadge && <span className="download-website-badge">{websiteMediaBadge}</span>}
-                    <span>{formatDownloadBytes(entry.downloadedBytes)} / {formatDownloadBytes(entry.totalBytes)}</span>
-                    <span>{percent === null ? (entry.status === "downloading" ? "Progress unknown" : "—") : `${percent.toFixed(1)}%`}</span>
-                    <span>{entry.status === "downloading" ? `${(entry.speedBytesPerSecond / 1_000_000).toFixed(2)} MB/s` : "—"}</span>
-                    <span>Elapsed {formatDuration(entry.elapsedMs / 1000)}</span>
-                    <span>Remaining {formatDuration(entry.remainingSeconds)}</span>
-                    {entry.status === "completed" && entry.filename.toLowerCase().endsWith(".mp4") && (
-                      <span>MP4 container structure validated; codec decoding is not verified.</span>
-                    )}
-                    {entry.status === "completed" && entry.websiteMedia && entry.filename.toLowerCase().endsWith(".webm") && (
-                      <span>WebM container structure validated; codec decoding is not verified.</span>
-                    )}
-                  </div>
-                  {entry.error && <div className="download-entry-error" role="alert">{entry.error}</div>}
-                  <div className="download-entry-actions">
+                  )}
+                  {entry.error && <div className="dl-row-error" role="alert">{entry.error}</div>}
+                </div>
+
+                <div className="dl-row-right">
+                  {isCompleted && (
+                    <span className="dl-completed-badge" title={`Completed ${new Date(entry.updatedAtMs).toLocaleString()}`}>
+                      <Check size={14} strokeWidth={1.75} aria-hidden="true" />
+                    </span>
+                  )}
+                  <div className="dl-row-actions">
                     {entry.status === "downloading" && (
-                      <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("pause_download", { id: entry.id }))}>Pause</button>
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Pause download"
+                        aria-label={`Pause ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("pause_download", { id: entry.id }))}
+                      >
+                        <Pause size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
                     )}
                     {entry.status === "paused" && (
-                      <button className="fn-btn-primary" type="button" onClick={() => void runAction(() => invoke("resume_download", { id: entry.id }))}>Resume</button>
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Resume download"
+                        aria-label={`Resume ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("resume_download", { id: entry.id }))}
+                      >
+                        <Play size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
                     )}
-                    {["queued", "downloading", "paused"].includes(entry.status) && (
+                    {isActive && (
                       <>
-                        <button className="fn-btn-secondary" type="button" onClick={() => onOpenProgressDialog(entry.id)}>Progress</button>
-                        <button className="fn-btn-danger" type="button" onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}>Cancel</button>
+                        <button
+                          className="dl-icon-btn"
+                          type="button"
+                          title="Open progress window"
+                          aria-label={`Progress details for ${entry.filename}`}
+                          onClick={() => onOpenProgressDialog(entry.id)}
+                        >
+                          <ExternalLink size={16} strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                        <button
+                          className="dl-icon-btn is-danger"
+                          type="button"
+                          title="Cancel download"
+                          aria-label={`Cancel ${entry.filename}`}
+                          onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}
+                        >
+                          <X size={16} strokeWidth={1.75} aria-hidden="true" />
+                        </button>
                       </>
                     )}
                     {canRetryDownloadDirectly(entry) && (
-                      <>
-                        <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: false }))}>Retry / Resume</button>
-                        <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: true }))}>Restart</button>
-                      </>
-                    )}
-                    {(entry.status === "failed" || entry.status === "cancelled") && entry.websiteMedia && (
                       <button
-                        className="fn-btn-secondary"
+                        className="dl-icon-btn"
                         type="button"
+                        title="Retry download"
+                        aria-label={`Retry ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: false }))}
+                      >
+                        <RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
+                    )}
+                    {isFailed && entry.websiteMedia && (
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Re-discover video URL"
+                        aria-label={`Re-discover ${entry.filename}`}
                         onClick={() => {
+                          setInputMode("website");
                           setWebsiteUrl(entry.url);
                           setWebsiteDiscovery(null);
                           setDiscoveredWebsiteUrl(null);
                           setWebsiteError(null);
-                          document.getElementById("website-download-url")?.focus();
+                          window.setTimeout(() => document.getElementById("website-download-url")?.focus(), 40);
                         }}
                       >
-                        Load URL to re-discover
+                        <RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />
                       </button>
                     )}
-                    {entry.status === "completed" && (
-                      <button className="fn-btn-secondary" type="button" onClick={() => void runAction(() => invoke("open_download_containing_folder", { id: entry.id }))}>Open containing folder</button>
+                    {isCompleted && (
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Open containing folder"
+                        aria-label={`Open folder for ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("open_download_containing_folder", { id: entry.id }))}
+                      >
+                        <FolderOpen size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
                     )}
-                    <span>Attempt {entry.attempts} · {new Date(entry.updatedAtMs).toLocaleString()}</span>
                   </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
 
 function App() {
-  const [activePage, setActivePage] = useState("Dashboard");
+  const [activePage, setActivePage] = useState<"Downloads" | "Network" | "Settings">("Downloads");
+  const [networkTab, setNetworkTab] = useState<"overview" | "bdix" | "monitoring" | "speedtest">("overview");
+  const navigateTo = useCallback((target: string) => {
+    switch (target) {
+      case "Downloads":
+      case "Download Manager":
+      case "Dashboard":
+        setActivePage("Downloads");
+        break;
+      case "Network":
+      case "Network Interfaces":
+        setActivePage("Network");
+        setNetworkTab("overview");
+        break;
+      case "BDIX Analysis":
+      case "BDIX":
+        setActivePage("Network");
+        setNetworkTab("bdix");
+        break;
+      case "Network Monitoring":
+      case "Monitoring":
+        setActivePage("Network");
+        setNetworkTab("monitoring");
+        break;
+      case "Speed Test":
+        setActivePage("Network");
+        setNetworkTab("speedtest");
+        break;
+      case "Settings":
+        setActivePage("Settings");
+        break;
+      default:
+        setActivePage("Downloads");
+        break;
+    }
+  }, []);
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [pendingFileInfo, setPendingFileInfo] = useState<PendingFileInfoRequest | null>(null);
   const [progressDialogId, setProgressDialogId] = useState<string | null>(null);
@@ -3734,7 +3764,7 @@ function App() {
     () => localStorage.getItem("fluxnet.tray-notice-dismissed") !== "true",
   );
   const [interfaces, setInterfaces] = useState<NetworkInterface[] | null>(null);
-  const [networkTelemetry, setNetworkTelemetry] = useState<QualityMonitorUpdate | null>(null);
+  const [_networkTelemetry, setNetworkTelemetry] = useState<QualityMonitorUpdate | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [diagnosticHostname, setDiagnosticHostname] = useState("1.1.1.1");
@@ -3938,7 +3968,7 @@ function App() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen("navigate-to-download-manager", () => setActivePage("Download Manager"))
+    void listen("navigate-to-download-manager", () => navigateTo("Downloads"))
       .then((stopListening) => {
         if (disposed) stopListening();
         else unlisten = stopListening;
@@ -3965,14 +3995,14 @@ function App() {
         setBrowserHandoffNotice(
           `Handoff received (${receivedAt}): ${resource.url} · format: ${resource.mediaType} · browser login: ${loginState} · cookies: ${cookiePresence}`,
         );
-        setActivePage("Download Manager");
+        navigateTo("Downloads");
         try {
           const downloads = await invoke<DownloadEntry[]>("get_downloads");
           const existing = downloads.find((entry) => entry.url === resource.url
             && ["queued", "downloading", "paused"].includes(entry.status));
           if (existing) {
             await invoke<void>("prepare_browser_download_dialog").catch(() => {});
-            setActivePage("Download Manager");
+            navigateTo("Downloads");
             return true;
           }
 
@@ -4004,7 +4034,7 @@ function App() {
                 directory: appSettings.defaultDownloadDirectory,
               });
               await invoke<void>("prepare_browser_download_dialog");
-              setActivePage("Download Manager");
+              navigateTo("Downloads");
               setPendingFileInfo({
                 kind: "website",
                 url: resource.url,
@@ -4033,7 +4063,7 @@ function App() {
                 directory: appSettings.defaultDownloadDirectory,
               });
               await invoke<void>("prepare_browser_download_dialog");
-              setActivePage("Download Manager");
+              navigateTo("Downloads");
               setPendingFileInfo({
                 kind: "direct",
                 url: resource.fallbackUrl,
@@ -4052,7 +4082,7 @@ function App() {
               ),
             );
             await invoke<void>("prepare_browser_download_dialog").catch(() => {});
-            setActivePage("Download Manager");
+            navigateTo("Downloads");
             return false;
           }
 
@@ -4066,7 +4096,7 @@ function App() {
             directory: appSettings.defaultDownloadDirectory,
           });
           await invoke<void>("prepare_browser_download_dialog");
-          setActivePage("Download Manager");
+          navigateTo("Downloads");
           setPendingFileInfo({
             kind: "direct",
             url: resource.url,
@@ -4080,7 +4110,7 @@ function App() {
           const detail = handoffError instanceof Error ? handoffError.message : String(handoffError);
           console.error("Could not queue the accepted browser download:", handoffError);
           setBrowserHandoffError(`FluxNet could not queue this item (${detail}). Your original browser download continues.`);
-          setActivePage("Download Manager");
+          navigateTo("Downloads");
           return false;
         }
       });
@@ -4375,7 +4405,7 @@ function App() {
     <div className="app-shell">
       <Sidebar
         activePage={activePage}
-        onNavigate={setActivePage}
+        onNavigate={navigateTo}
         interfaceSummary={interfaceSummary}
         navigationDisabled={isSpeedTestRunning || isBdixRunning}
         installedVersion={installedVersion}
@@ -4411,107 +4441,151 @@ function App() {
             </button>
           </div>
         )}
-        {activePage === "Dashboard" ? (
-          <Dashboard
-            onNavigate={setActivePage}
-            interfaces={interfaces}
-            isLoading={isLoading}
-            error={error}
-            onRefresh={() => void refreshInterfaces()}
-            diagnosticHostname={diagnosticHostname}
-            onDiagnosticHostnameChange={setDiagnosticHostname}
-            diagnostic={diagnostic}
-            isDiagnosticLoading={isDiagnosticLoading}
-            diagnosticError={diagnosticError}
-            onTestConnection={() => void testConnection()}
-            telemetry={networkTelemetry}
+        {activePage === "Downloads" ? (
+          <DownloadManagerPage
+            defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
+            onOpenFileInfoDialog={(req) => setPendingFileInfo(req)}
+            onOpenProgressDialog={(id) => setProgressDialogId(id)}
           />
-        ) : (
-          activePage === "Network Interfaces" ? (
-            <NetworkInterfacesPage
-              interfaces={interfaces}
-              isLoading={isLoading}
-              error={error}
-              onRefresh={() => void refreshInterfaces()}
-            />
-          ) : activePage === "BDIX Analysis" ? (
-            <BdixAnalysisPage
-              target={bdixTarget}
-              onTargetChange={setBdixTarget}
-              probeCount={bdixProbeCount}
-              onProbeCountChange={setBdixProbeCount}
-              timeoutMs={bdixTimeoutMs}
-              onTimeoutChange={setBdixTimeoutMs}
-              result={bdixResult}
-              isRunning={isBdixRunning}
-              error={bdixError}
-              wasStopped={bdixWasStopped}
-              onStart={() => void startBdixAnalysis()}
-              onStop={() => void stopBdixAnalysis()}
-              onClear={clearBdixResults}
-              servers={bdixServerList.servers}
-              onServersChange={(servers) => setBdixServerList({ servers, error: null })}
-              storageError={bdixServerList.error}
-              onStorageError={(storageError) => setBdixServerList((current) => ({ ...current, error: storageError }))}
-            />
-          ) : activePage === "Network Monitoring" ? (
-            <NetworkQualityPage
-              onAppSettingsChange={setAppSettings}
-              speedTestPanel={(
-                <SpeedTestPage
-                  provider={speedTestProvider}
-                  onProviderChange={(provider) => {
-                    setSpeedTestProvider(provider);
-                    setTrustedEndpoint(false);
-                    setSpeedTestResult(null);
-                    setSpeedTestError(null);
-                    setSpeedTestWasStopped(false);
-                  }}
-                  endpoint={speedEndpoint}
-                  onEndpointChange={setSpeedEndpoint}
-                  trustedEndpoint={trustedEndpoint}
-                  onTrustedEndpointChange={setTrustedEndpoint}
-                  isRunning={isSpeedTestRunning}
-                  progress={speedTestProgress}
-                  elapsedMs={speedTestElapsedMs}
-                  result={speedTestResult}
-                  error={speedTestError}
-                  wasStopped={speedTestWasStopped}
-                  onStart={() => void startSpeedTest()}
-                  onStop={() => void stopSpeedTest()}
-                  onProgress={updateSpeedTestProgress}
-                  onProgressError={reportProgressError}
+        ) : activePage === "Network" ? (
+          <div className="network-shell">
+            <header className="network-header">
+              <h1>Network</h1>
+              <div className="network-tabs" role="tablist" aria-label="Network sections">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "overview"}
+                  className={`network-tab-btn${networkTab === "overview" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("overview")}
+                >
+                  <Network size={16} strokeWidth={1.75} aria-hidden="true" />
+                  Overview
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "bdix"}
+                  className={`network-tab-btn${networkTab === "bdix" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("bdix")}
+                >
+                  <TrendingUp size={16} strokeWidth={1.75} aria-hidden="true" />
+                  BDIX
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "monitoring"}
+                  className={`network-tab-btn${networkTab === "monitoring" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("monitoring")}
+                >
+                  <Activity size={16} strokeWidth={1.75} aria-hidden="true" />
+                  Monitoring
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "speedtest"}
+                  className={`network-tab-btn${networkTab === "speedtest" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("speedtest")}
+                >
+                  <Gauge size={16} strokeWidth={1.75} aria-hidden="true" />
+                  Speed Test
+                </button>
+              </div>
+            </header>
+
+            {networkTab === "overview" ? (
+              <>
+                <NetworkInterfacesPage
+                  interfaces={interfaces}
+                  isLoading={isLoading}
+                  error={error}
+                  onRefresh={() => void refreshInterfaces()}
                 />
-              )}
-            />
-          ) : activePage === "Download Manager" ? (
-            <DownloadManagerPage
-              defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
-              onOpenFileInfoDialog={(req) => setPendingFileInfo(req)}
-              onOpenProgressDialog={(id) => setProgressDialogId(id)}
-            />
-          ) : activePage === "Settings" ? (
-            <SettingsPage
-              settings={appSettings}
-              onSettingsChange={setAppSettings}
-              settingsLoaded={appSettingsLoaded}
-              loadError={settingsBootstrapError}
-              updaterConfigured={updaterConfigured}
-              installedVersion={installedVersion}
-              updateStatus={updateStatus}
-              updateError={updateError}
-              availableUpdate={availableUpdate}
-              updateDownloaded={updateDownloaded}
-              downloadedBytes={downloadedBytes}
-              updateContentLength={updateContentLength}
-              onCheckForUpdates={() => void checkForUpdates()}
-              onDownloadUpdate={() => void downloadUpdate()}
-              onInstallUpdate={() => void installUpdate()}
-              onRestartApplication={() => void restartApplication()}
-            />
-          ) : (
-            <ComingSoon page={activePage} />
-          )
+                <DiagnosticPanel
+                  hostname={diagnosticHostname}
+                  onHostnameChange={setDiagnosticHostname}
+                  diagnostic={diagnostic}
+                  isLoading={isDiagnosticLoading}
+                  error={diagnosticError}
+                  onTest={() => void testConnection()}
+                />
+              </>
+            ) : networkTab === "bdix" ? (
+              <BdixAnalysisPage
+                target={bdixTarget}
+                onTargetChange={setBdixTarget}
+                probeCount={bdixProbeCount}
+                onProbeCountChange={setBdixProbeCount}
+                timeoutMs={bdixTimeoutMs}
+                onTimeoutChange={setBdixTimeoutMs}
+                result={bdixResult}
+                isRunning={isBdixRunning}
+                error={bdixError}
+                wasStopped={bdixWasStopped}
+                onStart={() => void startBdixAnalysis()}
+                onStop={() => void stopBdixAnalysis()}
+                onClear={clearBdixResults}
+                servers={bdixServerList.servers}
+                onServersChange={(servers) => setBdixServerList({ servers, error: null })}
+                storageError={bdixServerList.error}
+                onStorageError={(storageError) => setBdixServerList((current) => ({ ...current, error: storageError }))}
+              />
+            ) : networkTab === "monitoring" ? (
+              <NetworkQualityPage
+                onAppSettingsChange={setAppSettings}
+              />
+            ) : (
+              <SpeedTestPage
+                provider={speedTestProvider}
+                onProviderChange={(provider) => {
+                  setSpeedTestProvider(provider);
+                  setTrustedEndpoint(false);
+                  setSpeedTestResult(null);
+                  setSpeedTestError(null);
+                  setSpeedTestWasStopped(false);
+                }}
+                endpoint={speedEndpoint}
+                onEndpointChange={setSpeedEndpoint}
+                trustedEndpoint={trustedEndpoint}
+                onTrustedEndpointChange={setTrustedEndpoint}
+                isRunning={isSpeedTestRunning}
+                progress={speedTestProgress}
+                elapsedMs={speedTestElapsedMs}
+                result={speedTestResult}
+                error={speedTestError}
+                wasStopped={speedTestWasStopped}
+                onStart={() => void startSpeedTest()}
+                onStop={() => void stopSpeedTest()}
+                onProgress={updateSpeedTestProgress}
+                onProgressError={reportProgressError}
+              />
+            )}
+          </div>
+        ) : (
+          <SettingsPage
+            settings={appSettings}
+            onSettingsChange={setAppSettings}
+            settingsLoaded={appSettingsLoaded}
+            loadError={settingsBootstrapError}
+            updaterConfigured={updaterConfigured}
+            installedVersion={installedVersion}
+            updateStatus={updateStatus}
+            updateError={updateError}
+            availableUpdate={availableUpdate}
+            updateDownloaded={updateDownloaded}
+            downloadedBytes={downloadedBytes}
+            updateContentLength={updateContentLength}
+            onCheckForUpdates={() => void checkForUpdates()}
+            onDownloadUpdate={() => void downloadUpdate()}
+            onInstallUpdate={() => void installUpdate()}
+            onRestartApplication={() => void restartApplication()}
+          />
         )}
       </main>
       {pendingFileInfo && (

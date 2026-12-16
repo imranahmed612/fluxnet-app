@@ -4138,108 +4138,16 @@ html[data-color-scheme="light"] .sidebar-status strong {
   color: var(--theme-text);
 }
 
-html[data-color-scheme="light"] .settings-field select,
-html[data-color-scheme="light"] .settings-field input,
-html[data-color-scheme="light"] .diagnostic-controls input,
-html[data-color-scheme="light"] .speed-endpoint-input,
-html[data-color-scheme="light"] .bdix-target-input,
-html[data-color-scheme="light"] .bdix-options select,
-html[data-color-scheme="light"] .bdix-add-form input,
-html[data-color-scheme="light"] .bdix-server-entry input,
-html[data-color-scheme="light"] .bdix-server-entry textarea,
-html[data-color-scheme="light"] .quality-controls input,
-html[data-color-scheme="light"] .quality-controls select,
-html[data-color-scheme="light"] .quality-alert-settings select,
-html[data-color-scheme="light"] .download-form input,
-html[data-color-scheme="light"] .download-settings select,
-html[data-color-scheme="light"] .website-format-picker select {
-  border-color: var(--os-text);
-  background: var(--os-text);
-  color: var(--theme-text);
-  color-scheme: light;
-}
-
+/* Part 54b: Light-theme inputs, buttons, and status badges are governed by Olive & Sand tokens in olive-sand.css */
 html[data-color-scheme="light"] .app-shell input::placeholder,
 html[data-color-scheme="light"] .app-shell textarea::placeholder {
-  color: var(--theme-text-muted);
+  color: var(--os-placeholder);
   opacity: 1;
 }
 
 html[data-color-scheme="light"] .app-shell input[type="checkbox"],
 html[data-color-scheme="light"] .app-shell input[type="radio"] {
-  accent-color: var(--theme-accent);
-}
-
-html[data-color-scheme="light"] .app-shell button {
-  border-color: var(--theme-border);
-  background-color: var(--theme-surface-subtle);
-  color: var(--theme-text);
-}
-
-html[data-color-scheme="light"] .app-shell .test-connection-button,
-html[data-color-scheme="light"] .app-shell .speed-start-button,
-html[data-color-scheme="light"] .app-shell .quality-export-button {
-  border-color: var(--os-accent);
-  background: var(--btn-secondary-bg);
-  color: var(--os-text);
-}
-
-html[data-color-scheme="light"] .app-shell .test-connection-button:hover:not(:disabled),
-html[data-color-scheme="light"] .app-shell .speed-start-button:hover:not(:disabled),
-html[data-color-scheme="light"] .app-shell .quality-export-button:hover:not(:disabled) {
-  border-color: var(--os-accent);
-  background: var(--btn-secondary-bg);
-  color: var(--os-text);
-}
-
-html[data-color-scheme="light"] .app-shell .secondary-button,
-html[data-color-scheme="light"] .app-shell .refresh-button,
-html[data-color-scheme="light"] .download-entry-actions button,
-html[data-color-scheme="light"] .tray-first-use-notice button,
-html[data-color-scheme="light"] .app-shell .bdix-verify-button {
-  border-color: var(--os-text);
-  background: var(--btn-secondary-bg);
-  color: var(--os-accent);
-}
-
-html[data-color-scheme="light"] .app-shell .secondary-button:hover:not(:disabled),
-html[data-color-scheme="light"] .app-shell .refresh-button:hover:not(:disabled),
-html[data-color-scheme="light"] .download-entry-actions button:hover:not(:disabled),
-html[data-color-scheme="light"] .app-shell .bdix-verify-button:hover:not(:disabled) {
-  border-color: var(--os-accent);
-  background: var(--btn-secondary-bg);
-  color: var(--os-accent-text);
-}
-
-html[data-color-scheme="light"] .app-shell .speed-stop-button {
-  border-color: var(--os-danger);
-  background: var(--os-danger);
-  color: var(--theme-danger);
-}
-
-html[data-color-scheme="light"] .app-shell .speed-stop-button:hover {
-  background: var(--os-danger);
-}
-
-html[data-color-scheme="light"] .app-shell :disabled,
-html[data-color-scheme="light"] .app-shell [aria-disabled="true"] {
-  opacity: 1;
-  cursor: not-allowed;
-}
-
-html[data-color-scheme="light"] .app-shell button:disabled {
-  border-color: var(--os-text);
-  background: var(--os-text);
-  color: var(--theme-text-secondary);
-}
-
-html[data-color-scheme="light"] .app-shell input:disabled,
-html[data-color-scheme="light"] .app-shell select:disabled,
-html[data-color-scheme="light"] .app-shell textarea:disabled {
-  border-color: var(--os-text);
-  background: var(--theme-surface-inset);
-  color: var(--theme-text-secondary);
-  opacity: 1;
+  accent-color: var(--os-accent);
 }
 
 html[data-color-scheme="light"] .connection-state,
@@ -4316,8 +4224,9 @@ html[data-color-scheme="light"] .quality-rating-good,
 html[data-color-scheme="light"] .download-status.status-downloading,
 html[data-color-scheme="light"] .download-status.status-completed,
 html[data-color-scheme="light"] .video-connection.is-connected {
-  border-color: var(--os-success);
-  background-color: var(--os-success);
+  border-color: var(--os-accent-border);
+  background-color: var(--os-accent-soft);
+  color: var(--os-accent);
 }
 
 html[data-color-scheme="light"] .diagnostic-message.is-error,
@@ -4330,9 +4239,9 @@ html[data-color-scheme="light"] .video-connection.is-disconnected,
 html[data-color-scheme="light"] .download-status.status-failed,
 html[data-color-scheme="light"] .download-status.status-cancelled,
 html[data-color-scheme="light"] .download-entry-error {
-  border-color: var(--os-danger);
-  background-color: var(--os-danger);
-  color: var(--theme-danger);
+  border-color: rgba(163, 70, 61, 0.34);
+  background-color: var(--os-danger-soft);
+  color: #7d2820;
 }
 
 html[data-color-scheme="light"] .diagnostic-message.is-error strong,

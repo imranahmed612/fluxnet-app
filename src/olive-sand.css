@@ -76,26 +76,27 @@ html[data-color-scheme="light"] {
   --theme-text-muted: var(--os-muted);
   --theme-border: var(--os-border);
   --theme-accent: var(--os-accent);
-  --btn-primary-bg: #c9e47e;
-  --btn-primary-bg-hover: #d5ec95;
-  --btn-primary-border: #9db858;
-  --btn-primary-text: #141709;
-  --btn-secondary-bg: rgba(24, 27, 18, 0.045);
-  --btn-secondary-bg-hover: rgba(24, 27, 18, 0.085);
-  --btn-secondary-border: rgba(24, 27, 18, 0.13);
-  --btn-secondary-border-hover: rgba(24, 27, 18, 0.25);
+  --btn-primary-bg: #4a6121;
+  --btn-primary-bg-hover: #3d511a;
+  --btn-primary-border: #3a4d19;
+  --btn-primary-border-hover: #2f3f14;
+  --btn-primary-text: #ffffff;
+  --btn-secondary-bg: #ffffff;
+  --btn-secondary-bg-hover: #f2f1e8;
+  --btn-secondary-border: rgba(24, 27, 18, 0.2);
+  --btn-secondary-border-hover: rgba(24, 27, 18, 0.36);
   --btn-secondary-text: #1b1e12;
-  --btn-secondary-text-hover: #141709;
-  --btn-ghost-bg: transparent;
-  --btn-ghost-bg-hover: rgba(24, 27, 18, 0.065);
-  --btn-ghost-border: rgba(24, 27, 18, 0.11);
-  --btn-ghost-border-hover: rgba(24, 27, 18, 0.22);
-  --btn-ghost-text: #4a513b;
-  --btn-ghost-text-hover: #1b1e12;
-  --btn-danger-bg: rgba(163, 70, 61, 0.1);
-  --btn-danger-bg-hover: rgba(163, 70, 61, 0.18);
-  --btn-danger-border: rgba(163, 70, 61, 0.34);
-  --btn-danger-text: #8c372f;
+  --btn-secondary-text-hover: #101208;
+  --btn-ghost-bg: rgba(255, 255, 255, 0.72);
+  --btn-ghost-bg-hover: #ffffff;
+  --btn-ghost-border: rgba(24, 27, 18, 0.16);
+  --btn-ghost-border-hover: rgba(24, 27, 18, 0.3);
+  --btn-ghost-text: #2e3422;
+  --btn-ghost-text-hover: #141709;
+  --btn-danger-bg: rgba(163, 70, 61, 0.12);
+  --btn-danger-bg-hover: rgba(163, 70, 61, 0.2);
+  --btn-danger-border: rgba(163, 70, 61, 0.38);
+  --btn-danger-text: #7d2820;
 }
 
 body {
@@ -1502,6 +1503,173 @@ html[data-color-scheme="light"] .fn-autosort-overlay {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
+}
+
+/* Part 54b: Live Connections table fixed layout, opaque sticky header, no overlap */
+.live-connections-table-wrap {
+  max-height: 420px;
+  overflow-x: auto;
+  overflow-y: auto;
+  border: 1px solid var(--os-border);
+  border-radius: 10px;
+  background: var(--os-surface-inset);
+}
+
+.live-connections-table {
+  width: 100%;
+  min-width: 760px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+}
+
+.live-col-process { width: 24%; }
+.live-col-protocol { width: 84px; }
+.live-col-local { width: 18%; }
+.live-col-remote { width: 18%; }
+.live-col-host { width: 22%; }
+.live-col-state { width: 116px; }
+
+.live-connections-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--os-dd-bg);
+  border-bottom: 1px solid var(--os-border-hover);
+  text-align: left;
+  padding: 0;
+  overflow: hidden;
+}
+
+html[data-color-scheme="light"] .live-connections-table thead th {
+  background: #f0eee4;
+}
+
+.live-connections-table .live-sort-btn {
+  width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--os-muted);
+}
+
+.live-connections-table tbody td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--os-border);
+  color: var(--os-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.live-proc-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.live-proc-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+  margin-right: 0;
+  color: var(--os-text);
+}
+
+.live-proc-pid {
+  flex: 0 0 auto;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.live-connections-table .live-mono {
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-connections-table .live-host {
+  max-width: none;
+  color: var(--os-text-secondary);
+}
+
+/* Part 54b: Light theme tabs, cards, and primary/secondary controls contrast */
+html[data-color-scheme="light"] .panel,
+html[data-color-scheme="light"] .settings-section,
+html[data-color-scheme="light"] .dl-row,
+html[data-color-scheme="light"] .dl-paste-card {
+  background: #ffffff;
+  border-color: rgba(24, 27, 18, 0.12);
+}
+
+html[data-color-scheme="light"] .network-tabs {
+  background: #eae8dd;
+  border-color: rgba(24, 27, 18, 0.14);
+}
+
+html[data-color-scheme="light"] .network-tab-btn {
+  color: #3a402c;
+}
+
+html[data-color-scheme="light"] .network-tab-btn:hover:not(:disabled) {
+  color: #141709;
+  background: rgba(24, 27, 18, 0.06);
+}
+
+html[data-color-scheme="light"] .network-tab-btn.active {
+  background: #ffffff;
+  border-color: rgba(74, 97, 33, 0.42);
+  color: #141709;
+  box-shadow: 0 1px 3px rgba(24, 27, 18, 0.08);
+}
+
+html[data-color-scheme="light"] .dl-mode-tabs {
+  background: #eae8dd;
+  border-color: rgba(24, 27, 18, 0.14);
+}
+
+html[data-color-scheme="light"] .dl-mode-tab {
+  color: #3a402c;
+}
+
+html[data-color-scheme="light"] .dl-mode-tab.is-active {
+  background: #ffffff;
+  color: #141709;
+  border-color: rgba(74, 97, 33, 0.36);
+}
+
+html[data-color-scheme="light"] .fn-btn-primary,
+html[data-color-scheme="light"] .primary-button,
+html[data-color-scheme="light"] .test-connection-button {
+  background: #4a6121;
+  border-color: #3a4d19;
+  color: #ffffff;
+}
+
+html[data-color-scheme="light"] .fn-btn-primary:hover:not(:disabled),
+html[data-color-scheme="light"] .primary-button:hover:not(:disabled),
+html[data-color-scheme="light"] .test-connection-button:hover:not(:disabled) {
+  background: #3d511a;
+  border-color: #2f3f14;
+  color: #ffffff;
+}
+
+html[data-color-scheme="light"] button:disabled {
+  opacity: 0.5;
+}
+
+/* Part 54c: Rail footer credit subtle emphasis */
+.sidebar-credit strong {
+  color: var(--os-text);
+  font-weight: 600;
 }
 
 /* --------------------------------------------------------------------------

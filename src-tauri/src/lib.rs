@@ -8,6 +8,7 @@ mod network;
 #[cfg(windows)]
 pub(crate) mod process;
 mod speed_test;
+mod tray_status;
 mod updater;
 
 use std::sync::{
@@ -253,6 +254,14 @@ pub fn run() {
                 .map_err(std::io::Error::other)?;
             #[cfg(windows)]
             {
+                let status_item = MenuItem::with_id(
+                    app,
+                    "tray_status",
+                    tray_status::TRAY_IDLE_MENU_TEXT,
+                    false,
+                    None::<&str>,
+                )?;
+                let status_separator = PredefinedMenuItem::separator(app)?;
                 let open = MenuItem::with_id(app, "tray_open", "Open FluxNet", true, None::<&str>)?;
                 let start = MenuItem::with_id(
                     app,
@@ -277,18 +286,29 @@ pub fn run() {
                 )?;
                 let separator = PredefinedMenuItem::separator(app)?;
                 let exit = MenuItem::with_id(app, "tray_exit", "Exit FluxNet", true, None::<&str>)?;
-                let menu =
-                    Menu::with_items(app, &[&open, &downloads, &start, &stop, &separator, &exit])?;
+                let menu = Menu::with_items(
+                    app,
+                    &[
+                        &status_item,
+                        &status_separator,
+                        &open,
+                        &downloads,
+                        &start,
+                        &stop,
+                        &separator,
+                        &exit,
+                    ],
+                )?;
 
+                let base_icon = app
+                    .default_window_icon()
+                    .cloned()
+                    .ok_or("FluxNet has no default window icon for its system tray.")?;
                 let app_for_click = app.handle().clone();
                 let exit_for_menu = Arc::clone(&exit_started_for_setup);
                 let tray = TrayIconBuilder::new()
-                    .icon(
-                        app.default_window_icon()
-                            .cloned()
-                            .ok_or("FluxNet has no default window icon for its system tray.")?,
-                    )
-                    .tooltip("FluxNet — Network Quality Monitor")
+                    .icon(base_icon.clone())
+                    .tooltip(tray_status::TRAY_IDLE_TOOLTIP)
                     .menu(&menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -325,7 +345,8 @@ pub fn run() {
                         }
                     })
                     .build(app)?;
-                if !app.manage(tray) {
+                let controller = tray_status::TrayStatusController::new(tray, status_item, &base_icon);
+                if !app.manage(controller) {
                     return Err("Could not retain the FluxNet system tray icon.".into());
                 }
 

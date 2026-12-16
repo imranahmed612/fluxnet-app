@@ -377,7 +377,7 @@ function BrandMark() {
 function Sidebar({
   activePage,
   onNavigate,
-  interfaceSummary,
+  interfaceSummary: _interfaceSummary,
   navigationDisabled,
   installedVersion,
 }: {
@@ -421,7 +421,9 @@ function Sidebar({
       <div className="sidebar-bottom">
         <div className="sidebar-footer">
           <span>FluxNet v{installedVersion ?? "..."}</span>
-          <span className="sidebar-credit">{interfaceSummary}</span>
+          <span className="sidebar-credit">
+            Developed by <strong>Imran</strong>
+          </span>
         </div>
       </div>
     </aside>
@@ -1231,7 +1233,21 @@ function SettingsPage({
                 { value: "light", label: "Light" },
                 { value: "system", label: "System" },
               ]}
-              onChange={(val) => onSettingsChange({ ...settings, theme: val as AppSettings["theme"] })}
+              onChange={(val) => {
+                const nextTheme = val as AppSettings["theme"];
+                const previousTheme = settings.theme;
+                onSettingsChange({ ...settings, theme: nextTheme });
+                void (async () => {
+                  try {
+                    const persisted = await invoke<AppSettings>("get_app_settings");
+                    await invoke("save_app_settings", {
+                      value: { ...persisted, theme: nextTheme },
+                    });
+                  } catch {
+                    onSettingsChange({ ...settings, theme: previousTheme });
+                  }
+                })();
+              }}
             />
           </div>
         </div>
@@ -2053,6 +2069,11 @@ function NetworkQualityPage({
     if (!alertSettingsLoaded) return;
     void invoke<AppSettings>("get_app_settings")
       .then(async (current) => {
+        const changed =
+          current.networkAlertsEnabled !== alertSettings.enabled
+          || current.networkAlertFailureThreshold !== alertSettings.failureThreshold
+          || current.networkAlertCooldownSeconds !== alertSettings.cooldownSeconds;
+        if (!changed) return;
         const updated = {
           ...current,
           networkAlertsEnabled: alertSettings.enabled,

@@ -3751,6 +3751,14 @@ fn emit_entry_optional(app: Option<&tauri::AppHandle>, entry: DownloadEntry) {
         if let Err(error) = app.emit(DOWNLOAD_EVENT, entry) {
             eprintln!("Could not publish Download Manager update: {error}");
         }
+        #[cfg(windows)]
+        if let (Some(manager), Some(tray)) = (
+            app.try_state::<DownloadManager>(),
+            app.try_state::<crate::tray_status::TrayStatusController>(),
+        ) {
+            let (active_count, combined_speed) = manager.active_tray_metrics();
+            tray.sync_downloads(active_count, combined_speed);
+        }
     }
 }
 
@@ -4052,6 +4060,29 @@ pub fn start_website_download(
 }
 
 impl DownloadManager {
+    pub fn active_tray_metrics(&self) -> (usize, f64) {
+        let Ok(state) = self.state.lock() else {
+            return (0, 0.0);
+        };
+        let mut active_count = 0_usize;
+        let mut combined_speed = 0.0_f64;
+        for entry in &state.entries {
+            match entry.status {
+                DownloadStatus::Downloading => {
+                    active_count += 1;
+                    if entry.speed_bytes_per_second.is_finite() && entry.speed_bytes_per_second > 0.0 {
+                        combined_speed += entry.speed_bytes_per_second;
+                    }
+                }
+                DownloadStatus::Queued => {
+                    active_count += 1;
+                }
+                _ => {}
+            }
+        }
+        (active_count, combined_speed)
+    }
+
     pub(crate) fn start_download_internal(
         &self,
         app: Option<&tauri::AppHandle>,

@@ -199,6 +199,14 @@ export function LiveConnectionsPanel() {
 
       <div className="live-connections-table-wrap">
         <table className="live-connections-table">
+          <colgroup>
+            <col className="live-col-process" />
+            <col className="live-col-protocol" />
+            <col className="live-col-local" />
+            <col className="live-col-remote" />
+            <col className="live-col-host" />
+            <col className="live-col-state" />
+          </colgroup>
           <thead>
             <tr>
               <th>
@@ -255,16 +263,18 @@ export function LiveConnectionsPanel() {
                   className={highlightedIds.has(row.id) ? "is-newly-appeared" : undefined}
                 >
                   <td title={row.processPath ?? `${row.processName} (PID ${row.pid})`}>
-                    <span className="live-proc-name">{row.processName}</span>
-                    <span className="live-proc-pid">PID {row.pid}</span>
+                    <div className="live-proc-cell">
+                      <span className="live-proc-name">{row.processName}</span>
+                      <span className="live-proc-pid">PID {row.pid}</span>
+                    </div>
                   </td>
                   <td>
                     <span className={`live-proto-badge is-${row.protocol.toLowerCase()}`}>
                       {row.protocol}
                     </span>
                   </td>
-                  <td className="live-mono">{row.localEndpoint}</td>
-                  <td className="live-mono">{row.remoteEndpoint}</td>
+                  <td className="live-mono" title={row.localEndpoint}>{row.localEndpoint}</td>
+                  <td className="live-mono" title={row.remoteEndpoint}>{row.remoteEndpoint}</td>
                   <td className="live-host" title={row.remoteHostname ?? row.remoteAddress}>
                     {formatHostnameCell(row)}
                   </td>

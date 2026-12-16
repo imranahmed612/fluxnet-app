@@ -75,6 +75,16 @@ pub struct WebsiteMediaInfo {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preparing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateDownloadMatch {
+    pub id: String,
+    pub filename: String,
+    pub destination: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1640,6 +1650,7 @@ impl DownloadManager {
         let id = format!("{}-{}", current_timestamp_ms(), rand_id());
         let now = current_timestamp_ms();
 
+        ensure_autosort_subfolder_if_needed(Path::new(&destination))?;
         let (entry, control) = {
             let mut state = self
                 .state
@@ -1746,6 +1757,7 @@ impl DownloadManager {
                     container: download_plan.extension().to_string(),
                     height,
                     preparing: false,
+                    selection_key: Some(format_selection_key(&selection, height)),
                 }),
                 segments: Vec::new(),
                 etag: None,
@@ -4062,6 +4074,7 @@ impl DownloadManager {
         let _suggested = suggested_filename(parsed_url.as_str())?;
         let id = format!("{}-{}", current_timestamp_ms(), rand_id());
         let now = current_timestamp_ms();
+        ensure_autosort_subfolder_if_needed(Path::new(&destination))?;
         let (entry, control) = {
             let mut state = self
                 .state
@@ -4210,6 +4223,185 @@ pub fn start_download(
     hls_playlist: Option<HlsPlaylist>,
 ) -> Result<DownloadEntry, String> {
     manager.start_download_internal(Some(&app), url, destination, hls_playlist)
+}
+
+fn format_selection_key(
+    selection: &crate::media::yt_dlp::FormatSelection,
+    resolved_height: Option<u32>,
+) -> String {
+    match selection {
+        crate::media::yt_dlp::FormatSelection::AudioMp3 => "mp3".into(),
+        crate::media::yt_dlp::FormatSelection::AudioMp3High => "mp3-320".into(),
+        crate::media::yt_dlp::FormatSelection::AudioOriginal => "audio-original".into(),
+        crate::media::yt_dlp::FormatSelection::AudioFlac => "flac".into(),
+        crate::media::yt_dlp::FormatSelection::AudioWav => "wav".into(),
+        crate::media::yt_dlp::FormatSelection::TargetHeight(h) => h.to_string(),
+        crate::media::yt_dlp::FormatSelection::Exact(id) => {
+            resolved_height.map(|h| h.to_string()).unwrap_or_else(|| id.clone())
+        }
+        crate::media::yt_dlp::FormatSelection::BestAvailable => {
+            resolved_height.map(|h| h.to_string()).unwrap_or_else(|| "bestAvailable".into())
+        }
+    }
+}
+
+pub(crate) fn ensure_autosort_subfolder_if_needed(destination: &Path) -> Result<(), String> {
+    let Some(parent) = destination.parent() else {
+        return Ok(());
+    };
+    if parent.is_dir() {
+        return Ok(());
+    }
+    let Some(folder_name) = parent.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if !matches!(folder_name, "Videos" | "Music") {
+        return Ok(());
+    }
+    let Some(grandparent) = parent.parent() else {
+        return Ok(());
+    };
+    if grandparent.is_dir() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!("Filesystem error: could not create the {folder_name} folder: {error}")
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn canonical_download_url_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    // Extract canonical YouTube video ID across watch, shorts, and youtu.be URLs
+    if host == "youtu.be" || host.ends_with(".youtu.be") {
+        if let Some(id) = parsed.path_segments().and_then(|mut s| s.next()).filter(|s| !s.is_empty()) {
+            return format!("yt:{id}");
+        }
+    }
+    if host == "youtube.com" || host.ends_with(".youtube.com") {
+        if parsed.path() == "/watch" {
+            if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v") {
+                if !v.is_empty() {
+                    return format!("yt:{v}");
+                }
+            }
+        }
+        if let Some(rest) = parsed.path().strip_prefix("/shorts/") {
+            let id = rest.split('/').next().unwrap_or("");
+            if !id.is_empty() {
+                return format!("yt:{id}");
+            }
+        }
+    }
+    parsed.set_fragment(None);
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            !matches!(kl.as_str(), "list" | "index" | "start_radio" | "si" | "fbclid")
+                && !kl.starts_with("utm_")
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in kept {
+            ser.append_pair(&k, &v);
+        }
+    }
+    parsed.as_str().to_owned()
+}
+
+fn website_selection_matches_entry(entry: &DownloadEntry, selection_key: &str) -> bool {
+    let Some(ref media) = entry.website_media else {
+        return false;
+    };
+    let norm = selection_key.trim().to_ascii_lowercase();
+    if let Some(ref saved_key) = media.selection_key {
+        return saved_key.trim().eq_ignore_ascii_case(&norm);
+    }
+    let container = media.container.to_ascii_lowercase();
+    match norm.as_str() {
+        "mp3" | "mp3-320" => container == "mp3" && media.height.is_none(),
+        "flac" => container == "flac" && media.height.is_none(),
+        "wav" => container == "wav" && media.height.is_none(),
+        "audio-original" => matches!(container.as_str(), "m4a" | "opus" | "webm") && media.height.is_none(),
+        _ => {
+            if let Ok(target_h) = norm.parse::<u32>() {
+                media.height == Some(target_h) && matches!(container.as_str(), "mp4" | "webm")
+            } else {
+                media.format_id.eq_ignore_ascii_case(&norm)
+            }
+        }
+    }
+}
+
+pub(crate) fn find_duplicate_in_entries(
+    entries: &[DownloadEntry],
+    url: &str,
+    selection_key: Option<&str>,
+    filename: Option<&str>,
+) -> Option<DuplicateDownloadMatch> {
+    let target_url_key = canonical_download_url_key(url);
+    let target_filename = filename.map(|f| f.trim().to_ascii_lowercase());
+    entries.iter().rev().find_map(|entry| {
+        if entry.status != DownloadStatus::Completed {
+            return None;
+        }
+        if !Path::new(&entry.destination).is_file() {
+            return None;
+        }
+        let url_matches = canonical_download_url_key(&entry.url) == target_url_key;
+        if let Some(sel) = selection_key {
+            if url_matches && website_selection_matches_entry(entry, sel) {
+                return Some(DuplicateDownloadMatch {
+                    id: entry.id.clone(),
+                    filename: entry.filename.clone(),
+                    destination: entry.destination.clone(),
+                });
+            }
+            return None;
+        }
+        // Direct download: match by canonical URL (and filename if provided)
+        if url_matches {
+            if let Some(ref wanted_name) = target_filename {
+                if !wanted_name.is_empty() && entry.filename.to_ascii_lowercase() != *wanted_name {
+                    return None;
+                }
+            }
+            return Some(DuplicateDownloadMatch {
+                id: entry.id.clone(),
+                filename: entry.filename.clone(),
+                destination: entry.destination.clone(),
+            });
+        }
+        None
+    })
+}
+
+#[tauri::command]
+pub fn check_duplicate_download(
+    manager: tauri::State<'_, DownloadManager>,
+    url: String,
+    selection_key: Option<String>,
+    filename: Option<String>,
+) -> Result<Option<DuplicateDownloadMatch>, String> {
+    let state = manager
+        .state
+        .lock()
+        .map_err(|_| "Download manager state lock was poisoned.".to_owned())?;
+    Ok(find_duplicate_in_entries(
+        &state.entries,
+        &url,
+        selection_key.as_deref(),
+        filename.as_deref(),
+    ))
 }
 
 fn rand_id() -> String {
@@ -8563,6 +8755,7 @@ mod tests {
                 container: "mp4".into(),
                 height: Some(720),
                 preparing: false,
+                selection_key: Some("720".into()),
             })
         );
 
@@ -8768,6 +8961,7 @@ mod tests {
                     container: "mp4".into(),
                     height: Some(720),
                     preparing: false,
+                    selection_key: None,
                 }),
                 segments: Vec::new(),
                 etag: None,
@@ -9234,6 +9428,7 @@ mod tests {
             container: "mp4".into(),
             height: Some(720),
             preparing: false,
+            selection_key: None,
         };
         let info_json = serde_json::to_string(&entry_info).unwrap();
         assert_eq!(
@@ -9615,6 +9810,7 @@ mod tests {
                 container: "mp4".into(),
                 height: Some(1080),
                 preparing: false,
+                selection_key: Some("1080".into()),
             })
         );
 
@@ -11389,6 +11585,7 @@ mod tests {
                         container: "mp4".into(),
                         height: Some(360),
                         preparing: false,
+                        selection_key: None,
                     }),
                     segments: Vec::new(),
                     etag: None,
@@ -12611,5 +12808,86 @@ mod tests {
         );
 
         std::fs::remove_dir_all(app_data).unwrap();
+    }
+
+    #[test]
+    fn part53_duplicate_detection_and_autosort_subfolder_creation() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "fluxnet-part53-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        // 1. Auto-sort creates Videos and Music on demand when parent exists, never arbitrary folders
+        let videos_dest = base_dir.join("Videos").join("clip.mp4");
+        ensure_autosort_subfolder_if_needed(&videos_dest).unwrap();
+        assert!(base_dir.join("Videos").is_dir());
+
+        let music_dest = base_dir.join("Music").join("song.mp3");
+        ensure_autosort_subfolder_if_needed(&music_dest).unwrap();
+        assert!(base_dir.join("Music").is_dir());
+
+        let unknown_dest = base_dir.join("NonExistentCustom").join("file.zip");
+        ensure_autosort_subfolder_if_needed(&unknown_dest).unwrap();
+        assert!(!base_dir.join("NonExistentCustom").exists());
+
+        // 2. Duplicate detection matches canonical YouTube video ID + same quality when file exists
+        std::fs::write(&videos_dest, b"fake mp4 payload").unwrap();
+        let completed_entry = DownloadEntry {
+            id: "dl-p53-1".into(),
+            url: "https://www.youtube.com/watch?v=Bz5BR-ysC9s&list=RD123".into(),
+            destination: videos_dest.to_string_lossy().into_owned(),
+            filename: "clip.mp4".into(),
+            status: DownloadStatus::Completed,
+            total_bytes: Some(16),
+            downloaded_bytes: 16,
+            speed_bytes_per_second: 0.0,
+            elapsed_ms: 100,
+            remaining_seconds: Some(0.0),
+            error: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            attempts: 1,
+            hls_playlist: None,
+            hls_completed_parts: None,
+            website_media: Some(WebsiteMediaInfo {
+                format_id: "136".into(),
+                audio_format_id: Some("140".into()),
+                container: "mp4".into(),
+                height: Some(720),
+                preparing: false,
+                selection_key: Some("720".into()),
+            }),
+            segments: Vec::new(),
+            etag: None,
+            last_modified: None,
+            notifications_enabled: false,
+            notify_on_complete: false,
+            notify_on_failure: false,
+        };
+        let entries = vec![completed_entry];
+
+        // Same video (via youtu.be short URL) + same quality (720) -> duplicate match
+        let dup = find_duplicate_in_entries(
+            &entries,
+            "https://youtu.be/Bz5BR-ysC9s",
+            Some("720"),
+            Some("clip.mp4"),
+        );
+        assert!(dup.is_some());
+        assert_eq!(dup.unwrap().filename, "clip.mp4");
+
+        // Same video + different quality (480 or mp3) -> NO duplicate notice
+        assert!(find_duplicate_in_entries(&entries, "https://youtu.be/Bz5BR-ysC9s", Some("480"), None).is_none());
+        assert!(find_duplicate_in_entries(&entries, "https://youtu.be/Bz5BR-ysC9s", Some("mp3"), None).is_none());
+
+        // Delete file from disk -> NO duplicate notice
+        std::fs::remove_file(&videos_dest).unwrap();
+        assert!(find_duplicate_in_entries(&entries, "https://youtu.be/Bz5BR-ysC9s", Some("720"), None).is_none());
+
+        std::fs::remove_dir_all(base_dir).unwrap();
     }
 }

@@ -5611,6 +5611,69 @@ test("part 52d: File Info always preselects a valid rung, computes rung-specific
   assert.equal(validateWebsiteDestinationPath(backToMp4, "mp4").ok, true);
 });
 
+test("part 53: remembered quality preselection, always-ask override, and auto-sort subfolders", async () => {
+  const {
+    resolveDefaultWebsiteSelection,
+    resolveAutoSortSubfolder,
+    shouldShowAutoSortSuggestion,
+  } = await import("../../src/websiteDownload.mjs");
+
+  const catalog1080 = {
+    title: "1080p Video",
+    durationSeconds: 180,
+    extractor: "youtube",
+    bestAvailable: true,
+    formats: [
+      { formatId: "137", height: 1080, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 80_000_000, requiresSeparateAudio: true },
+      { formatId: "135", height: 480, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 25_000_000, requiresSeparateAudio: true },
+      { formatId: "140", height: null, hasVideo: false, hasAudio: true, videoCodec: "none", audioCodec: "mp4a", container: "m4a", fileSize: 4_000_000, requiresSeparateAudio: false },
+    ],
+  };
+  const catalog640 = {
+    title: "640p Clip",
+    durationSeconds: 60,
+    extractor: "facebook",
+    bestAvailable: false,
+    formats: [
+      { formatId: "v640", height: 640, hasVideo: true, hasAudio: false, videoCodec: "avc1", audioCodec: "none", container: "mp4", fileSize: 15_000_000, requiresSeparateAudio: true },
+      { formatId: "a140", height: null, hasVideo: false, hasAudio: true, videoCodec: "none", audioCodec: "mp4a", container: "m4a", fileSize: 1_500_000, requiresSeparateAudio: false },
+    ],
+  };
+
+  // Remembered 480p -> next video preselects 480p
+  assert.equal(resolveDefaultWebsiteSelection(catalog1080, null, "480"), "480");
+  // Remembered FLAC -> preselects FLAC
+  assert.equal(resolveDefaultWebsiteSelection(catalog1080, null, "flac"), "flac");
+  // Remembered 1080p on 640p source -> falls back to 640p (Source)
+  assert.equal(resolveDefaultWebsiteSelection(catalog640, null, "1080"), "640");
+  // "always-ask" restores highest <=1080p preselection
+  assert.equal(resolveDefaultWebsiteSelection(catalog1080, null, "always-ask"), "1080");
+  assert.equal(resolveDefaultWebsiteSelection(catalog640, null, "always-ask"), "640");
+  // Explicit overlay choice beats remembered quality
+  assert.equal(resolveDefaultWebsiteSelection(catalog1080, "mp3", "480"), "mp3");
+
+  // Auto-sort subfolder mapping
+  assert.equal(resolveAutoSortSubfolder("movie.mp4", "video/mp4"), "Videos");
+  assert.equal(resolveAutoSortSubfolder("clip.webm", null), "Videos");
+  assert.equal(resolveAutoSortSubfolder("song.mp3", "audio/mpeg"), "Music");
+  assert.equal(resolveAutoSortSubfolder("track.flac", null), "Music");
+  assert.equal(resolveAutoSortSubfolder("raw.wav", null), "Music");
+  assert.equal(resolveAutoSortSubfolder("orig.m4a", null), "Music");
+  assert.equal(resolveAutoSortSubfolder("archive.zip", "application/zip"), null);
+  assert.equal(resolveAutoSortSubfolder("report.pdf", "application/pdf"), null);
+
+  // One-time auto-sort suggestion trigger rules
+  assert.equal(shouldShowAutoSortSuggestion({ filename: "song.mp3", sortDownloadsIntoFolders: false, autoSortSuggestionShown: false }), true);
+  assert.equal(shouldShowAutoSortSuggestion({ filename: "song.flac", sortDownloadsIntoFolders: false, autoSortSuggestionShown: false }), true);
+  assert.equal(shouldShowAutoSortSuggestion({ filename: "song.wav", sortDownloadsIntoFolders: false, autoSortSuggestionShown: false }), true);
+  assert.equal(shouldShowAutoSortSuggestion({ filename: "song.m4a", sortDownloadsIntoFolders: false, autoSortSuggestionShown: false }), true);
+  // Video does not trigger, already-shown never triggers again, existing ON users never see it
+  assert.equal(shouldShowAutoSortSuggestion({ filename: "video.mp4", sortDownloadsIntoFolders: false, autoSortSuggestionShown: false }), false);
+  assert.equal(shouldShowAutoSortSuggestion({ filename: "song.mp3", sortDownloadsIntoFolders: false, autoSortSuggestionShown: true }), false);
+  assert.equal(shouldShowAutoSortSuggestion({ filename: "song.mp3", sortDownloadsIntoFolders: true, autoSortSuggestionShown: false }), false);
+});
+
+
 
 
 

@@ -6,11 +6,19 @@ import {
   AUDIO_SOURCE_HONEST_NOTE,
   buildWebsiteQualityLadder,
   replaceMediaPathExtension,
+  resolveAutoSortSubfolder,
   resolveDefaultWebsiteSelection,
   resolveWebsiteContainerExtension,
+  shouldShowAutoSortSuggestion,
   type VideoDiscovery,
   type WebsiteMediaInfo,
 } from "./websiteDownload.mjs";
+
+type DuplicateDownloadMatch = {
+  id: string;
+  filename: string;
+  destination: string;
+};
 
 export type DownloadSegmentInfo = {
   index: number;
@@ -122,12 +130,23 @@ export function resolveCategorySavePath(
   category: DownloadCategory,
   defaultDownloadDirectory: string | null | undefined,
   categoryDirectories: Record<string, string> | undefined,
+  sortIntoFolders = false,
+  mimeType: string | null = null,
 ): string {
   const remembered = categoryDirectories?.[category];
   if (remembered && remembered.trim()) {
     return joinDirectoryAndFilename(remembered, filename);
   }
   if (defaultDownloadDirectory && defaultDownloadDirectory.trim()) {
+    if (sortIntoFolders) {
+      const subfolder = resolveAutoSortSubfolder(filename, mimeType);
+      if (subfolder) {
+        return joinDirectoryAndFilename(
+          joinDirectoryAndFilename(defaultDownloadDirectory, subfolder),
+          filename,
+        );
+      }
+    }
     return joinDirectoryAndFilename(defaultDownloadDirectory, filename);
   }
   return filename;
@@ -166,6 +185,10 @@ export function DownloadFileInfoDialog({
   request,
   defaultDownloadDirectory,
   categoryDirectories,
+  preferredQuality = null,
+  sortDownloadsIntoFolders = false,
+  autoSortSuggestionShown = false,
+  onAutoSortSuggestionDecision,
   discovering = false,
   discoveryError = null,
   onRememberCategoryPath,
@@ -177,6 +200,10 @@ export function DownloadFileInfoDialog({
   request: PendingFileInfoRequest;
   defaultDownloadDirectory: string | null;
   categoryDirectories: Record<string, string>;
+  preferredQuality?: string | null;
+  sortDownloadsIntoFolders?: boolean;
+  autoSortSuggestionShown?: boolean;
+  onAutoSortSuggestionDecision?: (enableAutoSort: boolean) => Promise<void> | void;
   discovering?: boolean;
   discoveryError?: string | null;
   onRememberCategoryPath: (category: DownloadCategory, directory: string) => Promise<void>;
@@ -190,9 +217,19 @@ export function DownloadFileInfoDialog({
   const [fallbackDownloadDir, setFallbackDownloadDir] = useState<string | null>(null);
   const effectiveDefaultDir = defaultDownloadDirectory || fallbackDownloadDir;
   const [savePath, setSavePath] = useState<string>(() =>
-    resolveCategorySavePath(request.filename, initialCategory, defaultDownloadDirectory, categoryDirectories),
+    resolveCategorySavePath(
+      request.filename,
+      initialCategory,
+      defaultDownloadDirectory,
+      categoryDirectories,
+      sortDownloadsIntoFolders,
+      request.mimeType ?? null,
+    ),
   );
   const [userEditedPath, setUserEditedPath] = useState(false);
+  const [duplicateMatch, setDuplicateMatch] = useState<DuplicateDownloadMatch | null>(null);
+  const [showAutoSortPrompt, setShowAutoSortPrompt] = useState(false);
+  const [suggestionHandledLocally, setSuggestionHandledLocally] = useState(false);
 
   useEffect(() => {
     if (defaultDownloadDirectory && defaultDownloadDirectory.trim()) return;
@@ -214,18 +251,27 @@ export function DownloadFileInfoDialog({
       category,
       effectiveDefaultDir,
       categoryDirectories,
+      sortDownloadsIntoFolders,
+      request.mimeType ?? null,
     );
     setSavePath((prev) => {
       if (!isAbsoluteSavePath(prev) && isAbsoluteSavePath(resolved)) {
         return resolved;
       }
-      const prevFile = prev.split(/[\\/]/).pop() || "";
-      if (prevFile !== request.filename && isAbsoluteSavePath(resolved)) {
+      if (prev !== resolved && isAbsoluteSavePath(resolved)) {
         return resolved;
       }
       return prev;
     });
-  }, [request.filename, category, effectiveDefaultDir, categoryDirectories, userEditedPath]);
+  }, [
+    request.filename,
+    request.mimeType,
+    category,
+    effectiveDefaultDir,
+    categoryDirectories,
+    sortDownloadsIntoFolders,
+    userEditedPath,
+  ]);
   const [fileSize, setFileSize] = useState<number | null>(request.fileSizeBytes ?? null);
   const [description, setDescription] = useState<string>("");
   const [rememberPath, setRememberPath] = useState(false);
@@ -233,7 +279,7 @@ export function DownloadFileInfoDialog({
   const [error, setError] = useState<string | null>(null);
 
   const effectiveWebsiteSelection = request.kind === "website" && request.websiteCatalog
-    ? resolveDefaultWebsiteSelection(request.websiteCatalog, request.websiteFormatSelection)
+    ? resolveDefaultWebsiteSelection(request.websiteCatalog, request.websiteFormatSelection, preferredQuality)
     : (request.websiteFormatSelection ?? "bestAvailable");
 
   const effectiveWebsiteExtension = request.kind === "website" && request.websiteCatalog
@@ -248,6 +294,27 @@ export function DownloadFileInfoDialog({
     });
     setError(null);
   }, [effectiveWebsiteExtension]);
+
+  useEffect(() => {
+    let active = true;
+    const selectionKey = request.kind === "website"
+      ? (request.websiteCatalog ? effectiveWebsiteSelection : (request.websiteFormatSelection ?? null))
+      : null;
+    void invoke<DuplicateDownloadMatch | null>("check_duplicate_download", {
+      url: request.url,
+      selectionKey,
+      filename: request.filename,
+    })
+      .then((match) => {
+        if (active) setDuplicateMatch(match ?? null);
+      })
+      .catch(() => {
+        if (active) setDuplicateMatch(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [request.kind, request.url, request.filename, request.websiteCatalog, request.websiteFormatSelection, effectiveWebsiteSelection]);
 
   useEffect(() => {
     if (request.kind === "website") {
@@ -285,7 +352,16 @@ export function DownloadFileInfoDialog({
   const handleCategoryChange = (nextCategory: DownloadCategory) => {
     setCategory(nextCategory);
     const currentFile = savePath.split(/[\\/]/).pop() || request.filename;
-    setSavePath(resolveCategorySavePath(currentFile, nextCategory, effectiveDefaultDir, categoryDirectories));
+    setSavePath(
+      resolveCategorySavePath(
+        currentFile,
+        nextCategory,
+        effectiveDefaultDir,
+        categoryDirectories,
+        sortDownloadsIntoFolders,
+        request.mimeType ?? null,
+      ),
+    );
   };
 
   const handleBrowse = async () => {
@@ -304,30 +380,70 @@ export function DownloadFileInfoDialog({
     }
   };
 
+  const runSubmitWithDestination = async (mode: "start" | "later", targetPath: string) => {
+    setSubmitting(mode);
+    setError(null);
+    try {
+      if (rememberPath) {
+        const parentDir = extractParentDirectory(targetPath);
+        if (parentDir) {
+          await onRememberCategoryPath(category, parentDir);
+        }
+      }
+      if (mode === "start") {
+        await onStartDownload(targetPath);
+      } else {
+        await onDownloadLater(targetPath);
+      }
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : String(submitError));
+      setSubmitting(null);
+    }
+  };
+
   const handleSubmit = async (mode: "start" | "later") => {
     const trimmed = savePath.trim();
     if (!trimmed) {
       setError("Choose a Save As destination path before starting.");
       return;
     }
-    setSubmitting(mode);
-    setError(null);
-    try {
-      if (rememberPath) {
-        const parentDir = extractParentDirectory(trimmed);
-        if (parentDir) {
-          await onRememberCategoryPath(category, parentDir);
-        }
-      }
-      if (mode === "start") {
-        await onStartDownload(trimmed);
-      } else {
-        await onDownloadLater(trimmed);
-      }
-    } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : String(submitError));
-      setSubmitting(null);
+    if (
+      mode === "start"
+      && shouldShowAutoSortSuggestion({
+        filename: trimmed,
+        mimeType: request.mimeType ?? null,
+        sortDownloadsIntoFolders,
+        autoSortSuggestionShown: autoSortSuggestionShown || suggestionHandledLocally,
+      })
+    ) {
+      setSuggestionHandledLocally(true);
+      setShowAutoSortPrompt(true);
+      // Persist shown flag immediately so even if ignored/closed it never nags again.
+      void Promise.resolve(onAutoSortSuggestionDecision?.(false)).catch(() => {});
+      return;
     }
+    await runSubmitWithDestination(mode, trimmed);
+  };
+
+  const handleAutoSortChoice = async (enableAutoSort: boolean) => {
+    setShowAutoSortPrompt(false);
+    let finalDest = savePath.trim();
+    if (enableAutoSort) {
+      await Promise.resolve(onAutoSortSuggestionDecision?.(true)).catch(() => {});
+      if (!userEditedPath) {
+        const currentFile = finalDest.split(/[\\/]/).pop() || request.filename;
+        finalDest = resolveCategorySavePath(
+          currentFile,
+          category,
+          effectiveDefaultDir,
+          categoryDirectories,
+          true,
+          request.mimeType ?? null,
+        );
+        setSavePath(finalDest);
+      }
+    }
+    await runSubmitWithDestination("start", finalDest);
   };
 
   return (
@@ -454,6 +570,21 @@ export function DownloadFileInfoDialog({
             </div>
           )}
 
+          {duplicateMatch && !error && (
+            <div className="fn-dialog-duplicate-notice" role="status" data-testid="fileinfo-duplicate-notice">
+              <span className="fn-dialog-duplicate-text" title={duplicateMatch.destination}>
+                Already downloaded — {duplicateMatch.filename}
+              </span>
+              <button
+                className="secondary-button fn-compact-btn"
+                type="button"
+                onClick={() => void invoke("open_download_containing_folder", { id: duplicateMatch.id }).catch(() => {})}
+              >
+                Open folder
+              </button>
+            </div>
+          )}
+
           {error && <div className="download-entry-error fn-dialog-alert" role="alert">{error}</div>}
         </div>
 
@@ -473,7 +604,7 @@ export function DownloadFileInfoDialog({
               disabled={submitting !== null}
               onClick={() => void handleSubmit("start")}
             >
-              {submitting === "start" ? "Starting…" : "Start Download"}
+              {submitting === "start" ? "Starting…" : (duplicateMatch ? "Download again" : "Start Download")}
             </button>
             <button
               className="secondary-button"
@@ -485,6 +616,48 @@ export function DownloadFileInfoDialog({
             </button>
           </div>
         </div>
+        {showAutoSortPrompt && (
+          <div
+            className="fn-autosort-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="fn-autosort-title"
+            data-testid="autosort-suggestion-popup"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) {
+                void handleAutoSortChoice(false);
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                void handleAutoSortChoice(false);
+              }
+            }}
+          >
+            <div className="fn-autosort-card">
+              <strong id="fn-autosort-title">Keep music organized?</strong>
+              <p>FluxNet can save audio to a Music folder and videos to a Videos folder automatically.</p>
+              <div className="fn-autosort-actions">
+                <button
+                  className="secondary-button fn-compact-btn"
+                  type="button"
+                  onClick={() => void handleAutoSortChoice(false)}
+                >
+                  Not now
+                </button>
+                <button
+                  className="test-connection-button fn-compact-btn"
+                  type="button"
+                  autoFocus
+                  onClick={() => void handleAutoSortChoice(true)}
+                >
+                  Turn on
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

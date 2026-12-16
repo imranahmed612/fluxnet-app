@@ -88,6 +88,7 @@ export async function cancelDuplicateBrowserDownload(downloadId, downloadsApi = 
 
 let detectedResourcesQueue = Promise.resolve();
 let useBrowserLoginForDownloads = false;
+let preferredQualitySetting = null;
 
 export async function exportSiteCookiesIfEnabled(targetUrl, loginEnabled, cookiesApi = chrome.cookies) {
   if (loginEnabled !== true || !cookiesApi || typeof cookiesApi.getAll !== "function") {
@@ -364,7 +365,15 @@ function sendNativeMessageOnce(message, timeoutMs = NATIVE_MESSAGE_TIMEOUT_MS) {
         if (typeof response.useBrowserLogin === "boolean") {
           useBrowserLoginForDownloads = response.useBrowserLogin;
         }
-        void chrome.storage.local.set({ fluxnetConnected: true, reconnectAttempt: 0 });
+        const nextPreferredQuality = typeof response.preferredQuality === "string" && response.preferredQuality.trim()
+          ? response.preferredQuality.trim().toLowerCase()
+          : null;
+        preferredQualitySetting = nextPreferredQuality;
+        void chrome.storage.local.set({
+          fluxnetConnected: true,
+          reconnectAttempt: 0,
+          fluxnetPreferredQuality: nextPreferredQuality,
+        });
         clearFastRetryTimer();
         void chrome.alarms.clear(RECONNECT_ALARM);
         void chrome.alarms.create(HEALTH_ALARM, { delayInMinutes: HEARTBEAT_INTERVAL_MINUTES });

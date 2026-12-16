@@ -93,7 +93,20 @@ export function buildWebsiteQualityLadder(
 export function resolveDefaultWebsiteSelection(
   catalog: VideoDiscovery | null,
   requestedKey?: string | null,
+  preferredQuality?: string | null,
 ): string;
+
+export function resolveAutoSortSubfolder(
+  filename: string,
+  mimeType?: string | null,
+): "Videos" | "Music" | null;
+
+export function shouldShowAutoSortSuggestion(params: {
+  filename: string;
+  mimeType?: string | null;
+  sortDownloadsIntoFolders?: boolean;
+  autoSortSuggestionShown?: boolean;
+}): boolean;
 
 export function replaceMediaPathExtension(
   pathValue: string,

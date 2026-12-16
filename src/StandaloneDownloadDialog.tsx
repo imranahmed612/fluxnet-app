@@ -45,6 +45,9 @@ type StandaloneAppSettings = {
   categoryDownloadDirectories?: Record<string, string>;
   showDownloadCompleteDialog?: boolean;
   useBrowserLoginForDownloads?: boolean;
+  preferredQuality?: string | null;
+  sortDownloadsIntoFolders?: boolean;
+  autoSortSuggestionShown?: boolean;
   [key: string]: unknown;
 };
 
@@ -135,6 +138,7 @@ export function StandaloneDownloadDialog() {
       const resolvedSelection = resolveDefaultWebsiteSelection(
         req.websiteCatalog,
         req.websiteFormatSelection,
+        settingsRef.current.preferredQuality ?? null,
       );
       const expectedExtension = resolveWebsiteContainerExtension(
         req.websiteCatalog,
@@ -144,6 +148,7 @@ export function StandaloneDownloadDialog() {
       if (!validated.ok) {
         throw new Error(validated.error);
       }
+      void invoke("remember_preferred_quality", { quality: resolvedSelection }).catch(() => {});
       created = await invoke<DialogDownloadEntry>("start_website_download", {
         url: req.url,
         destination: validated.destination,
@@ -265,7 +270,11 @@ export function StandaloneDownloadDialog() {
           activeDiscoveryUrlRef.current = null;
 
           if (discovered) {
-            const resolvedSelection = resolveDefaultWebsiteSelection(discovered, selectionKey);
+            const resolvedSelection = resolveDefaultWebsiteSelection(
+              discovered,
+              selectionKey,
+              latestSettings.preferredQuality ?? null,
+            );
             const ext = resolveWebsiteContainerExtension(discovered, resolvedSelection) ?? immediateExt;
             const resolvedSize = resolveWebsiteEstimatedFileSize(discovered, resolvedSelection);
             const updatedFilename = replaceMediaPathExtension(initialRequest.filename, ext);
@@ -487,10 +496,27 @@ export function StandaloneDownloadDialog() {
           request={phase.request}
           defaultDownloadDirectory={settings.defaultDownloadDirectory || systemDownloadDir}
           categoryDirectories={settings.categoryDownloadDirectories ?? {}}
+          preferredQuality={settings.preferredQuality ?? null}
+          sortDownloadsIntoFolders={Boolean(settings.sortDownloadsIntoFolders)}
+          autoSortSuggestionShown={Boolean(settings.autoSortSuggestionShown)}
+          onAutoSortSuggestionDecision={async (enableAutoSort) => {
+            setSettings((cur) => ({
+              ...cur,
+              autoSortSuggestionShown: true,
+              sortDownloadsIntoFolders: enableAutoSort ? true : cur.sortDownloadsIntoFolders,
+            }));
+            settingsRef.current = {
+              ...settingsRef.current,
+              autoSortSuggestionShown: true,
+              sortDownloadsIntoFolders: enableAutoSort ? true : settingsRef.current.sortDownloadsIntoFolders,
+            };
+            await invoke("record_auto_sort_suggestion", { enableAutoSort }).catch(() => {});
+          }}
           discovering={phase.discovering}
           discoveryError={phase.discoveryError}
           onRememberCategoryPath={handleRememberCategoryPath}
           onChangeWebsiteFormat={(nextKey) => {
+            void invoke("remember_preferred_quality", { quality: nextKey }).catch(() => {});
             setPhase((current) => {
               if (current.kind !== "file-info" || !current.request.websiteCatalog) return current;
               const ext = resolveWebsiteContainerExtension(current.request.websiteCatalog, nextKey) ?? "mp4";

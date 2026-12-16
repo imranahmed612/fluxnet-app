@@ -282,6 +282,9 @@ type AppSettings = {
   categoryDownloadDirectories?: Record<string, string>;
   showDownloadCompleteDialog?: boolean;
   useBrowserLoginForDownloads?: boolean;
+  preferredQuality?: string | null;
+  sortDownloadsIntoFolders?: boolean;
+  autoSortSuggestionShown?: boolean;
 };
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -305,6 +308,9 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   categoryDownloadDirectories: {},
   showDownloadCompleteDialog: true,
   useBrowserLoginForDownloads: false,
+  preferredQuality: null,
+  sortDownloadsIntoFolders: false,
+  autoSortSuggestionShown: false,
 };
 
 type UpdateStatus =
@@ -1357,6 +1363,81 @@ function SettingsPage({
                 onChange={(val) => updateDownloadSettings({ bandwidthLimitMbps: Number(val) })}
               />
             </div>
+            <div className="settings-field">
+              <span>Preferred quality</span>
+              <CustomSelect
+                value={settings.preferredQuality ?? "auto"}
+                ariaLabel="Preferred quality"
+                testId="settings-preferred-quality"
+                groups={[
+                  {
+                    label: "",
+                    options: [
+                      { value: "auto", label: "Remember last choice", hint: "Highest ≤1080p until chosen" },
+                      { value: "always-ask", label: "Always ask", hint: "Always default to highest ≤1080p" },
+                    ],
+                  },
+                  {
+                    label: "Video",
+                    options: [1080, 720, 480, 360, 240, 144].map((h) => ({
+                      value: String(h),
+                      label: `Video — ${h}p`,
+                    })),
+                  },
+                  {
+                    label: "Audio",
+                    options: [
+                      { value: "mp3", label: "MP3", hint: "Plays everywhere" },
+                      { value: "mp3-320", label: "MP3 320 kbps", hint: "Highest MP3 quality" },
+                      { value: "audio-original", label: "Original audio", hint: "Exact source quality" },
+                      { value: "flac", label: "FLAC", hint: "Lossless" },
+                      { value: "wav", label: "WAV", hint: "For editing" },
+                    ],
+                  },
+                ]}
+                onChange={(val) => {
+                  const nextQuality = val === "auto" ? null : val;
+                  const previous = settings.preferredQuality ?? null;
+                  onSettingsChange({ ...settings, preferredQuality: nextQuality });
+                  void (async () => {
+                    try {
+                      const persisted = await invoke<AppSettings>("get_app_settings");
+                      await invoke("save_app_settings", {
+                        value: { ...persisted, preferredQuality: nextQuality },
+                      });
+                    } catch {
+                      onSettingsChange({ ...settings, preferredQuality: previous });
+                    }
+                  })();
+                }}
+              />
+            </div>
+            <label className="settings-choice">
+              <span>
+                <strong>Sort downloads into folders</strong>
+                <small>Place videos in Videos\ and audio in Music\ inside the default download folder. Explicit Browse or category paths always take priority.</small>
+              </span>
+              <input
+                type="checkbox"
+                data-testid="toggle-sort-folders"
+                checked={settings.sortDownloadsIntoFolders ?? false}
+                onChange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  const previous = settings.sortDownloadsIntoFolders ?? false;
+                  onSettingsChange({ ...settings, sortDownloadsIntoFolders: enabled });
+                  void (async () => {
+                    try {
+                      const persisted = await invoke<AppSettings>("get_app_settings");
+                      await invoke("save_app_settings", {
+                        value: { ...persisted, sortDownloadsIntoFolders: enabled },
+                      });
+                    } catch {
+                      onSettingsChange({ ...settings, sortDownloadsIntoFolders: previous });
+                    }
+                  })();
+                }}
+              />
+            </label>
             <label className="settings-choice">
               <span><strong>Download completed notifications</strong><small>Show a Windows notification after a download completes.</small></span>
               <input type="checkbox" checked={downloadSettings.notifyOnComplete} onChange={(event) => updateDownloadSettings({ notifyOnComplete: event.currentTarget.checked })} />
@@ -4109,7 +4190,11 @@ function App() {
             }
 
             if (discovered) {
-              const selectionKey = resolveDefaultWebsiteSelection(discovered, resource.desiredQuality);
+              const selectionKey = resolveDefaultWebsiteSelection(
+                discovered,
+                resource.desiredQuality,
+                appSettings.preferredQuality ?? null,
+              );
               const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? "mp4";
               const suggestedFilename = await invoke<string>("get_download_filename", {
                 url: resource.url,
@@ -4415,6 +4500,7 @@ function App() {
       const resolvedSelection = resolveDefaultWebsiteSelection(
         req.websiteCatalog,
         req.websiteFormatSelection,
+        appSettings.preferredQuality ?? null,
       );
       const expectedExtension = resolveWebsiteContainerExtension(
         req.websiteCatalog,
@@ -4423,6 +4509,13 @@ function App() {
       const validated = validateWebsiteDestinationPath(destination, expectedExtension);
       if (!validated.ok) {
         throw new Error(validated.error);
+      }
+      if (appSettings.preferredQuality !== "always-ask") {
+        void invoke<string | null>("remember_preferred_quality", { quality: resolvedSelection })
+          .then((saved) => {
+            if (saved) setAppSettings((cur) => ({ ...cur, preferredQuality: saved }));
+          })
+          .catch(() => {});
       }
       created = await invoke<DownloadEntry>("start_website_download", {
         url: req.url,
@@ -4684,8 +4777,26 @@ function App() {
           request={pendingFileInfo}
           defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
           categoryDirectories={appSettings.categoryDownloadDirectories ?? {}}
+          preferredQuality={appSettings.preferredQuality ?? null}
+          sortDownloadsIntoFolders={Boolean(appSettings.sortDownloadsIntoFolders)}
+          autoSortSuggestionShown={Boolean(appSettings.autoSortSuggestionShown)}
+          onAutoSortSuggestionDecision={async (enableAutoSort) => {
+            setAppSettings((cur) => ({
+              ...cur,
+              autoSortSuggestionShown: true,
+              sortDownloadsIntoFolders: enableAutoSort ? true : cur.sortDownloadsIntoFolders,
+            }));
+            await invoke("record_auto_sort_suggestion", { enableAutoSort }).catch(() => {});
+          }}
           onRememberCategoryPath={handleRememberCategoryPath}
           onChangeWebsiteFormat={(nextKey) => {
+            if (appSettings.preferredQuality !== "always-ask") {
+              void invoke<string | null>("remember_preferred_quality", { quality: nextKey })
+                .then((saved) => {
+                  if (saved) setAppSettings((cur) => ({ ...cur, preferredQuality: saved }));
+                })
+                .catch(() => {});
+            }
             setPendingFileInfo((current) => {
               if (!current || !current.websiteCatalog) return current;
               const ext = resolveWebsiteContainerExtension(current.websiteCatalog, nextKey) ?? "mp4";

@@ -111,6 +111,8 @@ struct NativeResponse {
     use_browser_login: bool,
     #[serde(default)]
     handoff_ack: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred_quality: Option<String>,
 }
 
 pub struct BrowserBridge {
@@ -875,21 +877,27 @@ fn handle_native_message(
             return Err(error);
         }
     };
-    let use_browser_login = app
+    let app_settings_snapshot = app
         .try_state::<crate::app_settings::AppSettingsState>()
-        .and_then(|state| state.get().ok())
+        .and_then(|state| state.get().ok());
+    let use_browser_login = app_settings_snapshot
+        .as_ref()
         .is_some_and(|s| s.use_browser_login_for_downloads);
+    let preferred_quality = app_settings_snapshot
+        .as_ref()
+        .and_then(|s| s.preferred_quality.clone());
     let response = if message.action == "ping" {
         Ok(NativeResponse {
             ok: true,
             message: "FluxNet is connected.".into(),
             use_browser_login,
             handoff_ack: false,
+            preferred_quality,
         })
     } else if message.action == "preDiscover" {
-        handle_pre_discover_message(message, app, use_browser_login)
+        handle_pre_discover_message(message, app, use_browser_login, preferred_quality)
     } else {
-        handle_resource_message(message, bridge, app, use_browser_login)
+        handle_resource_message(message, bridge, app, use_browser_login, preferred_quality)
     };
     match response {
         Ok(response) => {
@@ -923,6 +931,7 @@ fn handle_pre_discover_message(
     message: NativeMessage,
     app: &AppHandle,
     use_browser_login: bool,
+    preferred_quality: Option<String>,
 ) -> Result<NativeResponse, String> {
     let mut resource = message.resource.ok_or_else(|| {
         "The browser message did not include a media resource.".to_owned()
@@ -949,6 +958,7 @@ fn handle_pre_discover_message(
         message: "Pre-discovery started.".into(),
         use_browser_login,
         handoff_ack: false,
+        preferred_quality,
     })
 }
 
@@ -957,6 +967,7 @@ fn handle_resource_message(
     bridge: &BrowserBridge,
     app: &AppHandle,
     use_browser_login: bool,
+    preferred_quality: Option<String>,
 ) -> Result<NativeResponse, String> {
     let is_download = message.action == "sendDownload";
     let mut resource =
@@ -1036,6 +1047,7 @@ fn handle_resource_message(
         },
         use_browser_login,
         handoff_ack: is_download,
+        preferred_quality,
     })
 }
 
@@ -1195,6 +1207,7 @@ fn process_pipe_message(
             message,
             use_browser_login: false,
             handoff_ack: false,
+            preferred_quality: None,
         },
     };
     let response = serde_json::to_vec(&response).map_err(|error| error.to_string())?;

@@ -302,17 +302,49 @@ export function buildWebsiteQualityLadder(catalog) {
   return { sourceMaxHeight, videoRungs, audioChoices };
 }
 
-export function resolveDefaultWebsiteSelection(catalog, requestedKey = null) {
+export function resolveDefaultWebsiteSelection(
+  catalog,
+  requestedKey = null,
+  preferredQuality = null,
+) {
   const ladder = buildWebsiteQualityLadder(catalog);
-  const normalized = typeof requestedKey === "string" ? requestedKey.trim().toLowerCase() : "";
-  if (normalized && normalized !== "bestavailable") {
+  const pickIfValid = (rawKey) => {
+    const normalized = typeof rawKey === "string" ? rawKey.trim().toLowerCase() : "";
+    if (!normalized || normalized === "bestavailable" || normalized === "always-ask") return null;
     const enabledVideo = ladder.videoRungs.find((r) => !r.disabled && r.key.toLowerCase() === normalized);
     if (enabledVideo) return enabledVideo.key;
     const audioMatch = ladder.audioChoices.find((a) => a.key.toLowerCase() === normalized);
     if (audioMatch) return audioMatch.key;
-  }
+    return null;
+  };
+  const explicitMatch = pickIfValid(requestedKey);
+  if (explicitMatch) return explicitMatch;
+  const preferredMatch = pickIfValid(preferredQuality);
+  if (preferredMatch) return preferredMatch;
   const highestEnabled = ladder.videoRungs.find((r) => !r.disabled);
   return highestEnabled ? highestEnabled.key : "1080";
+}
+
+export function resolveAutoSortSubfolder(filename, mimeType = null) {
+  const lower = typeof filename === "string" ? filename.trim().toLowerCase() : "";
+  const mime = typeof mimeType === "string" ? mimeType.trim().toLowerCase() : "";
+  if (/\.(mp4|webm|mkv|mov|avi|m4v|flv|wmv)$/.test(lower) || mime.startsWith("video/")) {
+    return "Videos";
+  }
+  if (/\.(mp3|m4a|opus|flac|wav|aac|ogg)$/.test(lower) || mime.startsWith("audio/")) {
+    return "Music";
+  }
+  return null;
+}
+
+export function shouldShowAutoSortSuggestion({
+  filename,
+  mimeType = null,
+  sortDownloadsIntoFolders = false,
+  autoSortSuggestionShown = false,
+}) {
+  if (sortDownloadsIntoFolders || autoSortSuggestionShown) return false;
+  return resolveAutoSortSubfolder(filename, mimeType) === "Music";
 }
 
 export function replaceMediaPathExtension(pathValue, nextExtension) {

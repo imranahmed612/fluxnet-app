@@ -1427,6 +1427,83 @@ html[data-color-scheme="light"] {
   flex: 0 0 auto;
 }
 
+/* Part 53: Calm inline duplicate notice inside Download File Info */
+.fn-dialog-duplicate-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--os-accent-border);
+  border-radius: 8px;
+  background: var(--os-accent-soft);
+  color: var(--os-text);
+  font-size: 12px;
+}
+
+.fn-dialog-duplicate-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--os-text);
+}
+
+/* Part 53: One-time calm Olive & Sand auto-sort suggestion popup */
+.fn-dialog-fileinfo {
+  position: relative;
+}
+
+.fn-autosort-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  border-radius: inherit;
+  background: rgba(12, 14, 9, 0.72);
+  backdrop-filter: blur(3px);
+}
+
+html[data-color-scheme="light"] .fn-autosort-overlay {
+  background: rgba(24, 27, 18, 0.35);
+}
+
+.fn-autosort-card {
+  width: 100%;
+  max-width: 390px;
+  padding: 18px 20px;
+  border: 1px solid var(--os-border-hover);
+  border-radius: 12px;
+  background: var(--os-dd-bg);
+  color: var(--os-text);
+  box-shadow: var(--os-shadow-dialog);
+  display: grid;
+  gap: 10px;
+}
+
+.fn-autosort-card strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--os-text);
+}
+
+.fn-autosort-card p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--os-text-secondary);
+}
+
+.fn-autosort-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 /* --------------------------------------------------------------------------
    Reduced Motion (disable lift/scale, preserve calm color fades)
    -------------------------------------------------------------------------- */

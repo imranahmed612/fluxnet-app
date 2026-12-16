@@ -62,6 +62,25 @@ try {
 }
 removeOrphanedOverlayHosts();
 
+let preferredQuality = null;
+try {
+  if (chrome?.storage?.local?.get) {
+    void Promise.resolve(chrome.storage.local.get("fluxnetPreferredQuality")).then((stored) => {
+      const val = stored?.fluxnetPreferredQuality;
+      preferredQuality = typeof val === "string" && val.trim() ? val.trim().toLowerCase() : null;
+    }).catch(() => {});
+  }
+  if (chrome?.storage?.onChanged?.addListener) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes?.fluxnetPreferredQuality) return;
+      const val = changes.fluxnetPreferredQuality.newValue;
+      preferredQuality = typeof val === "string" && val.trim() ? val.trim().toLowerCase() : null;
+    });
+  }
+} catch {
+  /* ignore in non-extension harnesses */
+}
+
 function createHandoffId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -1156,18 +1175,30 @@ function updateSelector(overlay) {
       formatOptionValues.push(mediaType);
     }
     const firstEnabledChoice = qualityChoices.find((choice) => !choice.disabled) || qualityChoices[0];
+    const preferredFormatVal = preferredQuality && preferredQuality !== "always-ask"
+      ? `website-video:${preferredQuality}`
+      : null;
     const nextFormatVal = formatOptionValues.includes(requestedFormat)
       ? requestedFormat
-      : firstEnabledChoice
-        ? firstEnabledChoice.value
-        : availableFormats.includes("website-video")
-          ? "website-video"
-          : availableFormats.includes("mp4") ? "mp4" : availableFormats[0];
+      : (preferredFormatVal && formatOptionValues.includes(preferredFormatVal))
+        ? preferredFormatVal
+        : firstEnabledChoice
+          ? firstEnabledChoice.value
+          : availableFormats.includes("website-video")
+            ? "website-video"
+            : availableFormats.includes("mp4") ? "mp4" : availableFormats[0];
     renderCustomOverlayDropdown(
       format,
       formatGroups,
       nextFormatVal,
       () => {
+        if (preferredQuality !== "always-ask" && typeof format.value === "string" && format.value.startsWith("website-video:")) {
+          const chosen = format.value.slice("website-video:".length);
+          if (chosen) {
+            preferredQuality = chosen;
+            try { void chrome?.storage?.local?.set?.({ fluxnetPreferredQuality: chosen }); } catch { /* ignore */ }
+          }
+        }
         updateSelector(overlay);
         updateQualityStatus(overlay);
       },

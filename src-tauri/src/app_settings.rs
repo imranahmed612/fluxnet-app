@@ -34,6 +34,12 @@ pub struct AppSettings {
     pub show_download_complete_dialog: bool,
     #[serde(default)]
     pub use_browser_login_for_downloads: bool,
+    #[serde(default)]
+    pub preferred_quality: Option<String>,
+    #[serde(default)]
+    pub sort_downloads_into_folders: bool,
+    #[serde(default)]
+    pub auto_sort_suggestion_shown: bool,
 }
 
 impl Default for AppSettings {
@@ -59,6 +65,9 @@ impl Default for AppSettings {
             category_download_directories: std::collections::BTreeMap::new(),
             show_download_complete_dialog: true,
             use_browser_login_for_downloads: false,
+            preferred_quality: None,
+            sort_downloads_into_folders: false,
+            auto_sort_suggestion_shown: false,
         }
     }
 }
@@ -179,9 +188,39 @@ fn rollback_startup(previous_value: bool, error: String) -> String {
     }
 }
 
+fn is_valid_preferred_quality(value: &str) -> bool {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if matches!(
+        trimmed.as_str(),
+        "always-ask"
+            | "1080"
+            | "720"
+            | "480"
+            | "360"
+            | "240"
+            | "144"
+            | "mp3"
+            | "mp3-320"
+            | "audio-original"
+            | "flac"
+            | "wav"
+    ) {
+        return true;
+    }
+    if let Ok(height) = trimmed.parse::<u32>() {
+        return (144..=1080).contains(&height);
+    }
+    false
+}
+
 fn validate_settings(settings: &AppSettings) -> Result<(), String> {
     if !["dark", "light", "system"].contains(&settings.theme.as_str()) {
         return Err("Choose Dark, Light, or System for the theme.".into());
+    }
+    if let Some(ref quality) = settings.preferred_quality {
+        if !is_valid_preferred_quality(quality) {
+            return Err("Choose a valid preferred quality or Always ask.".into());
+        }
     }
     if ![1, 2, 5].contains(&settings.network_interval_seconds) {
         return Err("Choose a network monitoring interval of 1, 2, or 5 seconds.".into());
@@ -495,6 +534,40 @@ pub fn save_app_settings(
     value: AppSettings,
 ) -> Result<(), String> {
     settings.save(value)
+}
+
+#[tauri::command]
+pub fn remember_preferred_quality(
+    settings: tauri::State<'_, AppSettingsState>,
+    quality: String,
+) -> Result<Option<String>, String> {
+    let normalized = quality.trim().to_ascii_lowercase();
+    if !is_valid_preferred_quality(&normalized) || normalized == "always-ask" {
+        return Err("Invalid quality choice.".into());
+    }
+    let mut current = settings.get()?;
+    if current.preferred_quality.as_deref() == Some("always-ask") {
+        return Ok(current.preferred_quality);
+    }
+    if current.preferred_quality.as_deref() == Some(normalized.as_str()) {
+        return Ok(current.preferred_quality);
+    }
+    current.preferred_quality = Some(normalized.clone());
+    settings.save(current)?;
+    Ok(Some(normalized))
+}
+
+#[tauri::command]
+pub fn record_auto_sort_suggestion(
+    settings: tauri::State<'_, AppSettingsState>,
+    enable_auto_sort: bool,
+) -> Result<(), String> {
+    let mut current = settings.get()?;
+    current.auto_sort_suggestion_shown = true;
+    if enable_auto_sort {
+        current.sort_downloads_into_folders = true;
+    }
+    settings.save(current)
 }
 
 #[cfg(windows)]

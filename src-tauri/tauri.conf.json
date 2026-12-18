@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FluxNet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.administrator.fluxnet",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -18,13 +18,44 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "base-uri": "'self'",
+        "connect-src": "ipc: http://ipc.localhost",
+        "font-src": "'self' data:",
+        "form-action": "'self'",
+        "img-src": "'self' asset: http://asset.localhost blob: data:",
+        "object-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'"
+      },
+      "devCsp": {
+        "default-src": "'self'",
+        "base-uri": "'self'",
+        "connect-src": "ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420",
+        "font-src": "'self' data:",
+        "form-action": "'self'",
+        "img-src": "'self' asset: http://asset.localhost blob: data:",
+        "object-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'"
+      }
     }
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "publisher": "Imran",
-    "targets": "all",
+    "targets": ["nsis"],
+    "resources": {
+      "../browser-extension/install-native-host.ps1": "install-native-host.ps1",
+      "../browser-extension/uninstall-native-host.ps1": "uninstall-native-host.ps1"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -32,5 +63,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY3QThDNTQ4NEJFMjQyMjQKUldRa1F1SkxTTVdvOTREV2ZCWlFIZ2Q4ZjJmb3BQL0Y3VEZPbTdiTGRvdE5hOW80eEhsRmhmZVoK",
+      "endpoints": ["https://github.com/imranahmed612/fluxnet-app/releases/latest/download/latest.json"],
+      "requireSignedVersion": true,
+      "allowDowngrades": false
+    }
   }
 }

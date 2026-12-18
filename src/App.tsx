@@ -1,8 +1,65 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { CustomSelect } from "./CustomSelect";
+import {
+  Activity,
+  ArrowRight,
+  Check,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Gauge,
+  Globe,
+  LayoutDashboard,
+  Link,
+  Network,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  Shield,
+  Signal,
+  SlidersHorizontal,
+  Trash2,
+  TrendingUp,
+  Upload,
+  Video,
+  X,
+} from "lucide-react";
+import { getVersion } from "@tauri-apps/api/app";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { createBrowserHandoffRunner } from "./browserHandoff.mjs";
+import {
+  AUDIO_SOURCE_HONEST_NOTE,
+  buildWebsiteFormatSelection,
+  buildWebsiteQualityLadder,
+  canRetryDownloadDirectly,
+  formatDiscoveredFormatDetails,
+  replaceMediaPathExtension,
+  resolveDefaultWebsiteSelection,
+  resolveWebsiteContainerExtension,
+  resolveWebsiteEstimatedFileSize,
+  formatWebsiteDiscoveryError,
+  validateWebsiteDestinationPath,
+  validateWebsitePageUrl,
+  type VideoDiscovery,
+  type WebsiteMediaInfo,
+} from "./websiteDownload.mjs";
 import fluxnetSymbol from "./assets/fluxnet-symbol-128.png";
+import {
+  DownloadCompleteDialog,
+  DownloadFileInfoDialog,
+  DownloadProgressDialog,
+  type DownloadCategory,
+  type DownloadSegmentInfo,
+  type PendingFileInfoRequest,
+} from "./DownloadDialogs";
+import { LiveConnectionsPanel } from "./LiveConnectionsPanel";
 import "./App.css";
 
 type IconName =
@@ -41,6 +98,8 @@ type NetworkInterface = {
   linkSpeedMbps: number | null;
   bytesReceived: string | null;
   bytesSent: string | null;
+  downloadMbps: number | null;
+  uploadMbps: number | null;
   wifiSsid: string | null;
   wifiSignalQuality: number | null;
   wifiFrequencyMhz: number | null;
@@ -94,6 +153,10 @@ type QualityMonitorUpdate = {
     level: "excellent" | "good" | "fair" | "poor" | "disconnected" | "noData";
     explanation: string;
   };
+  interfaces: NetworkInterface[];
+  downloadMbps: number;
+  uploadMbps: number;
+  interfaceError: string | null;
 };
 
 type QualityMonitorStatus = {
@@ -176,6 +239,10 @@ type DownloadEntry = {
   createdAtMs: number;
   updatedAtMs: number;
   attempts: number;
+  websiteMedia?: WebsiteMediaInfo | null;
+  segments?: DownloadSegmentInfo[];
+  etag?: string | null;
+  lastModified?: string | null;
 };
 
 type DownloadSettings = {
@@ -183,6 +250,15 @@ type DownloadSettings = {
   bandwidthLimitMbps: number;
   notifyOnComplete: boolean;
   notifyOnFailure: boolean;
+};
+
+type MediaToolInfo = {
+  tool: "yt-dlp" | "ffmpeg" | "ffprobe";
+  path: string | null;
+  status: "verified" | "downloading" | "missing" | "invalid";
+  downloadUrl: string;
+  expectedSha256: string;
+  message: string | null;
 };
 
 type AppSettings = {
@@ -196,6 +272,19 @@ type AppSettings = {
   networkAlertsEnabled: boolean;
   networkAlertFailureThreshold: number;
   networkAlertCooldownSeconds: number;
+  autoCheckUpdates: boolean;
+  ytdlpToolPath?: string | null;
+  ytdlpToolStatus?: string | null;
+  ffmpegToolPath?: string | null;
+  ffmpegToolStatus?: string | null;
+  ffprobeToolPath?: string | null;
+  ffprobeToolStatus?: string | null;
+  categoryDownloadDirectories?: Record<string, string>;
+  showDownloadCompleteDialog?: boolean;
+  useBrowserLoginForDownloads?: boolean;
+  preferredQuality?: string | null;
+  sortDownloadsIntoFolders?: boolean;
+  autoSortSuggestionShown?: boolean;
 };
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -209,7 +298,44 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   networkAlertsEnabled: false,
   networkAlertFailureThreshold: 3,
   networkAlertCooldownSeconds: 300,
+  autoCheckUpdates: false,
+  ytdlpToolPath: null,
+  ytdlpToolStatus: null,
+  ffmpegToolPath: null,
+  ffmpegToolStatus: null,
+  ffprobeToolPath: null,
+  ffprobeToolStatus: null,
+  categoryDownloadDirectories: {},
+  showDownloadCompleteDialog: true,
+  useBrowserLoginForDownloads: false,
+  preferredQuality: null,
+  sortDownloadsIntoFolders: false,
+  autoSortSuggestionShown: false,
 };
+
+type UpdateStatus =
+  | "unavailable"
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "downloading"
+  | "downloaded"
+  | "installing"
+  | "restart-required"
+  | "failed";
+
+function formatUpdateBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  return `${value.toFixed(1)} ${units[unitIndex]}`;
+}
 
 type IconProps = {
   name: IconName;
@@ -217,122 +343,31 @@ type IconProps = {
 };
 
 const navigation: { label: string; icon: IconName }[] = [
-  { label: "Dashboard", icon: "dashboard" },
-  { label: "Network Interfaces", icon: "interfaces" },
-  { label: "Speed Test", icon: "speed" },
-  { label: "BDIX Analysis", icon: "analysis" },
-  { label: "Network Quality", icon: "monitor" },
-  { label: "Download Manager", icon: "download" },
-  { label: "Video Detection", icon: "video" },
+  { label: "Downloads", icon: "download" },
+  { label: "Network", icon: "monitor" },
   { label: "Settings", icon: "settings" },
 ];
 
-function Icon({ name, size = 20 }: IconProps) {
-  const paths: Record<IconName, ReactNode> = {
-    dashboard: (
-      <>
-        <rect x="3" y="3" width="7" height="7" rx="1.5" />
-        <rect x="14" y="3" width="7" height="7" rx="1.5" />
-        <rect x="3" y="14" width="7" height="7" rx="1.5" />
-        <rect x="14" y="14" width="7" height="7" rx="1.5" />
-      </>
-    ),
-    interfaces: (
-      <>
-        <rect x="3" y="4" width="18" height="13" rx="2" />
-        <path d="M8 21h8M12 17v4M7 9h3M7 13h7M17 9h.01" />
-      </>
-    ),
-    speed: (
-      <>
-        <path d="M4.93 19a9 9 0 1 1 14.14 0" />
-        <path d="m12 13 4-4M7 19h10" />
-        <circle cx="12" cy="13" r="1" />
-      </>
-    ),
-    analysis: (
-      <>
-        <path d="M3 3v18h18M7 14l4-4 4 3 6-7" />
-        <path d="M17 6h4v4" />
-      </>
-    ),
-    monitor: (
-      <>
-        <path d="M3 12h4l2.2-6 4.2 12 2.2-6H21" />
-        <path d="M4 20h16" />
-      </>
-    ),
-    settings: (
-      <>
-        <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" />
-        <path d="m19.4 15 .1.1a1.8 1.8 0 1 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .9v.2a1.8 1.8 0 1 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.9l-.1.1a1.8 1.8 0 1 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.9-3H3.7a1.8 1.8 0 1 1 0-3.6h.2a1.8 1.8 0 0 0 .9-3l-.1-.1a1.8 1.8 0 1 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.9v-.2a1.8 1.8 0 1 1 3.6 0v.2a1.8 1.8 0 0 0 3 .9l.1-.1a1.8 1.8 0 1 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .9 3h.2a1.8 1.8 0 1 1 0 3.6h-.2a1.8 1.8 0 0 0-.9 3Z" />
-      </>
-    ),
-    globe: (
-      <>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
-      </>
-    ),
-    download: (
-      <>
-        <path d="M12 3v12m0 0 4-4m-4 4-4-4" />
-        <path d="M5 17v3h14v-3" />
-      </>
-    ),
-    video: (
-      <>
-        <rect x="3" y="5" width="13" height="14" rx="2" />
-        <path d="m16 10 5-3v10l-5-3" />
-      </>
-    ),
-    upload: (
-      <>
-        <path d="M12 15V3m0 0L8 7m4-4 4 4" />
-        <path d="M5 17v3h14v-3" />
-      </>
-    ),
-    latency: (
-      <>
-        <path d="M3 12h4l3-8 4 16 3-8h4" />
-      </>
-    ),
-    packet: (
-      <>
-        <path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z" />
-        <path d="M9 12h6" />
-      </>
-    ),
-    arrow: <path d="M5 12h14m-6-6 6 6-6 6" />,
-    signal: (
-      <>
-        <path d="M3 20h18M6 16v-3M10 16V9M14 16V5M18 16V2" />
-      </>
-    ),
-    chevron: <path d="m9 18 6-6-6-6" />,
-    refresh: (
-      <>
-        <path d="M20 7v5h-5M4 17v-5h5" />
-        <path d="M5.5 9a7 7 0 0 1 11.6-2L20 12M4 12l2.9 5a7 7 0 0 0 11.6-2" />
-      </>
-    ),
-  };
-
-  return (
-    <svg
-      aria-hidden="true"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      {paths[name]}
-    </svg>
-  );
+function Icon({ name, size = 18 }: IconProps) {
+  const props = { size, strokeWidth: 1.75, "aria-hidden": true as const };
+  switch (name) {
+    case "dashboard": return <LayoutDashboard {...props} />;
+    case "interfaces": return <Network {...props} />;
+    case "speed": return <Gauge {...props} />;
+    case "analysis": return <TrendingUp {...props} />;
+    case "monitor": return <Activity {...props} />;
+    case "settings": return <Settings {...props} />;
+    case "globe": return <Globe {...props} />;
+    case "download": return <Download {...props} />;
+    case "video": return <Video {...props} />;
+    case "upload": return <Upload {...props} />;
+    case "latency": return <Activity {...props} />;
+    case "packet": return <Shield {...props} />;
+    case "arrow": return <ArrowRight {...props} />;
+    case "signal": return <Signal {...props} />;
+    case "chevron": return <ChevronRight {...props} />;
+    case "refresh": return <RefreshCw {...props} />;
+  }
 }
 
 function BrandMark() {
@@ -342,13 +377,15 @@ function BrandMark() {
 function Sidebar({
   activePage,
   onNavigate,
-  interfaceSummary,
+  interfaceSummary: _interfaceSummary,
   navigationDisabled,
+  installedVersion,
 }: {
   activePage: string;
   onNavigate: (page: string) => void;
   interfaceSummary: string;
   navigationDisabled: boolean;
+  installedVersion: string | null;
 }) {
   return (
     <aside className="sidebar">
@@ -358,15 +395,13 @@ function Sidebar({
         aria-disabled={navigationDisabled}
         onClick={(event) => {
           event.preventDefault();
-          if (!navigationDisabled) onNavigate("Dashboard");
+          if (!navigationDisabled) onNavigate("Downloads");
         }}
       >
         <BrandMark />
         <span className="brand-name">flux<span>net</span></span>
-        <span className="brand-version">BETA</span>
       </a>
 
-      <div className="sidebar-label">WORKSPACE</div>
       <nav className="navigation" aria-label="Main navigation">
         {navigation.map((item) => (
           <button
@@ -376,7 +411,7 @@ function Sidebar({
             disabled={navigationDisabled}
             type="button"
           >
-            <Icon name={item.icon} size={19} />
+            <Icon name={item.icon} size={18} />
             <span>{item.label}</span>
             {activePage === item.label && <span className="active-indicator" />}
           </button>
@@ -384,17 +419,11 @@ function Sidebar({
       </nav>
 
       <div className="sidebar-bottom">
-        <div className="sidebar-status">
-          <span className="status-orb" />
-          <div>
-            <strong>Network interfaces</strong>
-            <span>{interfaceSummary}</span>
-          </div>
-        </div>
         <div className="sidebar-footer">
-          <span>FLUXNET DESKTOP</span>
-          <span>v0.1.0</span>
-          <span className="sidebar-credit">Developed by Imran</span>
+          <span>FluxNet v{installedVersion ?? "..."}</span>
+          <span className="sidebar-credit">
+            Developed by <strong>Imran</strong>
+          </span>
         </div>
       </div>
     </aside>
@@ -405,22 +434,25 @@ function MetricCard({
   title,
   icon,
   detail,
+  value,
 }: {
   title: string;
   icon: IconName;
   detail: string;
+  value: number | null;
 }) {
+  const unit = title === "Latency" ? "ms" : title === "Packet loss" ? "%" : "Mbps";
   return (
     <article className="metric-card">
       <div className="metric-top">
         <span className="metric-icon"><Icon name={icon} size={18} /></span>
         <span className="metric-title">{title}</span>
-        <span className="unavailable-dot" title="Telemetry unavailable" />
+        <span className={value === null ? "unavailable-dot" : "available-dot"} title={value === null ? "Waiting for telemetry" : "Live Windows telemetry"} />
       </div>
-      <div className="metric-value">—<span className="metric-unit"> {title === "Latency" ? "ms" : title === "Packet loss" ? "%" : "Mbps"}</span></div>
+      <div className="metric-value">{value === null ? "—" : value.toFixed(2)}<span className="metric-unit"> {unit}</span></div>
       <div className="metric-bottom">
         <span>{detail}</span>
-        <span className="metric-unavailable">Unavailable</span>
+        <span className={value === null ? "metric-unavailable" : "metric-available"}>{value === null ? "Waiting" : "Live"}</span>
       </div>
     </article>
   );
@@ -671,7 +703,16 @@ function QuickActions({ onNavigate }: { onNavigate: (page: string) => void }) {
     <section className="panel quick-panel">
       <div className="eyebrow">TOOLS</div>
       <h2>Quick access</h2>
-      <button className="quick-action" onClick={() => onNavigate("Speed Test")} type="button">
+      <button
+        className="quick-action"
+        onClick={() => {
+          onNavigate("Network Monitoring");
+          window.setTimeout(() => {
+            document.getElementById("network-speed-test-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 60);
+        }}
+        type="button"
+      >
         <span className="quick-action-icon"><Icon name="speed" size={18} /></span>
         <span><strong>Run a speed test</strong><small>Measure your connection performance</small></span>
         <Icon name="chevron" size={17} />
@@ -685,7 +726,7 @@ function QuickActions({ onNavigate }: { onNavigate: (page: string) => void }) {
   );
 }
 
-function Dashboard({
+export function _UnusedLegacyDashboard({
   onNavigate,
   interfaces,
   isLoading,
@@ -697,6 +738,7 @@ function Dashboard({
   isDiagnosticLoading,
   diagnosticError,
   onTestConnection,
+  telemetry,
 }: {
   onNavigate: (page: string) => void;
   interfaces: NetworkInterface[] | null;
@@ -709,6 +751,7 @@ function Dashboard({
   isDiagnosticLoading: boolean;
   diagnosticError: string | null;
   onTestConnection: () => void;
+  telemetry: QualityMonitorUpdate | null;
 }) {
   const operationalCount = interfaces?.filter(
     (networkInterface) => networkInterface.operationalStatus === "Up",
@@ -780,14 +823,14 @@ function Dashboard({
           <div className="eyebrow">PERFORMANCE</div>
           <h2>Connection metrics</h2>
         </div>
-        <span className="data-note"><span /> Traffic metrics require a future data source</span>
+        <span className="data-note"><span /> Shared Windows network telemetry</span>
       </div>
 
       <div className="metrics-grid">
-        <MetricCard title="Latency" icon="latency" detail="Round-trip time" />
-        <MetricCard title="Packet loss" icon="packet" detail="Packets lost" />
-        <MetricCard title="Download" icon="download" detail="Current throughput" />
-        <MetricCard title="Upload" icon="upload" detail="Current throughput" />
+        <MetricCard title="Latency" icon="latency" detail="ICMP round-trip time" value={telemetry?.probe.status === "success" ? telemetry.probe.latencyMs : null} />
+        <MetricCard title="Packet loss" icon="packet" detail="Rolling ICMP packet loss" value={telemetry?.rollingStats.packetLossPercent ?? null} />
+        <MetricCard title="Download" icon="download" detail="Physical Ethernet and Wi-Fi" value={telemetry?.downloadMbps ?? null} />
+        <MetricCard title="Upload" icon="upload" detail="Physical Ethernet and Wi-Fi" value={telemetry?.uploadMbps ?? null} />
       </div>
 
       <div className="content-grid">
@@ -807,7 +850,7 @@ function Dashboard({
   );
 }
 
-function ComingSoon({ page }: { page: string }) {
+export function _UnusedLegacyComingSoon({ page }: { page: string }) {
   const active = navigation.find((item) => item.label === page);
   return (
     <section className="coming-soon">
@@ -825,19 +868,102 @@ function SettingsPage({
   onSettingsChange,
   settingsLoaded,
   loadError,
-  onNavigate,
+  updaterConfigured,
+  installedVersion,
+  updateStatus,
+  updateError,
+  availableUpdate,
+  updateDownloaded,
+  downloadedBytes,
+  updateContentLength,
+  onCheckForUpdates,
+  onDownloadUpdate,
+  onInstallUpdate,
+  onRestartApplication,
 }: {
   settings: AppSettings;
   onSettingsChange: (settings: AppSettings) => void;
   settingsLoaded: boolean;
   loadError: string | null;
-  onNavigate: (page: string) => void;
+  updaterConfigured: boolean | null;
+  installedVersion: string | null;
+  updateStatus: UpdateStatus;
+  updateError: string | null;
+  availableUpdate: Update | null;
+  updateDownloaded: boolean;
+  downloadedBytes: number;
+  updateContentLength: number | null;
+  onCheckForUpdates: () => void;
+  onDownloadUpdate: () => void;
+  onInstallUpdate: () => void;
+  onRestartApplication: () => void;
 }) {
   const [downloadSettings, setDownloadSettings] = useState<DownloadSettings | null>(null);
   const [browserStatus, setBrowserStatus] = useState<BrowserBridgeStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "success" | "error"; message: string } | null>(null);
+  const updateStatusMessage = (() => {
+    if (!isTauri()) return "Updates are available only in the FluxNet desktop application.";
+    if (updaterConfigured === null) return "Checking updater configuration…";
+    if (!updaterConfigured) return "Updater configuration is incomplete; a publicly reachable signed release endpoint is required.";
+    switch (updateStatus) {
+      case "unavailable": return "Update checks are unavailable.";
+      case "idle": return "Not checked yet.";
+      case "checking": return "Checking for updates…";
+      case "up-to-date": return "FluxNet is already up to date.";
+      case "available": return `Update available: ${availableUpdate?.version ?? "new version"}.`;
+      case "downloading": return "Downloading update…";
+      case "downloaded": return "Update downloaded. Ready to install.";
+      case "installing": return "Installing update…";
+      case "restart-required": return "Update installed. Restart FluxNet to finish.";
+      case "failed": return "Update failed.";
+    }
+  })();
+  const downloadPercent = updateContentLength && updateContentLength > 0
+    ? Math.min(100, Math.round(downloadedBytes / updateContentLength * 100))
+    : null;
+
+  const [mediaTools, setMediaTools] = useState<MediaToolInfo[]>([]);
+  const [toolPaths, setToolPaths] = useState<Record<string, string>>({
+    "yt-dlp": settings.ytdlpToolPath ?? "",
+    ffmpeg: settings.ffmpegToolPath ?? "",
+    ffprobe: settings.ffprobeToolPath ?? "",
+  });
+  const [verifyingTool, setVerifyingTool] = useState<string | null>(null);
+  const [autoToolSetupStarting, setAutoToolSetupStarting] = useState(false);
+  const isAutoToolSetupRunning = autoToolSetupStarting
+    || mediaTools.some((tool) => tool.status === "downloading");
+  const hasUnreadyTools = mediaTools.some((tool) => tool.status !== "verified");
+
+  const refreshMediaTools = useCallback(async () => {
+    const tools = await invoke<MediaToolInfo[]>("get_media_tools_status");
+    setMediaTools(tools);
+    setToolPaths((current) => {
+      const next = { ...current };
+      for (const item of tools) {
+        if (item.path) next[item.tool] = item.path;
+      }
+      return next;
+    });
+  }, []);
+
+  const startAutoToolSetup = useCallback(async () => {
+    if (!isTauri()) return;
+    setAutoToolSetupStarting(true);
+    setFeedback(null);
+    try {
+      await invoke<boolean>("trigger_media_tools_setup", { targetTrustedDirOnly: true });
+      await refreshMediaTools();
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message: `Could not start automatic tool setup: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      setAutoToolSetupStarting(false);
+    }
+  }, [refreshMediaTools]);
 
   const refreshBrowserStatus = useCallback(async () => {
     try {
@@ -850,6 +976,54 @@ function SettingsPage({
       });
     }
   }, []);
+
+  const verifyMediaTool = useCallback(async (tool: MediaToolInfo["tool"], candidatePath: string) => {
+    setVerifyingTool(tool);
+    setFeedback(null);
+    try {
+      const updated = await invoke<MediaToolInfo>("verify_media_tool", { tool, path: candidatePath });
+      setMediaTools((current) => {
+        const exists = current.some((item) => item.tool === tool);
+        return exists
+          ? current.map((item) => (item.tool === tool ? updated : item))
+          : [...current, updated];
+      });
+      if (updated.path) {
+        setToolPaths((current) => ({ ...current, [tool]: updated.path ?? "" }));
+      }
+      if (updated.status === "verified") {
+        setFeedback({ kind: "success", message: `${tool} verified and installed into FluxNet's trusted tools directory.` });
+      } else {
+        setFeedback({ kind: "error", message: updated.message ?? `${tool} verification failed.` });
+      }
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message: `Could not verify ${tool}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      setVerifyingTool(null);
+    }
+  }, []);
+
+  const browseMediaTool = useCallback(async (tool: MediaToolInfo["tool"]) => {
+    try {
+      const selected = await openDialog({
+        multiple: false,
+        title: `Select ${tool}.exe`,
+        filters: [{ name: "Executable", extensions: ["exe"] }],
+      });
+      if (typeof selected === "string") {
+        setToolPaths((current) => ({ ...current, [tool]: selected }));
+        await verifyMediaTool(tool, selected);
+      }
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message: `Could not open file picker for ${tool}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }, [verifyMediaTool]);
 
   useEffect(() => {
     let disposed = false;
@@ -870,10 +1044,19 @@ function SettingsPage({
     void Promise.all([
       invoke<DownloadSettings>("get_download_settings"),
       invoke<BrowserBridgeStatus>("get_browser_bridge_status"),
-    ]).then(([downloads, browser]) => {
+      invoke<MediaToolInfo[]>("get_media_tools_status").catch(() => [] as MediaToolInfo[]),
+    ]).then(([downloads, browser, tools]) => {
       if (disposed) return;
       setDownloadSettings(downloads);
       setBrowserStatus(browser);
+      setMediaTools(tools);
+      setToolPaths((current) => {
+        const next = { ...current };
+        for (const item of tools) {
+          if (item.path) next[item.tool] = item.path;
+        }
+        return next;
+      });
     }).catch((error: unknown) => {
       if (!disposed) {
         setFeedback({
@@ -889,6 +1072,48 @@ function SettingsPage({
       unlisten?.();
     };
   }, []);
+
+  useEffect(() => {
+    if (!hasUnreadyTools) return;
+    let disposed = false;
+    let lastPhase = "";
+    const refresh = () => {
+      void refreshMediaTools().catch((error: unknown) => {
+        if (!disposed) {
+          setFeedback({
+            kind: "error",
+            message: `Could not refresh media tool status: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
+      });
+    };
+    let unlisten: (() => void) | undefined;
+    void listen<{ overallPhase: string }>("media-tools-setup-progress", (event) => {
+      const phase = event.payload.overallPhase;
+      if (phase !== lastPhase && ["downloading", "failed", "completed"].includes(phase)) {
+        refresh();
+      }
+      lastPhase = phase;
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error: unknown) => {
+      if (!disposed) {
+        setFeedback({
+          kind: "error",
+          message: `Could not listen for media tool status changes: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    });
+    const initialRefresh = window.setTimeout(refresh, 750);
+    const interval = isAutoToolSetupRunning ? window.setInterval(refresh, 3000) : undefined;
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.clearTimeout(initialRefresh);
+      if (interval !== undefined) window.clearInterval(interval);
+    };
+  }, [hasUnreadyTools, isAutoToolSetupRunning, refreshMediaTools]);
 
   const updateDownloadSettings = (patch: Partial<DownloadSettings>) => {
     setDownloadSettings((current) => current ? { ...current, ...patch } : current);
@@ -952,7 +1177,7 @@ function SettingsPage({
   }, [onSettingsChange]);
 
   const resetToDefaults = () => {
-    if (!window.confirm("Reset all supported FluxNet preferences to their defaults? This changes startup behavior, download limits and notifications, network monitoring preferences, and the download folder. Download history and other user data will be kept.")) return;
+    if (!window.confirm("Reset all supported FluxNet preferences to their defaults? This changes startup behavior, automatic update checks, download limits and notifications, network monitoring preferences, and the download folder. Download history and other user data will be kept.")) return;
     const defaults = { ...DEFAULT_APP_SETTINGS };
     const downloadDefaults: DownloadSettings = {
       maxConcurrent: 2,
@@ -969,7 +1194,7 @@ function SettingsPage({
         <div>
           <div className="eyebrow">FLUXNET PREFERENCES</div>
           <h1>Settings</h1>
-          <p className="page-subtitle">Configure desktop behavior, downloads, browser integration, and network alerts.</p>
+          <p className="page-subtitle">Configure desktop behavior, updates, downloads, browser integration, and network alerts.</p>
         </div>
         <button
           className="test-connection-button"
@@ -997,13 +1222,128 @@ function SettingsPage({
             <span><strong>Start minimized</strong><small>Applies on the next launch; FluxNet remains available from the tray.</small></span>
             <input type="checkbox" checked={settings.startMinimized} onChange={(event) => onSettingsChange({ ...settings, startMinimized: event.currentTarget.checked })} />
           </label>
-          <label className="settings-field">
+          <div className="settings-field">
             <span>Theme</span>
-            <select value={settings.theme} onChange={(event) => onSettingsChange({ ...settings, theme: event.currentTarget.value as AppSettings["theme"] })}>
-              <option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option>
-            </select>
+            <CustomSelect
+              value={settings.theme}
+              ariaLabel="Theme"
+              testId="settings-theme-select"
+              options={[
+                { value: "dark", label: "Dark" },
+                { value: "light", label: "Light" },
+                { value: "system", label: "System" },
+              ]}
+              onChange={(val) => {
+                const nextTheme = val as AppSettings["theme"];
+                const previousTheme = settings.theme;
+                onSettingsChange({ ...settings, theme: nextTheme });
+                void (async () => {
+                  try {
+                    const persisted = await invoke<AppSettings>("get_app_settings");
+                    await invoke("save_app_settings", {
+                      value: { ...persisted, theme: nextTheme },
+                    });
+                  } catch {
+                    onSettingsChange({ ...settings, theme: previousTheme });
+                  }
+                })();
+              }}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section className="panel settings-section">
+        <div className="panel-heading"><div><div className="eyebrow">APPLICATION</div><h2>Updates</h2></div></div>
+        <div className="settings-grid">
+          <div className="settings-field">
+            <span>Current installed version</span>
+            <strong className="update-version-value">{installedVersion ? `v${installedVersion}` : "Unavailable"}</strong>
+          </div>
+          <label className="settings-choice">
+            <span>
+              <strong>Check for updates at startup</strong>
+              <small>Checks once when FluxNet starts. Updates are never installed automatically.</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.autoCheckUpdates}
+              disabled={!settingsLoaded || saving}
+              onChange={(event) => onSettingsChange({ ...settings, autoCheckUpdates: event.currentTarget.checked })}
+            />
           </label>
         </div>
+        <div className="settings-status-list update-status-list">
+          <div>
+            <span>Update status</span>
+            <strong className={updateStatus === "failed" || updaterConfigured !== true ? "is-disconnected" : "is-connected"} role="status">
+              {updateStatusMessage}
+            </strong>
+          </div>
+          {availableUpdate && (
+            <div>
+              <span>New version</span>
+              <strong>{availableUpdate.version}</strong>
+            </div>
+          )}
+        </div>
+        {availableUpdate && (
+          <div className="update-release-notes">
+            <strong>Release notes</strong>
+            <p>{availableUpdate.body?.trim() || "No release notes were provided."}</p>
+          </div>
+        )}
+        {updateStatus === "downloading" && (
+          <div className="update-download-progress">
+            <div className="update-progress-label">
+              <span>Downloaded {formatUpdateBytes(downloadedBytes)}</span>
+              <span>{updateContentLength ? `${formatUpdateBytes(updateContentLength)} total` : "Preparing transfer"}</span>
+            </div>
+            <div
+              className={`update-progress-track${downloadPercent === null ? " is-indeterminate" : ""}`}
+              role="progressbar"
+              aria-label="Update download progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={downloadPercent ?? undefined}
+            >
+              <span style={downloadPercent === null ? undefined : { width: `${downloadPercent}%` }} />
+            </div>
+          </div>
+        )}
+        {updateError && <div className="interface-error update-error" role="alert">{updateError}</div>}
+        <div className="settings-browser-actions update-actions">
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={updaterConfigured !== true || ["checking", "downloading", "downloaded", "installing", "restart-required"].includes(updateStatus)}
+            onClick={onCheckForUpdates}
+          >
+            {updateStatus === "checking" ? "Checking…" : "Check for Updates"}
+          </button>
+          {availableUpdate && !["downloading", "installing", "restart-required"].includes(updateStatus) && (
+            <button
+              className="test-connection-button"
+              type="button"
+              disabled={updaterConfigured !== true}
+              onClick={updateDownloaded ? onInstallUpdate : onDownloadUpdate}
+            >
+              {updateDownloaded
+                ? "Install & Restart"
+                : updateStatus === "failed"
+                  ? "Retry Download & Install"
+                  : "Download & Install"}
+            </button>
+          )}
+          {updateStatus === "restart-required" && (
+            <button className="test-connection-button" type="button" onClick={onRestartApplication}>
+              Restart FluxNet
+            </button>
+          )}
+        </div>
+        <p className="settings-note">
+          Updates are verified by Tauri’s signature check. The configured public verification key is retained, but update checks stay disabled until a signed release and its HTTPS metadata endpoint are publicly available; automatic checking is off by default.
+        </p>
       </section>
 
       <section className="panel settings-section">
@@ -1018,17 +1358,101 @@ function SettingsPage({
                 {settings.defaultDownloadDirectory && <button className="secondary-button" type="button" onClick={() => onSettingsChange({ ...settings, defaultDownloadDirectory: null })}>Clear</button>}
               </div>
             </div>
-            <label className="settings-field">
+            <div className="settings-field">
               <span>Maximum simultaneous downloads</span>
-              <select value={downloadSettings.maxConcurrent} onChange={(event) => updateDownloadSettings({ maxConcurrent: Number(event.currentTarget.value) })}>
-                {[1, 2, 3, 4].map((count) => <option key={count} value={count}>{count}</option>)}
-              </select>
-            </label>
-            <label className="settings-field">
+              <CustomSelect
+                value={String(downloadSettings.maxConcurrent)}
+                ariaLabel="Maximum simultaneous downloads"
+                options={[1, 2, 3, 4].map((count) => ({ value: String(count), label: String(count) }))}
+                onChange={(val) => updateDownloadSettings({ maxConcurrent: Number(val) })}
+              />
+            </div>
+            <div className="settings-field">
               <span>Download speed limit</span>
-              <select value={downloadSettings.bandwidthLimitMbps} onChange={(event) => updateDownloadSettings({ bandwidthLimitMbps: Number(event.currentTarget.value) })}>
-                {[0, 0.25, 0.5, 1, 2, 5, 10].map((limit) => <option key={limit} value={limit}>{limit === 0 ? "Unlimited" : `${limit} Mbps`}</option>)}
-              </select>
+              <CustomSelect
+                value={String(downloadSettings.bandwidthLimitMbps)}
+                ariaLabel="Download speed limit"
+                options={[0, 0.25, 0.5, 1, 2, 5, 10].map((limit) => ({
+                  value: String(limit),
+                  label: limit === 0 ? "Unlimited" : `${limit} Mbps`,
+                }))}
+                onChange={(val) => updateDownloadSettings({ bandwidthLimitMbps: Number(val) })}
+              />
+            </div>
+            <div className="settings-field">
+              <span>Preferred quality</span>
+              <CustomSelect
+                value={settings.preferredQuality ?? "auto"}
+                ariaLabel="Preferred quality"
+                testId="settings-preferred-quality"
+                groups={[
+                  {
+                    label: "",
+                    options: [
+                      { value: "auto", label: "Remember last choice", hint: "Highest ≤1080p until chosen" },
+                      { value: "always-ask", label: "Always ask", hint: "Always default to highest ≤1080p" },
+                    ],
+                  },
+                  {
+                    label: "Video",
+                    options: [1080, 720, 480, 360, 240, 144].map((h) => ({
+                      value: String(h),
+                      label: `Video — ${h}p`,
+                    })),
+                  },
+                  {
+                    label: "Audio",
+                    options: [
+                      { value: "mp3", label: "MP3", hint: "Plays everywhere" },
+                      { value: "mp3-320", label: "MP3 320 kbps", hint: "Highest MP3 quality" },
+                      { value: "audio-original", label: "Original audio", hint: "Exact source quality" },
+                      { value: "flac", label: "FLAC", hint: "Lossless" },
+                      { value: "wav", label: "WAV", hint: "For editing" },
+                    ],
+                  },
+                ]}
+                onChange={(val) => {
+                  const nextQuality = val === "auto" ? null : val;
+                  const previous = settings.preferredQuality ?? null;
+                  onSettingsChange({ ...settings, preferredQuality: nextQuality });
+                  void (async () => {
+                    try {
+                      const persisted = await invoke<AppSettings>("get_app_settings");
+                      await invoke("save_app_settings", {
+                        value: { ...persisted, preferredQuality: nextQuality },
+                      });
+                    } catch {
+                      onSettingsChange({ ...settings, preferredQuality: previous });
+                    }
+                  })();
+                }}
+              />
+            </div>
+            <label className="settings-choice">
+              <span>
+                <strong>Sort downloads into folders</strong>
+                <small>Place videos in Videos\ and audio in Music\ inside the default download folder. Explicit Browse or category paths always take priority.</small>
+              </span>
+              <input
+                type="checkbox"
+                data-testid="toggle-sort-folders"
+                checked={settings.sortDownloadsIntoFolders ?? false}
+                onChange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  const previous = settings.sortDownloadsIntoFolders ?? false;
+                  onSettingsChange({ ...settings, sortDownloadsIntoFolders: enabled });
+                  void (async () => {
+                    try {
+                      const persisted = await invoke<AppSettings>("get_app_settings");
+                      await invoke("save_app_settings", {
+                        value: { ...persisted, sortDownloadsIntoFolders: enabled },
+                      });
+                    } catch {
+                      onSettingsChange({ ...settings, sortDownloadsIntoFolders: previous });
+                    }
+                  })();
+                }}
+              />
             </label>
             <label className="settings-choice">
               <span><strong>Download completed notifications</strong><small>Show a Windows notification after a download completes.</small></span>
@@ -1038,8 +1462,121 @@ function SettingsPage({
               <span><strong>Download failed notifications</strong><small>Show a Windows notification when a download fails.</small></span>
               <input type="checkbox" checked={downloadSettings.notifyOnFailure} onChange={(event) => updateDownloadSettings({ notifyOnFailure: event.currentTarget.checked })} />
             </label>
+            <label className="settings-choice">
+              <span>
+                <strong>Use browser login for downloads</strong>
+                <small>Opt-in only. Sends only the clicked site&apos;s cookies for that single download to a temporary file deleted immediately after the job ends.</small>
+              </span>
+              <input
+                type="checkbox"
+                data-testid="toggle-browser-login"
+                checked={settings.useBrowserLoginForDownloads ?? false}
+                onChange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  const previous = settings.useBrowserLoginForDownloads ?? false;
+                  onSettingsChange({ ...settings, useBrowserLoginForDownloads: enabled });
+                  void (async () => {
+                    try {
+                      const persisted = await invoke<AppSettings>("get_app_settings");
+                      await invoke("save_app_settings", {
+                        value: { ...persisted, useBrowserLoginForDownloads: enabled },
+                      });
+                      setFeedback({
+                        kind: "success",
+                        message: enabled
+                          ? "Browser login for downloads enabled and saved."
+                          : "Browser login for downloads disabled and saved.",
+                      });
+                    } catch (error) {
+                      onSettingsChange({ ...settings, useBrowserLoginForDownloads: previous });
+                      setFeedback({
+                        kind: "error",
+                        message: `Could not save browser login setting: ${error instanceof Error ? error.message : String(error)}`,
+                      });
+                    }
+                  })();
+                }}
+              />
+            </label>
           </div>
         )}
+      </section>
+
+      <section className="panel settings-section">
+        <div className="panel-heading settings-tools-heading">
+          <div>
+            <div className="eyebrow">MEDIA ENGINE COMPONENTS</div>
+            <h2>Tools</h2>
+          </div>
+          <button
+            className="test-connection-button"
+            type="button"
+            disabled={verifyingTool !== null || isAutoToolSetupRunning}
+            onClick={() => void startAutoToolSetup()}
+          >
+            <Icon name="download" size={16} />
+            {isAutoToolSetupRunning ? "Downloading…" : "Download automatically"}
+          </button>
+        </div>
+        <div className="settings-grid">
+          {(["yt-dlp", "ffmpeg", "ffprobe"] as const).map((toolName) => {
+            const info = mediaTools.find((item) => item.tool === toolName);
+            const status = info?.status ?? "missing";
+            const statusLabel = status === "verified"
+              ? "Ready"
+              : status === "downloading"
+                ? "Downloading…"
+                : "Missing";
+            return (
+              <div key={toolName} className="settings-field settings-folder-field">
+                <span>
+                  {toolName} ·{" "}
+                  <strong className={status === "verified" ? "is-connected" : status === "missing" || status === "invalid" ? "is-disconnected" : undefined}>
+                    {verifyingTool === toolName ? "Verifying…" : statusLabel}
+                  </strong>
+                </span>
+                <div className="settings-folder-row">
+                  <input
+                    value={toolPaths[toolName] ?? ""}
+                    onChange={(event) => {
+                      const val = event.currentTarget.value;
+                      setToolPaths((current) => ({ ...current, [toolName]: val }));
+                    }}
+                    placeholder={`Select verified ${toolName}.exe`}
+                    aria-label={`${toolName} executable path`}
+                  />
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={verifyingTool !== null || isAutoToolSetupRunning}
+                    onClick={() => void browseMediaTool(toolName)}
+                  >
+                    Browse
+                  </button>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={verifyingTool !== null || isAutoToolSetupRunning}
+                    onClick={() => void verifyMediaTool(toolName, toolPaths[toolName] ?? "")}
+                  >
+                    Verify
+                  </button>
+                </div>
+                {info && status !== "verified" && (
+                  <small className="settings-note">
+                    Download from {info.downloadUrl} · SHA-256: {info.expectedSha256}
+                  </small>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <p className="settings-note">
+          FluxNet verifies each binary’s exact file size and SHA-256 before moving it into its trusted tools directory. Unverified binaries are never executed. You can also use Browse and Verify above as a manual fallback.
+        </p>
+        <p className="settings-note">
+          Third-party media components: <strong>yt-dlp 2026.10.26</strong> (The Unlicense; official standalone Windows release bundle includes Python and third-party notices — github.com/yt-dlp/yt-dlp) and <strong>FFmpeg / FFprobe 9.0.2</strong> (BtbN build, licensed under the GNU Lesser General Public License v3.0 — full license text installed alongside the binaries as <code>FFMPEG-LICENSE.txt</code>; see ffmpeg.org/legal.html).
+        </p>
       </section>
 
       <section className="panel settings-section">
@@ -1053,32 +1590,39 @@ function SettingsPage({
               ? `Connected · authenticated ${browserStatus.lastHandshakeAtMs ? `${Math.max(0, Math.floor((Date.now() - browserStatus.lastHandshakeAtMs) / 1000))}s ago` : "recently"}`
               : browserStatus?.connectionStatus === "disconnected"
                 ? "Disconnected · handshake failed or expired"
-                : "Awaiting pairing · no authenticated handshake"}
+                : "Awaiting extension connection"}
           </strong></div>
-          <div><span>Pairing</span><strong>{browserStatus?.connectionStatus === "connected" ? "Paired · recent handshake" : "Paste the current code into the extension popup"}</strong></div>
         </div>
         <div className="settings-browser-actions">
           <button className="secondary-button" type="button" onClick={() => void refreshBrowserStatus()}>Refresh connection status</button>
-          <button className="secondary-button" type="button" onClick={() => {
-            void invoke("copy_browser_pairing_code").then(
-              () => setFeedback({ kind: "success", message: "Pairing code copied to the Windows clipboard." }),
-              (error: unknown) => setFeedback({ kind: "error", message: `Could not copy pairing code: ${error instanceof Error ? error.message : String(error)}` }),
-            );
-          }} disabled={!browserStatus?.pairingCode}>Copy pairing code</button>
-          <button className="secondary-button" type="button" onClick={() => onNavigate("Video Detection")}>Troubleshoot / setup</button>
         </div>
-        <p className="settings-note">Refresh rereads the Windows host registration and recent authenticated extension handshake. “Connected” means a valid Native Messaging request was received within the last 30 seconds; Native Messaging itself is not a persistent connection. Start a new handshake from the extension popup. No cookies or authorization data are shared.</p>
+        <details className="settings-setup-details">
+          <summary>Extension setup &amp; troubleshooting steps</summary>
+          <ol className="video-setup-steps">
+            <li>Build the native host with <code>cargo build --manifest-path src-tauri\Cargo.toml --release --bin fluxnet_native_host</code>.</li>
+            <li>Load <code>browser-extension\</code> as an unpacked extension from <code>chrome://extensions</code> or <code>edge://extensions</code> with Developer mode enabled.</li>
+            <li>Run <code>browser-extension\install-native-host.ps1 -HostExePath src-tauri\target\release\fluxnet_native_host.exe -Browser Both</code>.</li>
+            <li>Keep FluxNet open; the extension connects automatically and retries when the app becomes available.</li>
+          </ol>
+          <p className="settings-note">
+            Automatic video detection, player overlays, file-type filters, and domain exclusions are managed directly in the Chrome/Edge extension popup.
+          </p>
+        </details>
+        <p className="settings-note">The extension connects automatically and retries when FluxNet becomes available; no pairing code is required. Refresh rereads the Windows host registration and recent authenticated extension handshake. “Connected” means a valid Native Messaging request was received within the last 150 seconds. Native Messaging itself is not a persistent connection. No cookies or authorization data are shared.</p>
       </section>
 
       <section className="panel settings-section">
         <div className="panel-heading"><div><div className="eyebrow">WINDOWS ICMP</div><h2>Network monitoring</h2></div></div>
         <div className="settings-grid">
-          <label className="settings-field">
+          <div className="settings-field">
             <span>Monitoring interval</span>
-            <select value={settings.networkIntervalSeconds} onChange={(event) => onSettingsChange({ ...settings, networkIntervalSeconds: Number(event.currentTarget.value) })}>
-              {[1, 2, 5].map((value) => <option key={value} value={value}>{value} sec</option>)}
-            </select>
-          </label>
+            <CustomSelect
+              value={String(settings.networkIntervalSeconds)}
+              ariaLabel="Monitoring interval"
+              options={[1, 2, 5].map((value) => ({ value: String(value), label: `${value} sec` }))}
+              onChange={(val) => onSettingsChange({ ...settings, networkIntervalSeconds: Number(val) })}
+            />
+          </div>
           <label className="settings-field">
             <span>Ping timeout (milliseconds)</span>
             <input type="number" min={500} max={5000} step={500} value={settings.pingTimeoutMs} onChange={(event) => onSettingsChange({ ...settings, pingTimeoutMs: Number(event.currentTarget.value) })} />
@@ -1087,26 +1631,26 @@ function SettingsPage({
             <span><strong>Network alert notifications</strong><small>Alert after consecutive failed probes; packet loss remains part of quality statistics.</small></span>
             <input type="checkbox" checked={settings.networkAlertsEnabled} onChange={(event) => onSettingsChange({ ...settings, networkAlertsEnabled: event.currentTarget.checked })} />
           </label>
-          <label className="settings-field">
+          <div className="settings-field">
             <span>Failed probes before alert</span>
-            <select value={settings.networkAlertFailureThreshold} onChange={(event) => onSettingsChange({ ...settings, networkAlertFailureThreshold: Number(event.currentTarget.value) })}>
-              {[2, 3, 5, 10].map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
-          <label className="settings-field">
+            <CustomSelect
+              value={String(settings.networkAlertFailureThreshold)}
+              ariaLabel="Failed probes before alert"
+              options={[2, 3, 5, 10].map((value) => ({ value: String(value), label: String(value) }))}
+              onChange={(val) => onSettingsChange({ ...settings, networkAlertFailureThreshold: Number(val) })}
+            />
+          </div>
+          <div className="settings-field">
             <span>Network alert cooldown</span>
-            <select value={settings.networkAlertCooldownSeconds} onChange={(event) => onSettingsChange({ ...settings, networkAlertCooldownSeconds: Number(event.currentTarget.value) })}>
-              {[60, 300, 900].map((value) => <option key={value} value={value}>{value / 60} min</option>)}
-            </select>
-          </label>
+            <CustomSelect
+              value={String(settings.networkAlertCooldownSeconds)}
+              ariaLabel="Network alert cooldown"
+              options={[60, 300, 900].map((value) => ({ value: String(value), label: `${value / 60} min` }))}
+              onChange={(val) => onSettingsChange({ ...settings, networkAlertCooldownSeconds: Number(val) })}
+            />
+          </div>
         </div>
-        <p className="settings-note">Monitoring interval and ping timeout are applied to Network Quality probes. Packet loss is always measured from probe outcomes and cannot be disabled separately.</p>
-      </section>
-
-      <section className="panel settings-section">
-        <div className="panel-heading"><div><div className="eyebrow">CHROMIUM EXTENSION</div><h2>Video detection & notifications</h2></div></div>
-        <p className="settings-note">Automatic video detection, browser download prompts, player overlays, file-type filters, domain exclusions, and extension notification behavior are stored by Chrome/Edge in the extension. They cannot be changed from the desktop app. Open Video Detection to see connection status and setup guidance, then manage these options in the extension popup.</p>
-        <button className="secondary-button" type="button" onClick={() => onNavigate("Video Detection")}>Open Video Detection</button>
+        <p className="settings-note">Monitoring interval and ping timeout are applied to Network Monitoring probes. Packet loss is always measured from probe outcomes and cannot be disabled separately.</p>
       </section>
 
       <section className="panel settings-section">
@@ -1121,7 +1665,7 @@ function SettingsPage({
             <input type="checkbox" checked={downloadSettings?.notifyOnFailure ?? false} onChange={(event) => updateDownloadSettings({ notifyOnFailure: event.currentTarget.checked })} />
           </label>
           <div className="settings-choice settings-readonly">
-            <span><strong>Network alerts</strong><small>Uses the Network Quality failure threshold and cooldown above.</small></span>
+            <span><strong>Network alerts</strong><small>Uses the Network Monitoring failure threshold and cooldown above.</small></span>
             <span>{settings.networkAlertsEnabled ? "Enabled" : "Disabled"}</span>
           </div>
         </div>
@@ -1172,43 +1716,14 @@ function NetworkInterfacesPage({
   onRefresh: () => void;
 }) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [rates, setRates] = useState<Record<string, { download: number; upload: number }>>({});
-  const previousCounters = useRef(new Map<string, { received: bigint; sent: bigint; at: number }>());
   const adapterKey = (networkInterface: NetworkInterface) =>
     `${networkInterface.name}\u0000${networkInterface.adapterType ?? ""}`;
-
-  useEffect(() => {
-    if (!interfaces) return;
-    const now = performance.now();
-    const nextPrevious = new Map<string, { received: bigint; sent: bigint; at: number }>();
-    const nextRates: Record<string, { download: number; upload: number }> = {};
-    for (const networkInterface of interfaces) {
-      const key = adapterKey(networkInterface);
-      const received = parseNetworkCounter(networkInterface.bytesReceived);
-      const sent = parseNetworkCounter(networkInterface.bytesSent);
-      if (received === null || sent === null) continue;
-      const previous = previousCounters.current.get(key);
-      if (previous && now > previous.at) {
-        const elapsedMs = now - previous.at;
-        const downloadDelta = received >= previous.received ? received - previous.received : 0n;
-        const uploadDelta = sent >= previous.sent ? sent - previous.sent : 0n;
-        nextRates[key] = {
-          download: Number(downloadDelta * 8n) / (elapsedMs * 1000),
-          upload: Number(uploadDelta * 8n) / (elapsedMs * 1000),
-        };
-      }
-      nextPrevious.set(key, { received, sent, at: now });
-    }
-    previousCounters.current = nextPrevious;
-    setRates(nextRates);
-  }, [interfaces]);
 
   const activeAdapter = interfaces?.find((networkInterface) => (
     adapterKey(networkInterface) === selectedKey
   )) ?? interfaces?.find((networkInterface) => networkInterface.operationalStatus === "Up")
     ?? interfaces?.[0] ?? null;
   const activeKey = activeAdapter ? adapterKey(activeAdapter) : null;
-  const activeRates = activeKey ? rates[activeKey] : undefined;
 
   return (
     <section className="network-page">
@@ -1219,7 +1734,7 @@ function NetworkInterfacesPage({
           <p className="page-subtitle">Live adapter details and system-reported traffic counters.</p>
         </div>
         <div className="network-page-actions">
-          <span className="network-live"><i /> AUTO REFRESH · 2 SEC</span>
+          <span className="network-live"><i /> SHARED LIVE MONITOR</span>
           <button
             className="refresh-button"
             type="button"
@@ -1311,11 +1826,11 @@ function NetworkInterfacesPage({
             <div className="network-throughput">
               <div className="network-throughput-card">
                 <span><Icon name="download" size={16} /> DOWNLOAD</span>
-                <strong>{activeRates ? activeRates.download.toFixed(2) : "—"} <small>Mbps</small></strong>
+                <strong>{activeAdapter.downloadMbps !== null ? activeAdapter.downloadMbps.toFixed(2) : "—"} <small>Mbps</small></strong>
               </div>
               <div className="network-throughput-card is-upload">
                 <span><Icon name="upload" size={16} /> UPLOAD</span>
-                <strong>{activeRates ? activeRates.upload.toFixed(2) : "—"} <small>Mbps</small></strong>
+                <strong>{activeAdapter.uploadMbps !== null ? activeAdapter.uploadMbps.toFixed(2) : "—"} <small>Mbps</small></strong>
               </div>
             </div>
 
@@ -1447,8 +1962,10 @@ function QualityLatencyChart({ probes }: { probes: QualityProbe[] }) {
 
 function NetworkQualityPage({
   onAppSettingsChange,
+  speedTestPanel,
 }: {
   onAppSettingsChange: (settings: AppSettings) => void;
+  speedTestPanel?: ReactNode;
 }) {
   const [target, setTarget] = useState("1.1.1.1");
   const [intervalSeconds, setIntervalSeconds] = useState(1);
@@ -1537,7 +2054,7 @@ function NetworkQualityPage({
       setStatus(snapshot.running ? "running" : snapshot.history.length > 0 ? "stopped" : "idle");
     }).catch((listenerError: unknown) => {
       if (isMounted.current) {
-        setError(`Could not restore Network Quality Monitor state: ${listenerError instanceof Error ? listenerError.message : String(listenerError)}`);
+        setError(`Could not restore Network Monitoring state: ${listenerError instanceof Error ? listenerError.message : String(listenerError)}`);
       }
     });
 
@@ -1552,6 +2069,11 @@ function NetworkQualityPage({
     if (!alertSettingsLoaded) return;
     void invoke<AppSettings>("get_app_settings")
       .then(async (current) => {
+        const changed =
+          current.networkAlertsEnabled !== alertSettings.enabled
+          || current.networkAlertFailureThreshold !== alertSettings.failureThreshold
+          || current.networkAlertCooldownSeconds !== alertSettings.cooldownSeconds;
+        if (!changed) return;
         const updated = {
           ...current,
           networkAlertsEnabled: alertSettings.enabled,
@@ -1563,7 +2085,7 @@ function NetworkQualityPage({
       })
       .then(() => invoke("configure_quality_alerts", alertSettings))
       .catch((configurationError: unknown) => {
-        setError(`Could not configure and persist Network Quality alerts: ${configurationError instanceof Error ? configurationError.message : String(configurationError)}`);
+        setError(`Could not configure and persist Network Monitoring alerts: ${configurationError instanceof Error ? configurationError.message : String(configurationError)}`);
       });
   }, [alertSettings, alertSettingsLoaded, onAppSettingsChange]);
 
@@ -1618,6 +2140,10 @@ function NetworkQualityPage({
     setIsStopping(true);
     try {
       await invoke("stop_quality_monitor");
+      runningRef.current = false;
+      setIsRunning(false);
+      setIsStopping(false);
+      setStatus("stopped");
     } catch (stopError) {
       setIsStopping(false);
       setError(stopError instanceof Error ? stopError.message : String(stopError));
@@ -1711,7 +2237,7 @@ function NetworkQualityPage({
       <header className="page-header">
         <div>
           <div className="eyebrow">NETWORK TOOLS</div>
-          <h1>Network Quality Monitor</h1>
+          <h1>Network Monitoring</h1>
           <p className="page-subtitle">Track real ICMP latency and packet loss over time.</p>
         </div>
         <div className="header-meta">
@@ -1750,26 +2276,26 @@ function NetworkQualityPage({
             <input
               value={target}
               maxLength={253}
-              disabled={isRunning}
               onChange={(event) => setTarget(event.currentTarget.value)}
               onBlur={() => void persistMonitorOptions(target, intervalSeconds)}
             />
           </label>
           <label>
             Probe interval
-            <select
-              value={intervalSeconds}
-              disabled={isRunning}
-              onChange={(event) => {
-                const nextInterval = Number(event.currentTarget.value);
+            <CustomSelect
+              value={String(intervalSeconds)}
+              ariaLabel="Probe interval"
+              options={[
+                { value: "1", label: "1 second" },
+                { value: "2", label: "2 seconds" },
+                { value: "5", label: "5 seconds" },
+              ]}
+              onChange={(val) => {
+                const nextInterval = Number(val);
                 setIntervalSeconds(nextInterval);
                 void persistMonitorOptions(target, nextInterval);
               }}
-            >
-              <option value={1}>1 second</option>
-              <option value={2}>2 seconds</option>
-              <option value={5}>5 seconds</option>
-            </select>
+            />
           </label>
           <div className="quality-actions">
             {!isRunning ? (
@@ -1801,28 +2327,32 @@ function NetworkQualityPage({
           </label>
           <label>
             Consecutive failed probes
-            <select
-              value={alertSettings.failureThreshold}
+            <CustomSelect
+              value={String(alertSettings.failureThreshold)}
+              ariaLabel="Consecutive failed probes"
               disabled={!alertSettingsLoaded}
-              onChange={(event) => setAlertSettings((current) => ({ ...current, failureThreshold: Number(event.currentTarget.value) }))}
-            >
-              <option value={2}>2 probes</option>
-              <option value={3}>3 probes</option>
-              <option value={5}>5 probes</option>
-              <option value={10}>10 probes</option>
-            </select>
+              options={[
+                { value: "2", label: "2 probes" },
+                { value: "3", label: "3 probes" },
+                { value: "5", label: "5 probes" },
+                { value: "10", label: "10 probes" },
+              ]}
+              onChange={(val) => setAlertSettings((current) => ({ ...current, failureThreshold: Number(val) }))}
+            />
           </label>
           <label>
             Notification cooldown
-            <select
-              value={alertSettings.cooldownSeconds}
+            <CustomSelect
+              value={String(alertSettings.cooldownSeconds)}
+              ariaLabel="Notification cooldown"
               disabled={!alertSettingsLoaded}
-              onChange={(event) => setAlertSettings((current) => ({ ...current, cooldownSeconds: Number(event.currentTarget.value) }))}
-            >
-              <option value={60}>1 minute</option>
-              <option value={300}>5 minutes</option>
-              <option value={900}>15 minutes</option>
-            </select>
+              options={[
+                { value: "60", label: "1 minute" },
+                { value: "300", label: "5 minutes" },
+                { value: "900", label: "15 minutes" },
+              ]}
+              onChange={(val) => setAlertSettings((current) => ({ ...current, cooldownSeconds: Number(val) }))}
+            />
           </label>
           <p>Notifications are sent only after the selected consecutive failures, then limited by the cooldown. Windows notification settings can also suppress alerts.</p>
         </div>
@@ -1894,6 +2424,8 @@ function NetworkQualityPage({
           </div>
         )}
       </section>
+      <LiveConnectionsPanel />
+      {speedTestPanel}
       <p className="quality-caveat">
         Quality ratings are configurable heuristics based on the latest 60 outcomes (average successful-probe latency and packet loss), not universal internet-quality standards. ICMP results can be affected by filtering and the selected target; they are not download/upload speeds and do not verify BDIX status.
       </p>
@@ -2026,20 +2558,32 @@ function BdixAnalysisPage({
           <div className="bdix-options">
             <label>
               Probe count
-              <select value={probeCount} disabled={isRunning} onChange={(event) => onProbeCountChange(Number(event.currentTarget.value))}>
-                <option value={4}>4 probes</option>
-                <option value={6}>6 probes</option>
-                <option value={10}>10 probes</option>
-              </select>
+              <CustomSelect
+                value={String(probeCount)}
+                ariaLabel="Probe count"
+                disabled={isRunning}
+                options={[
+                  { value: "4", label: "4 probes" },
+                  { value: "6", label: "6 probes" },
+                  { value: "10", label: "10 probes" },
+                ]}
+                onChange={(val) => onProbeCountChange(Number(val))}
+              />
             </label>
             <label>
               Timeout per probe
-              <select value={timeoutMs} disabled={isRunning} onChange={(event) => onTimeoutChange(Number(event.currentTarget.value))}>
-                <option value={1000}>1 second</option>
-                <option value={1500}>1.5 seconds</option>
-                <option value={3000}>3 seconds</option>
-                <option value={5000}>5 seconds</option>
-              </select>
+              <CustomSelect
+                value={String(timeoutMs)}
+                ariaLabel="Timeout per probe"
+                disabled={isRunning}
+                options={[
+                  { value: "1000", label: "1 second" },
+                  { value: "1500", label: "1.5 seconds" },
+                  { value: "3000", label: "3 seconds" },
+                  { value: "5000", label: "5 seconds" },
+                ]}
+                onChange={(val) => onTimeoutChange(Number(val))}
+              />
             </label>
             <div className="bdix-actions">
               {!isRunning ? (
@@ -2242,46 +2786,41 @@ function SpeedTestPage({
     : (progress?.percent ?? 0) / 2;
 
   return (
-    <div className="speed-test-page">
-      <header className="page-header">
-        <div>
-          <div className="eyebrow">NETWORK TOOLS</div>
-          <h1>Speed test</h1>
-          <p className="page-subtitle">Measure real throughput using a trusted test server you configure.</p>
-        </div>
-        <div className="header-meta speed-test-meta">
-          <div className="live-indicator"><span /> ON-DEMAND TEST</div>
-          <div className="updated-label">No tests run in the background</div>
-        </div>
-      </header>
-
+    <div id="network-speed-test-panel" className="speed-test-page speed-test-embedded">
       <section className="panel speed-test-panel">
-        <div className="speed-test-heading">
-          <div className="speed-test-icon"><Icon name="speed" size={23} /></div>
-          <div>
-            <div className="eyebrow">CONFIGURE TEST SERVER</div>
-            <h2>Choose your endpoint</h2>
+        <div className="speed-test-heading speed-test-heading-split">
+          <div className="speed-test-heading">
+            <div className="speed-test-icon"><Icon name="speed" size={23} /></div>
+            <div>
+              <div className="eyebrow">ON-DEMAND THROUGHPUT TEST</div>
+              <h2>Speed test</h2>
+            </div>
+          </div>
+          <div className="header-meta speed-test-meta">
+            <div className="live-indicator"><span /> ON-DEMAND TEST</div>
+            <div className="updated-label">No tests run in the background</div>
           </div>
         </div>
         <p className="speed-test-copy">
           Choose Cloudflare's public speed-test service or configure a custom HTTPS server you trust.
         </p>
         <label className="speed-endpoint-label" htmlFor="speed-test-provider">Test server</label>
-        <select
+        <CustomSelect
           id="speed-test-provider"
           className="speed-endpoint-input"
           value={provider}
+          ariaLabel="Test server"
           disabled={isRunning}
-          onChange={(event) => {
-            const selectedProvider = event.currentTarget.value;
+          options={[
+            { value: "cloudflare", label: "Cloudflare public speed test" },
+            { value: "custom", label: "Custom server" },
+          ]}
+          onChange={(selectedProvider) => {
             if (selectedProvider === "cloudflare" || selectedProvider === "custom") {
               onProviderChange(selectedProvider);
             }
           }}
-        >
-          <option value="cloudflare">Cloudflare public speed test</option>
-          <option value="custom">Custom server</option>
-        </select>
+        />
         {provider === "cloudflare" ? (
           <div className="speed-contract">
             <strong>Cloudflare endpoints</strong>
@@ -2522,7 +3061,6 @@ function displayDownloadUrl(value: string): string {
 }
 
 type BrowserBridgeStatus = {
-  pairingCode: string;
   connectionStatus: "connected" | "disconnected" | "awaitingPairing";
   lastHandshakeAtMs: number | null;
   nativeHostStatus: "installed" | "notInstalled" | "unsupported";
@@ -2541,280 +3079,50 @@ type BrowserMediaResource = {
   observedBytes: number | null;
   width: number | null;
   height: number | null;
+  hlsPlaylist?: HlsPlaylist | null;
   receivedAtMs: number;
   queueState: "detected" | "unsupported" | "queued" | "completed" | "expired" | "error";
   message: string | null;
 };
 
+type HlsByteRange = {
+  length: number;
+  offset: number;
+};
+
+type HlsResource = {
+  url: string;
+  byteRange?: HlsByteRange | null;
+};
+
+type HlsPlaylist = {
+  version: 1;
+  container: "fmp4";
+  manifestSizeBytes: number;
+  init: HlsResource;
+  segments: HlsResource[];
+  expectedBytes: number | null;
+};
+
 type BrowserMediaPayload = Omit<BrowserMediaResource, "queueState" | "message">;
 
-function mapBrowserMediaResource(
-  payload: BrowserMediaPayload,
-  downloads: DownloadEntry[],
-): BrowserMediaResource {
-  const unsupported = payload.mediaType === "hls" || payload.mediaType === "dash";
-  const initial: BrowserMediaResource = {
-    ...payload,
-    queueState: unsupported ? "unsupported" : "detected",
-    message: unsupported ? "Manifest detected; FluxNet does not download HLS or DASH streams." : null,
-  };
-  if (unsupported) return initial;
-  const entry = downloads.find((download) => download.url === payload.url);
-  if (!entry) return initial;
-  if (entry.status === "completed") {
-    return { ...initial, queueState: "completed", message: "Download completed." };
-  }
-  if (entry.status === "cancelled") {
-    return { ...initial, queueState: "detected", message: "Previous download was cancelled." };
-  }
-  if (entry.status === "failed") {
-    const message = entry.error ?? "The download failed.";
-    const expired = /\b(401|403|404)\b|expired|authentication|unauthorized|forbidden/i.test(message);
-    return {
-      ...initial,
-      queueState: expired ? "expired" : "error",
-      message: expired
-        ? "The server rejected this link; it may be expired or require browser authentication. FluxNet does not reuse browser credentials."
-        : message,
-    };
-  }
-  return { ...initial, queueState: "queued", message: `Download ${entry.status}.` };
-}
-
-function VideoDetectionPage({ defaultDownloadDirectory }: { defaultDownloadDirectory: string | null }) {
-  const [bridge, setBridge] = useState<BrowserBridgeStatus | null>(null);
-  const [resources, setResources] = useState<BrowserMediaResource[]>([]);
-  const [feedback, setFeedback] = useState<{
-    kind: "success" | "cancelled" | "error";
-    message: string;
-  } | null>(null);
-  const [pendingUrl, setPendingUrl] = useState<string | null>(null);
-  const reportFeedback = (message: string, kind: "success" | "cancelled" | "error" = "success") => {
-    setFeedback({ kind, message });
-  };
-
-  useEffect(() => {
-    let disposed = false;
-    let stopStatus: (() => void) | undefined;
-    let stopMedia: (() => void) | undefined;
-    let stopDownloads: (() => void) | undefined;
-    void invoke<BrowserBridgeStatus>("get_browser_bridge_status")
-      .then((status) => {
-        if (!disposed) setBridge(status);
-      })
-      .catch((statusError: unknown) => {
-        if (!disposed) reportFeedback(`Browser bridge unavailable: ${statusError instanceof Error ? statusError.message : String(statusError)}`, "error");
-      });
-    void listen<BrowserBridgeStatus>("browser-bridge-status", (event) => {
-      setBridge(event.payload);
-    }).then((stop) => {
-      if (disposed) stop();
-      else stopStatus = stop;
-    }).catch((listenError: unknown) => {
-      reportFeedback(`Could not listen for browser connection status: ${listenError instanceof Error ? listenError.message : String(listenError)}`, "error");
-    });
-    void listen<BrowserMediaPayload>(
-      "browser-media-detected",
-      (event) => {
-        const resource = event.payload;
-        setResources((current) => {
-          if (current.some((item) => item.url === resource.url)) return current;
-          return [mapBrowserMediaResource(resource, []), ...current].slice(0, 100);
-        });
-        reportFeedback(resource.filename
-          ? "A browser download handoff arrived. Choose a destination to add it to the FluxNet queue."
-          : "A selected media link arrived from the extension. Review it before choosing a download destination.");
-      },
-    ).then((stop) => {
-      if (disposed) stop();
-      else {
-        stopMedia = stop;
-        void Promise.all([
-          invoke<BrowserMediaPayload[]>("get_browser_media_resources"),
-          invoke<DownloadEntry[]>("get_downloads"),
-        ]).then(([mediaResources, downloads]) => {
-          if (disposed) return;
-          setResources((current) => {
-            const existing = new Set(current.map((resource) => resource.url));
-            const restored = mediaResources
-              .filter((resource) => !existing.has(resource.url))
-              .map((resource) => mapBrowserMediaResource(resource, downloads));
-            return [...current, ...restored].slice(0, 100);
-          });
-        }).catch((snapshotError: unknown) => {
-          reportFeedback(`Could not restore detected media: ${snapshotError instanceof Error ? snapshotError.message : String(snapshotError)}`, "error");
-        });
-      }
-    }).catch((listenError: unknown) => {
-      reportFeedback(`Could not receive media from the browser: ${listenError instanceof Error ? listenError.message : String(listenError)}`, "error");
-    });
-    void listen<DownloadEntry>("download-manager-update", (event) => {
-      const entry = event.payload;
-      setResources((current) => current.map((resource) => {
-        if (resource.url !== entry.url) return resource;
-        return mapBrowserMediaResource(resource, [entry]);
-      }));
-    }).then((stop) => {
-      if (disposed) stop();
-      else stopDownloads = stop;
-    }).catch((listenError: unknown) => {
-      reportFeedback(`Could not monitor queued browser downloads: ${listenError instanceof Error ? listenError.message : String(listenError)}`, "error");
-    });
-    return () => {
-      disposed = true;
-      stopStatus?.();
-      stopMedia?.();
-      stopDownloads?.();
-    };
-  }, []);
-
-  const queueResource = useCallback(async (resource: BrowserMediaResource) => {
-    setPendingUrl(resource.url);
-    try {
-      const filename = await invoke<string>("get_download_filename", { url: resource.url });
-      const defaultPath = defaultDownloadDirectory
-        ? `${defaultDownloadDirectory.replace(/[\\/]$/, "")}\\${filename}`
-        : filename;
-      const destination = await save({ title: "Save detected media", defaultPath });
-      if (!destination) {
-        reportFeedback("Canceled; no file was downloaded.", "cancelled");
-        return;
-      }
-      await invoke<DownloadEntry>("start_download", { url: resource.url, destination });
-      setResources((current) => current.map((item) => item.url === resource.url
-        ? { ...item, queueState: "queued", message: "Added to the Download Manager." }
-        : item));
-      reportFeedback("Selected browser resource was added to the Download Manager.");
-    } catch (queueError) {
-      const message = queueError instanceof Error ? queueError.message : String(queueError);
-      const expired = /\b(401|403|404)\b|expired|authentication|unauthorized|forbidden/i.test(message);
-      setResources((current) => current.map((item) => item.url === resource.url
-        ? { ...item, queueState: expired ? "expired" : "error", message }
-        : item));
-      reportFeedback(expired
-        ? "The server rejected this link. It may have expired or require browser authentication; FluxNet does not reuse browser credentials."
-        : `Could not queue this media: ${message}`, "error");
-    } finally {
-      setPendingUrl(null);
-    }
-  }, [defaultDownloadDirectory]);
-
-  const statusLabel = bridge?.connectionStatus === "connected"
-    ? `Connected · ${bridge.lastHandshakeAtMs ? `${Math.max(0, Math.floor((Date.now() - bridge.lastHandshakeAtMs) / 1000))}s ago` : "recent handshake"}`
-    : bridge?.connectionStatus === "disconnected"
-      ? "Disconnected"
-      : "Awaiting pairing";
-
-  return (
-    <div className="page video-page">
-      <header className="page-header">
-        <div>
-          <div className="eyebrow">BROWSER INTEGRATION</div>
-          <h1>Video Detection</h1>
-          <p>Review automatically detected video and browser download resources. Nothing enters FluxNet's queue without your confirmation.</p>
-        </div>
-        <span className={`video-connection is-${bridge?.connectionStatus ?? "awaitingPairing"}`} role="status">
-          <span />{statusLabel}
-        </span>
-      </header>
-
-      <section className="panel video-setup-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">SECURE EXTENSION HANDOFF</div>
-            <h2>Pair Chrome or Edge</h2>
-          </div>
-        </div>
-        <ol className="video-setup-steps">
-          <li>Build the native host with <code>cargo build --manifest-path src-tauri\Cargo.toml --release --bin fluxnet_native_host</code>.</li>
-          <li>Load <code>browser-extension\</code> as an unpacked extension from <code>chrome://extensions</code> or <code>edge://extensions</code> with Developer mode enabled.</li>
-          <li>Copy the extension ID(s) and run <code>browser-extension\install-native-host.ps1</code> with those IDs and the built host executable path. Supply both IDs if Chrome and Edge assign different IDs.</li>
-          <li>Open the extension popup, paste the pairing code below into its settings, then choose Connect.</li>
-        </ol>
-        <div className="video-pairing-code">
-          <span>FluxNet pairing code</span>
-          <code>{bridge?.pairingCode ?? "Loading…"}</code>
-          <button type="button" className="secondary-button" disabled={!bridge?.pairingCode}
-            onClick={() => {
-              void invoke("copy_browser_pairing_code")
-                .then(() => reportFeedback("Pairing code copied to the Windows clipboard."))
-                .catch((copyError: unknown) => reportFeedback(`Could not copy pairing code: ${copyError instanceof Error ? copyError.message : String(copyError)}`, "error"));
-            }}>Copy code</button>
-        </div>
-        <p className="video-setup-note">Native Messaging is Windows-only in this version. The bridge uses a per-user named pipe; pair only extensions you trust. “Connected” means a valid authenticated Native Messaging request was received within the last 30 seconds; the host does not keep a persistent connection.</p>
-      </section>
-
-      {feedback && (
-        <div className={`download-feedback is-${feedback.kind}`} role={feedback.kind === "error" ? "alert" : "status"}>
-          {feedback.message}
-        </div>
-      )}
-
-      <section className="panel video-resources-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">SELECTED BROWSER RESOURCES</div>
-            <h2>Detected resources <span className="download-history-count">{resources.length}</span></h2>
-          </div>
-          <button className="secondary-button" type="button" onClick={() => {
-            void invoke("clear_browser_media_resources")
-              .then(() => {
-                setResources([]);
-                reportFeedback("Detected media list cleared.");
-              })
-              .catch((clearError: unknown) => reportFeedback(
-                `Could not clear detected media: ${clearError instanceof Error ? clearError.message : String(clearError)}`,
-                "error",
-              ));
-          }}>Clear list</button>
-        </div>
-        {resources.length === 0 ? (
-          <div className="download-empty-state">
-            <Icon name="video" size={24} />
-            <strong>No resources sent yet</strong>
-            <span>Browse normally; the extension detects eligible media and downloads automatically. Manual scanning remains available.</span>
-          </div>
-        ) : (
-          <div className="video-resource-list">
-            {resources.map((resource) => (
-              <article className="video-resource" key={resource.url}>
-                <div className="video-resource-heading">
-                  <strong>{resource.pageTitle || resource.pageDomain || "Browser media"}</strong>
-                  <span className={`video-resource-state is-${resource.queueState}`}>
-                    {resource.queueState === "queued" ? "Queued" : resource.queueState === "completed" ? "Completed" : resource.queueState === "unsupported" ? "Unsupported manifest" : resource.queueState === "expired" ? "Expired / access required" : resource.queueState === "error" ? "Error" : "Detected"}
-                  </span>
-                </div>
-                <code className="video-resource-url">{displayDownloadUrl(resource.url)}</code>
-                <div className="video-resource-meta">
-                  <span>{resource.mediaType.toUpperCase()}</span>
-                  {resource.filename && <span>{resource.filename}</span>}
-                  {resource.mimeType && <span>{resource.mimeType}</span>}
-                  {resource.totalBytes !== null && resource.totalBytes !== undefined && <span>{formatDownloadBytes(resource.totalBytes)}</span>}
-                  {resource.width && resource.height && <span>{resource.width} × {resource.height}</span>}
-                  {resource.observedBytes !== null && <span>Observed transfer: {formatDownloadBytes(resource.observedBytes)}</span>}
-                  <span>{new Date(resource.receivedAtMs).toLocaleString()}</span>
-                </div>
-                {resource.message && <p className="video-resource-message">{resource.message}</p>}
-                {resource.queueState === "detected" && (
-                  <button className="test-connection-button" type="button"
-                    disabled={pendingUrl !== null}
-                    onClick={() => void queueResource(resource)}>
-                    <Icon name="download" size={15} />
-                    {pendingUrl === resource.url ? "Opening save dialog…" : "Choose destination & queue"}
-                  </button>
-                )}
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
-      <p className="video-caveat">HLS (.m3u8) and DASH (.mpd) manifests are shown as unsupported by the extension, not as complete files. No cookies, passwords, authorization headers, browser history, DRM, or login restrictions are bypassed. A listed resource can expire or require authentication; FluxNet downloads without browser credentials.</p>
-    </div>
-  );
-}
-
-function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDirectory: string | null }) {
+function DownloadManagerPage({
+  defaultDownloadDirectory,
+  onOpenFileInfoDialog,
+  onOpenProgressDialog,
+}: {
+  defaultDownloadDirectory: string | null;
+  onOpenFileInfoDialog: (request: PendingFileInfoRequest) => void;
+  onOpenProgressDialog: (downloadId: string) => void;
+}) {
   const [url, setUrl] = useState("");
+  const [websiteUrl, setWebsiteUrl] = useState("");
+  const [discoveredWebsiteUrl, setDiscoveredWebsiteUrl] = useState<string | null>(null);
+  const [websiteDiscovery, setWebsiteDiscovery] = useState<VideoDiscovery | null>(null);
+  const [selectedWebsiteFormat, setSelectedWebsiteFormat] = useState<string>("bestAvailable");
+  const [websiteDiscovering, setWebsiteDiscovering] = useState(false);
+  const [websiteQueueing, setWebsiteQueueing] = useState(false);
+  const [websiteError, setWebsiteError] = useState<string | null>(null);
   const [entries, setEntries] = useState<DownloadEntry[]>([]);
   const [settings, setSettings] = useState<DownloadSettings>({
     maxConcurrent: 2,
@@ -2824,6 +3132,18 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
   });
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<{ kind: "success" | "cancelled" | "error"; message: string } | null>(null);
+  const [inputMode, setInputMode] = useState<"direct" | "website">("direct");
+  const [showLimits, setShowLimits] = useState(false);
+
+  const upsertEntry = useCallback((incoming: DownloadEntry) => {
+    setEntries((current) => {
+      const index = current.findIndex((entry) => entry.id === incoming.id);
+      if (index < 0) return [...current, incoming];
+      const next = [...current];
+      if (next[index].updatedAtMs <= incoming.updatedAtMs) next[index] = incoming;
+      return next;
+    });
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -2848,13 +3168,7 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<DownloadEntry>("download-manager-update", (event) => {
-      setEntries((current) => {
-        const index = current.findIndex((entry) => entry.id === event.payload.id);
-        if (index < 0) return [...current, event.payload];
-        const next = [...current];
-        if (next[index].updatedAtMs <= event.payload.updatedAtMs) next[index] = event.payload;
-        return next;
-      });
+      upsertEntry(event.payload);
     }).then((stopListening) => {
       if (disposed) stopListening();
       else unlisten = stopListening;
@@ -2869,7 +3183,7 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
       disposed = true;
       unlisten?.();
     };
-  }, [refresh]);
+  }, [refresh, upsertEntry]);
 
   const runAction = useCallback(async (action: () => Promise<unknown>, successMessage?: string) => {
     try {
@@ -2887,169 +3201,498 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
   const startDownload = useCallback(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setFeedback(null);
+    const trimmedUrl = url.trim();
     try {
-      const filename = await invoke<string>("get_download_filename", { url: url.trim() });
-      const defaultPath = defaultDownloadDirectory
-        ? `${defaultDownloadDirectory.replace(/[\\/]$/, "")}\\${filename}`
-        : filename;
-      const destination = await save({ title: "Save downloaded file", defaultPath });
-      if (!destination) {
-        setFeedback({ kind: "cancelled", message: "Download canceled; no destination was selected." });
-        return;
-      }
-      await invoke<DownloadEntry>("start_download", { url: url.trim(), destination });
-      setUrl("");
-      setFeedback({ kind: "success", message: "Download added to the queue." });
+      const filename = await invoke<string>("get_download_filename", {
+        url: trimmedUrl,
+        directory: defaultDownloadDirectory,
+      });
+      onOpenFileInfoDialog({
+        kind: "direct",
+        url: trimmedUrl,
+        filename,
+        hlsPlaylist: null,
+        onQueued: (created) => {
+          upsertEntry(created);
+          setUrl("");
+          setFeedback({ kind: "success", message: "Download added to the queue." });
+        },
+        onDismissed: () => {
+          setFeedback({ kind: "cancelled", message: "Download canceled; no destination was selected." });
+        },
+      });
     } catch (startError) {
       setFeedback({
         kind: "error",
         message: startError instanceof Error ? startError.message : String(startError),
       });
     }
-  }, [defaultDownloadDirectory, url]);
+  }, [defaultDownloadDirectory, onOpenFileInfoDialog, upsertEntry, url]);
+
+  const discoverWebsiteVideo = useCallback(async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setWebsiteError(null);
+    setFeedback(null);
+    const validated = validateWebsitePageUrl(websiteUrl);
+    if (!validated.ok) {
+      setWebsiteDiscovery(null);
+      setDiscoveredWebsiteUrl(null);
+      setWebsiteError(validated.error);
+      return;
+    }
+    setWebsiteDiscovering(true);
+    setWebsiteDiscovery(null);
+    setDiscoveredWebsiteUrl(null);
+    try {
+      const discovered = await invoke<VideoDiscovery>("discover_website_media", {
+        url: validated.url,
+      });
+      setWebsiteDiscovery(discovered);
+      setDiscoveredWebsiteUrl(validated.url);
+      setSelectedWebsiteFormat(resolveDefaultWebsiteSelection(discovered, null));
+    } catch (discoverError) {
+      setWebsiteError(
+        discoverError instanceof Error ? discoverError.message : String(discoverError),
+      );
+    } finally {
+      setWebsiteDiscovering(false);
+    }
+  }, [websiteUrl]);
+
+  const selectedWebsiteExtension = resolveWebsiteContainerExtension(
+    websiteDiscovery,
+    selectedWebsiteFormat,
+  );
+  const bestAvailableExtension = resolveWebsiteContainerExtension(
+    websiteDiscovery,
+    "bestAvailable",
+  );
+
+  const startWebsiteDownload = useCallback(async () => {
+    if (!websiteDiscovery || !discoveredWebsiteUrl) return;
+    setWebsiteError(null);
+    setFeedback(null);
+    const expectedExtension = resolveWebsiteContainerExtension(
+      websiteDiscovery,
+      selectedWebsiteFormat,
+    );
+    if (!expectedExtension) {
+      setWebsiteError("Choose an available muxed MP4 or WebM format before downloading.");
+      return;
+    }
+    setWebsiteQueueing(true);
+    try {
+      let pageDomain: string | null = null;
+      try {
+        pageDomain = new URL(discoveredWebsiteUrl).hostname;
+      } catch {
+        pageDomain = null;
+      }
+      const resolvedSelection = resolveDefaultWebsiteSelection(websiteDiscovery, selectedWebsiteFormat);
+      const resolvedExt = resolveWebsiteContainerExtension(websiteDiscovery, resolvedSelection) ?? "mp4";
+      const suggestedFilename = await invoke<string>("get_download_filename", {
+        url: discoveredWebsiteUrl,
+        pageTitle: websiteDiscovery.title,
+        pageDomain,
+        mediaType: resolvedExt,
+        directory: defaultDownloadDirectory,
+      });
+      const ensuredFilename = replaceMediaPathExtension(suggestedFilename, resolvedExt);
+      const isAudio = ["mp3", "m4a", "opus", "flac", "wav"].includes(resolvedExt);
+      onOpenFileInfoDialog({
+        kind: "website",
+        url: discoveredWebsiteUrl,
+        filename: ensuredFilename,
+        mimeType: isAudio ? `audio/${resolvedExt === "mp3" ? "mpeg" : resolvedExt}` : `video/${resolvedExt}`,
+        fileSizeBytes: resolveWebsiteEstimatedFileSize(websiteDiscovery, resolvedSelection),
+        websiteCatalog: websiteDiscovery,
+        websiteFormatSelection: resolvedSelection,
+        onQueued: (created) => {
+          upsertEntry(created);
+          setFeedback({
+            kind: "success",
+            message: `Website video "${websiteDiscovery.title}" added to the Download Manager queue.`,
+          });
+        },
+        onDismissed: () => {
+          setFeedback({
+            kind: "cancelled",
+            message: "Website video download canceled; no destination was selected.",
+          });
+        },
+      });
+    } catch (queueError) {
+      setWebsiteError(
+        queueError instanceof Error ? queueError.message : String(queueError),
+      );
+    } finally {
+      setWebsiteQueueing(false);
+    }
+  }, [
+    defaultDownloadDirectory,
+    discoveredWebsiteUrl,
+    onOpenFileInfoDialog,
+    selectedWebsiteFormat,
+    upsertEntry,
+    websiteDiscovery,
+  ]);
 
   const activeCount = entries.filter((entry) => (
     entry.status === "queued" || entry.status === "downloading"
   )).length;
   const completedCount = entries.filter((entry) => entry.status === "completed").length;
+  const totalSpeedBps = entries.reduce(
+    (sum, entry) => (entry.status === "downloading" ? sum + Math.max(0, entry.speedBytesPerSecond || 0) : sum),
+    0,
+  );
+  const formattedTotalSpeed = totalSpeedBps >= 1_000_000
+    ? `${(totalSpeedBps / 1_000_000).toFixed(2)} MB/s`
+    : totalSpeedBps >= 1_000
+      ? `${(totalSpeedBps / 1_000).toFixed(0)} KB/s`
+      : "0.0 MB/s";
   const sortedEntries = [...entries].sort((a, b) => b.createdAtMs - a.createdAtMs);
 
   return (
-    <div className="page download-page">
-      <header className="page-header">
-        <div>
-          <div className="eyebrow">FILE TRANSFERS</div>
-          <h1>Download Manager</h1>
-          <p>Stream HTTP and HTTPS files to a location you choose. Downloads are never opened automatically.</p>
+    <div className="page download-page downloads-home">
+      <header className="dl-topbar">
+        <div className="dl-topbar-left">
+          <h1 className="dl-topbar-title">Downloads</h1>
+          <span className="dl-topbar-count tabular-nums">
+            {activeCount > 0 ? `${activeCount} active` : `${entries.length} total`}
+          </span>
         </div>
-        <button className="refresh-button" type="button" onClick={() => void refresh()} disabled={loading}>
-          <Icon name="refresh" size={14} />
-          {loading ? "Loading" : "Refresh"}
-        </button>
+        <div className="dl-topbar-right">
+          <span
+            className={`dl-topbar-speed${totalSpeedBps > 0 ? "" : " is-idle"}`}
+            title="Live combined download speed"
+          >
+            <Download size={14} strokeWidth={1.75} aria-hidden="true" />
+            {formattedTotalSpeed}
+          </span>
+          <button
+            className="dl-icon-btn"
+            type="button"
+            title="Download limits & notifications"
+            aria-label="Download limits and notifications"
+            aria-expanded={showLimits}
+            onClick={() => setShowLimits((open) => !open)}
+          >
+            <SlidersHorizontal size={17} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <button
+            className="dl-icon-btn"
+            type="button"
+            title="Refresh downloads"
+            aria-label="Refresh downloads"
+            onClick={() => void refresh()}
+            disabled={loading}
+          >
+            <RefreshCw size={17} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
       </header>
 
-      <section className="panel download-add-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">NEW DOWNLOAD</div>
-            <h2>Download a file</h2>
-          </div>
-          <span className="download-queue-count">{activeCount} active</span>
-        </div>
-        <form className="download-form" onSubmit={(event) => void startDownload(event)}>
-          <label htmlFor="download-url">HTTP or HTTPS URL</label>
-          <div className="download-form-row">
-            <input
-              id="download-url"
-              type="url"
-              inputMode="url"
-              maxLength={8192}
-              autoComplete="url"
-              placeholder="https://example.com/file.zip"
-              value={url}
-              onChange={(event) => setUrl(event.currentTarget.value)}
-              required
-            />
-            <button className="test-connection-button" type="submit" disabled={!url.trim()}>
-              <Icon name="download" size={16} />
-              Choose destination
+      <section className="dl-paste-bar" aria-label="Add download">
+        {inputMode === "direct" ? (
+          <form className="dl-paste-row" onSubmit={(event) => void startDownload(event)}>
+            <div className="dl-paste-input-wrap">
+              <span className="dl-paste-input-icon"><Link size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <input
+                id="download-url"
+                className="dl-paste-input"
+                type="url"
+                inputMode="url"
+                maxLength={8192}
+                autoComplete="url"
+                placeholder="Paste a direct file URL (https://example.com/file.zip)"
+                aria-label="Direct file URL"
+                value={url}
+                onChange={(event) => setUrl(event.currentTarget.value)}
+                required
+              />
+            </div>
+            <button className="fn-btn-primary dl-paste-btn" type="submit" disabled={!url.trim()}>
+              <Download size={16} strokeWidth={1.75} aria-hidden="true" />
+              Download
+            </button>
+          </form>
+        ) : (
+          <form className="dl-paste-row" onSubmit={(event) => void discoverWebsiteVideo(event)}>
+            <div className="dl-paste-input-wrap">
+              <span className="dl-paste-input-icon"><Video size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <input
+                id="website-download-url"
+                className="dl-paste-input"
+                type="url"
+                inputMode="url"
+                maxLength={8192}
+                autoComplete="url"
+                placeholder="Paste a public video page URL (https://youtube.com/watch?v=...)"
+                aria-label="Website video page URL"
+                value={websiteUrl}
+                disabled={websiteDiscovering || websiteQueueing}
+                onChange={(event) => {
+                  const nextValue = event.currentTarget.value;
+                  setWebsiteUrl(nextValue);
+                  setWebsiteError(null);
+                  if (discoveredWebsiteUrl && nextValue.trim() !== discoveredWebsiteUrl) {
+                    setWebsiteDiscovery(null);
+                    setDiscoveredWebsiteUrl(null);
+                  }
+                }}
+                required
+              />
+            </div>
+            <button
+              className="fn-btn-primary dl-paste-btn"
+              type="submit"
+              disabled={websiteDiscovering || websiteQueueing || !websiteUrl.trim()}
+            >
+              <Video size={16} strokeWidth={1.75} aria-hidden="true" />
+              {websiteDiscovering ? "Discovering…" : "Discover"}
+            </button>
+          </form>
+        )}
+
+        <div className="dl-paste-tools">
+          <div className="dl-mode-pills" role="tablist" aria-label="Download input mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === "direct"}
+              className={`dl-mode-pill${inputMode === "direct" ? " active" : ""}`}
+              onClick={() => setInputMode("direct")}
+            >
+              Direct link
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === "website"}
+              className={`dl-mode-pill${inputMode === "website" ? " active" : ""}`}
+              onClick={() => setInputMode("website")}
+            >
+              Website video
             </button>
           </div>
-          <p>FluxNet verifies TLS normally, follows HTTP redirects, and streams data to a partial file before committing it.</p>
-        </form>
+          {completedCount > 0 && (
+            <button
+              className="fn-btn-ghost"
+              type="button"
+              style={{ padding: "4px 10px", fontSize: "12px" }}
+              onClick={() => void runAction(
+                async () => {
+                  await invoke("clear_completed_downloads");
+                  setEntries((current) => current.filter((entry) => entry.status !== "completed"));
+                },
+                "Completed history cleared. Downloaded files were not deleted.",
+              )}
+            >
+              <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
+              Clear completed ({completedCount})
+            </button>
+          )}
+        </div>
+
+        {websiteDiscovering && (
+          <div className="diagnostic-message is-pending website-discovery-message" role="status" aria-live="polite">
+            Inspecting public page metadata for available formats…
+          </div>
+        )}
+
+        {websiteError && !websiteDiscovering && (
+          <div className="diagnostic-message is-error website-discovery-message" role="alert">
+            <strong>Website video request could not complete</strong>
+            <span>{websiteError}</span>
+          </div>
+        )}
+
+        {websiteDiscovery && discoveredWebsiteUrl && !websiteDiscovering && (
+          <div className="website-discovery-result">
+            <div className="website-discovery-header">
+              <div>
+                <span className="diagnostic-result-label">
+                  DISCOVERED VIDEO · {websiteDiscovery.extractor.toUpperCase()}
+                </span>
+                <strong>{websiteDiscovery.title}</strong>
+              </div>
+              <div className="website-discovery-badges">
+                {websiteDiscovery.durationSeconds !== null && (
+                  <span>Duration {formatDuration(websiteDiscovery.durationSeconds)}</span>
+                )}
+                <span>
+                  {websiteDiscovery.formats.length} format{websiteDiscovery.formats.length === 1 ? "" : "s"}
+                </span>
+              </div>
+            </div>
+
+            <div className="website-format-picker">
+              <div className="settings-field" title={AUDIO_SOURCE_HONEST_NOTE}>
+                <span>Quality / Audio format</span>
+                {(() => {
+                  const ladder = buildWebsiteQualityLadder(websiteDiscovery);
+                  const groups = [
+                    ...(websiteDiscovery.bestAvailable
+                      ? [{
+                          label: "",
+                          options: [{
+                            value: "bestAvailable",
+                            label: `Best Available (${(bestAvailableExtension ?? "mp4").toUpperCase()})`,
+                          }],
+                        }]
+                      : []),
+                    {
+                      label: "Video",
+                      options: ladder.videoRungs.map((rung) => ({
+                        value: rung.key,
+                        label: `Video — ${rung.height}p`,
+                        hint: rung.disabled && ladder.sourceMaxHeight
+                          ? `(Source is ${ladder.sourceMaxHeight}p)`
+                          : rung.isSourceRung
+                            ? "(Source)"
+                            : undefined,
+                        meta: rung.estimatedBytes
+                          ? `${rung.downscaled ? "~" : ""}${formatDownloadBytes(rung.estimatedBytes)}`
+                          : undefined,
+                        disabled: rung.disabled,
+                      })),
+                    },
+                    {
+                      label: "Audio",
+                      options: ladder.audioChoices.map((audio) => ({
+                        value: audio.key,
+                        label: audio.label,
+                        hint: audio.hint,
+                        meta: audio.estimatedBytes ? `~${formatDownloadBytes(audio.estimatedBytes)}` : undefined,
+                      })),
+                    },
+                    {
+                      label: "Raw stream IDs",
+                      options: websiteDiscovery.formats.map((format) => {
+                        const details = formatDiscoveredFormatDetails(format, formatDownloadBytes);
+                        return {
+                          value: format.formatId,
+                          label: details.label,
+                        };
+                      }),
+                    },
+                  ];
+                  return (
+                    <CustomSelect
+                      id="website-format-select"
+                      value={selectedWebsiteFormat}
+                      ariaLabel="Quality or audio format"
+                      disabled={websiteQueueing}
+                      title={AUDIO_SOURCE_HONEST_NOTE}
+                      groups={groups}
+                      onChange={(val) => {
+                        setSelectedWebsiteFormat(val);
+                        setWebsiteError(null);
+                      }}
+                    />
+                  );
+                })()}
+              </div>
+            </div>
+
+            <div className="website-download-actions">
+              <span>
+                Destination uses <code>.{selectedWebsiteExtension ?? "mp4"}</code>.
+              </span>
+              <button
+                className="fn-btn-primary"
+                type="button"
+                style={{ padding: "8px 14px" }}
+                disabled={websiteQueueing || !selectedWebsiteExtension}
+                onClick={() => void startWebsiteDownload()}
+              >
+                <Download size={16} strokeWidth={1.75} aria-hidden="true" />
+                {websiteQueueing ? "Opening…" : `Download .${selectedWebsiteExtension ?? "mp4"}`}
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
-      <section className="panel download-settings-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">RESOURCE LIMITS</div>
-            <h2>Download settings</h2>
+      {showLimits && (
+        <section className="dl-inline-disclosure" aria-label="Download limits and notifications">
+          <div className="download-settings">
+            <label>
+              Concurrent downloads
+              <CustomSelect
+                value={String(settings.maxConcurrent)}
+                ariaLabel="Concurrent downloads"
+                options={[1, 2, 3, 4].map((value) => ({ value: String(value), label: String(value) }))}
+                onChange={(val) => {
+                  const maxConcurrent = Number(val);
+                  void runAction(async () => {
+                    await invoke("configure_download_limits", {
+                      maxConcurrent,
+                      bandwidthLimitMbps: settings.bandwidthLimitMbps,
+                    });
+                    setSettings((current) => ({ ...current, maxConcurrent }));
+                  });
+                }}
+              />
+            </label>
+            <label>
+              Bandwidth limit
+              <CustomSelect
+                value={String(settings.bandwidthLimitMbps)}
+                ariaLabel="Bandwidth limit"
+                options={[0, 0.25, 0.5, 1, 2, 5, 10].map((value) => ({
+                  value: String(value),
+                  label: value === 0 ? "Unlimited" : `${value} Mbps`,
+                }))}
+                onChange={(val) => {
+                  const bandwidthLimitMbps = Number(val);
+                  void runAction(async () => {
+                    await invoke("configure_download_limits", {
+                      maxConcurrent: settings.maxConcurrent,
+                      bandwidthLimitMbps,
+                    });
+                    setSettings((current) => ({ ...current, bandwidthLimitMbps }));
+                  });
+                }}
+              />
+            </label>
+            <label className="download-notification-toggle">
+              <input
+                type="checkbox"
+                checked={settings.notifyOnComplete}
+                onChange={(event) => {
+                  const notifyOnComplete = event.currentTarget.checked;
+                  void runAction(async () => {
+                    await invoke("configure_download_notification_preferences", {
+                      notifyOnComplete,
+                      notifyOnFailure: settings.notifyOnFailure,
+                    });
+                    setSettings((current) => ({ ...current, notifyOnComplete }));
+                  });
+                }}
+              />
+              Completion notifications
+            </label>
+            <label className="download-notification-toggle">
+              <input
+                type="checkbox"
+                checked={settings.notifyOnFailure}
+                onChange={(event) => {
+                  const notifyOnFailure = event.currentTarget.checked;
+                  void runAction(async () => {
+                    await invoke("configure_download_notification_preferences", {
+                      notifyOnComplete: settings.notifyOnComplete,
+                      notifyOnFailure,
+                    });
+                    setSettings((current) => ({ ...current, notifyOnFailure }));
+                  });
+                }}
+              />
+              Failure notifications
+            </label>
           </div>
-        </div>
-        <div className="download-settings">
-          <label>
-            Concurrent downloads
-            <select
-              value={settings.maxConcurrent}
-              onChange={(event) => {
-                const maxConcurrent = Number(event.currentTarget.value);
-                void runAction(async () => {
-                  await invoke("configure_download_limits", {
-                    maxConcurrent,
-                    bandwidthLimitMbps: settings.bandwidthLimitMbps,
-                  });
-                  setSettings((current) => ({ ...current, maxConcurrent }));
-                });
-              }}
-            >
-              {[1, 2, 3, 4].map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
-          <label>
-            Bandwidth limit
-            <select
-              value={settings.bandwidthLimitMbps}
-              onChange={(event) => {
-                const bandwidthLimitMbps = Number(event.currentTarget.value);
-                void runAction(async () => {
-                  await invoke("configure_download_limits", {
-                    maxConcurrent: settings.maxConcurrent,
-                    bandwidthLimitMbps,
-                  });
-                  setSettings((current) => ({ ...current, bandwidthLimitMbps }));
-                });
-              }}
-            >
-              {[0, 0.25, 0.5, 1, 2, 5, 10].map((value) => (
-                <option key={value} value={value}>{value === 0 ? "Unlimited" : `${value} Mbps`}</option>
-              ))}
-            </select>
-          </label>
-          <label className="download-notification-toggle">
-            <input
-              type="checkbox"
-              checked={settings.notifyOnComplete}
-              onChange={(event) => {
-                const notifyOnComplete = event.currentTarget.checked;
-                void runAction(async () => {
-                  await invoke("configure_download_notification_preferences", {
-                    notifyOnComplete,
-                    notifyOnFailure: settings.notifyOnFailure,
-                  });
-                  setSettings((current) => ({
-                    ...current,
-                    notifyOnComplete,
-                  }));
-                });
-              }}
-            />
-            Completion notifications
-          </label>
-          <label className="download-notification-toggle">
-            <input
-              type="checkbox"
-              checked={settings.notifyOnFailure}
-              onChange={(event) => {
-                const notifyOnFailure = event.currentTarget.checked;
-                void runAction(async () => {
-                  await invoke("configure_download_notification_preferences", {
-                    notifyOnComplete: settings.notifyOnComplete,
-                    notifyOnFailure,
-                  });
-                  setSettings((current) => ({
-                    ...current,
-                    notifyOnFailure,
-                  }));
-                });
-              }}
-            />
-            Failure notifications
-          </label>
-        </div>
-        <p className="download-settings-note">
-          Bandwidth limits apply across active downloads. Notifications also depend on Windows notification settings.
-        </p>
-      </section>
+        </section>
+      )}
 
       {feedback && (
         <div className={`download-feedback is-${feedback.kind}`} role={feedback.kind === "error" ? "alert" : "status"}>
@@ -3057,103 +3700,259 @@ function DownloadManagerPage({ defaultDownloadDirectory }: { defaultDownloadDire
         </div>
       )}
 
-      <section className="panel download-list-panel">
-        <div className="panel-heading">
-          <div>
-            <div className="eyebrow">QUEUE AND HISTORY</div>
-            <h2>Downloads <span className="download-history-count">{entries.length}</span></h2>
-          </div>
-          <button
-            className="quality-export-button"
-            type="button"
-            disabled={completedCount === 0}
-            onClick={() => void runAction(
-              async () => {
-                await invoke("clear_completed_downloads");
-                setEntries((current) => current.filter((entry) => entry.status !== "completed"));
-              },
-              "Completed history cleared. Downloaded files were not deleted.",
-            )}
-          >
-            Clear completed history
-          </button>
+      {loading && entries.length === 0 ? (
+        <div className="dl-empty">
+          <strong>Loading downloads…</strong>
         </div>
-        {loading && entries.length === 0 ? (
-          <div className="download-empty-state">Loading saved download history…</div>
-        ) : sortedEntries.length === 0 ? (
-          <div className="download-empty-state">
-            <Icon name="download" size={24} />
-            <strong>No downloads yet</strong>
-            <span>Enter an HTTP or HTTPS URL above to add a file.</span>
-          </div>
-        ) : (
-          <div className="download-list">
-            {sortedEntries.map((entry) => {
-              const percent = entry.totalBytes && entry.totalBytes > 0
-                ? Math.min(100, (entry.downloadedBytes / entry.totalBytes) * 100)
-                : null;
-              return (
-                <article className="download-entry" key={entry.id}>
-                  <div className="download-entry-heading">
-                    <div className="download-file-icon"><Icon name="download" size={18} /></div>
-                    <div className="download-file-name">
-                      <strong title={entry.destination}>{entry.filename}</strong>
-                      <span title="Query parameters are hidden to protect URL tokens">{displayDownloadUrl(entry.url)}</span>
+      ) : sortedEntries.length === 0 ? (
+        <div className="dl-empty">
+          <Download size={22} strokeWidth={1.75} aria-hidden="true" />
+          <strong>No downloads yet</strong>
+          <span>Paste a link above or click the FluxNet icon on any video.</span>
+        </div>
+      ) : (
+        <div className="dl-list" role="list" aria-label="Downloads">
+          {sortedEntries.map((entry) => {
+            const percent = entry.totalBytes && entry.totalBytes > 0
+              ? Math.min(100, (entry.downloadedBytes / entry.totalBytes) * 100)
+              : null;
+            const isActive = entry.status === "queued" || entry.status === "downloading" || entry.status === "paused";
+            const isCompleted = entry.status === "completed";
+            const isFailed = entry.status === "failed" || entry.status === "cancelled";
+            const qualityLabel = entry.websiteMedia
+              ? [
+                  entry.websiteMedia.height ? `${entry.websiteMedia.height}p` : null,
+                  entry.websiteMedia.container.toUpperCase(),
+                ].filter(Boolean).join(" ")
+              : null;
+            const sizeLabel = isCompleted
+              ? formatDownloadBytes(entry.totalBytes ?? entry.downloadedBytes)
+              : `${formatDownloadBytes(entry.downloadedBytes)} / ${formatDownloadBytes(entry.totalBytes)}`;
+            const speedLabel = entry.status === "downloading" && entry.speedBytesPerSecond > 0
+              ? `${(entry.speedBytesPerSecond / 1_000_000).toFixed(2)} MB/s`
+              : null;
+            const etaLabel = entry.status === "downloading" && entry.remainingSeconds !== null && entry.remainingSeconds > 0
+              ? `${formatDuration(entry.remainingSeconds)} left`
+              : entry.status === "paused"
+                ? "Paused"
+                : entry.status === "queued"
+                  ? (entry.websiteMedia?.preparing ? "Preparing…" : "Queued")
+                  : entry.status === "cancelled"
+                    ? "Cancelled"
+                    : entry.status === "failed"
+                      ? "Failed"
+                      : null;
+
+            return (
+              <article
+                className={`dl-row${isActive ? " is-active" : ""}${isCompleted ? " is-completed" : ""}${isFailed ? " is-failed" : ""}`}
+                key={entry.id}
+                role="listitem"
+              >
+                <div className="dl-row-thumb" aria-hidden="true">
+                  {isCompleted ? (
+                    <Check size={17} strokeWidth={1.75} />
+                  ) : entry.websiteMedia ? (
+                    <Video size={17} strokeWidth={1.75} />
+                  ) : (
+                    <Download size={17} strokeWidth={1.75} />
+                  )}
+                </div>
+
+                <div
+                  className="dl-row-main"
+                  style={{ cursor: isActive ? "pointer" : undefined }}
+                  onClick={() => {
+                    if (isActive) onOpenProgressDialog(entry.id);
+                  }}
+                >
+                  <div className="dl-row-header">
+                    <span className="dl-row-title" title={`${entry.destination} (${displayDownloadUrl(entry.url)})`}>{entry.filename}</span>
+                  </div>
+                  <div className="dl-row-meta">
+                    {qualityLabel && <span>{qualityLabel}</span>}
+                    {qualityLabel && <span>·</span>}
+                    <span>{sizeLabel}</span>
+                    {speedLabel && <><span>·</span><span>{speedLabel}</span></>}
+                    {etaLabel && <><span>·</span><span>{etaLabel}</span></>}
+                  </div>
+                  {isActive && (
+                    <div className="dl-row-progress-wrap">
+                      <div className="dl-row-progress-track" aria-label="Download progress">
+                        <span className="dl-row-progress-fill" style={{ width: `${percent ?? 0}%` }} />
+                      </div>
+                      <span className="dl-row-percent">
+                        {percent === null ? "…" : `${Math.round(percent)}%`}
+                      </span>
                     </div>
-                    <span className={`download-status status-${entry.status}`}>{entry.status}</span>
-                  </div>
-                  <div className="download-progress-track" aria-label="Download progress">
-                    <span style={{ width: `${percent ?? 0}%` }} />
-                    {percent === null && entry.status === "downloading" && <i />}
-                  </div>
-                  <div className="download-details">
-                    <span>{formatDownloadBytes(entry.downloadedBytes)} / {formatDownloadBytes(entry.totalBytes)}</span>
-                    <span>{percent === null ? (entry.status === "downloading" ? "Progress unknown" : "—") : `${percent.toFixed(1)}%`}</span>
-                    <span>{entry.status === "downloading" ? `${(entry.speedBytesPerSecond / 1_000_000).toFixed(2)} MB/s` : "—"}</span>
-                    <span>Elapsed {formatDuration(entry.elapsedMs / 1000)}</span>
-                    <span>Remaining {formatDuration(entry.remainingSeconds)}</span>
-                  </div>
-                  {entry.error && <div className="download-entry-error" role="alert">{entry.error}</div>}
-                  <div className="download-entry-actions">
+                  )}
+                  {entry.error && <div className="dl-row-error" role="alert">{entry.error}</div>}
+                </div>
+
+                <div className="dl-row-right">
+                  {isCompleted && (
+                    <span className="dl-completed-badge" title={`Completed ${new Date(entry.updatedAtMs).toLocaleString()}`}>
+                      <Check size={14} strokeWidth={1.75} aria-hidden="true" />
+                    </span>
+                  )}
+                  <div className="dl-row-actions">
                     {entry.status === "downloading" && (
-                      <button type="button" onClick={() => void runAction(() => invoke("pause_download", { id: entry.id }))}>Pause</button>
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Pause download"
+                        aria-label={`Pause ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("pause_download", { id: entry.id }))}
+                      >
+                        <Pause size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
                     )}
                     {entry.status === "paused" && (
-                      <button type="button" onClick={() => void runAction(() => invoke("resume_download", { id: entry.id }))}>Resume</button>
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Resume download"
+                        aria-label={`Resume ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("resume_download", { id: entry.id }))}
+                      >
+                        <Play size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
                     )}
-                    {["queued", "downloading", "paused"].includes(entry.status) && (
-                      <button type="button" onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}>Cancel</button>
-                    )}
-                    {(entry.status === "failed" || entry.status === "cancelled") && (
+                    {isActive && (
                       <>
-                        <button type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: false }))}>Retry / Resume</button>
-                        <button type="button" onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: true }))}>Restart</button>
+                        <button
+                          className="dl-icon-btn"
+                          type="button"
+                          title="Open progress window"
+                          aria-label={`Progress details for ${entry.filename}`}
+                          onClick={() => onOpenProgressDialog(entry.id)}
+                        >
+                          <ExternalLink size={16} strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                        <button
+                          className="dl-icon-btn is-danger"
+                          type="button"
+                          title="Cancel download"
+                          aria-label={`Cancel ${entry.filename}`}
+                          onClick={() => void runAction(() => invoke("cancel_download", { id: entry.id }))}
+                        >
+                          <X size={16} strokeWidth={1.75} aria-hidden="true" />
+                        </button>
                       </>
                     )}
-                    {entry.status === "completed" && (
-                      <button type="button" onClick={() => void runAction(() => invoke("open_download_containing_folder", { id: entry.id }))}>Open containing folder</button>
+                    {canRetryDownloadDirectly(entry) && (
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Retry download"
+                        aria-label={`Retry ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("retry_download", { id: entry.id, restart: false }))}
+                      >
+                        <RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
                     )}
-                    <span>Attempt {entry.attempts} · {new Date(entry.updatedAtMs).toLocaleString()}</span>
+                    {isFailed && entry.websiteMedia && (
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Re-discover video URL"
+                        aria-label={`Re-discover ${entry.filename}`}
+                        onClick={() => {
+                          setInputMode("website");
+                          setWebsiteUrl(entry.url);
+                          setWebsiteDiscovery(null);
+                          setDiscoveredWebsiteUrl(null);
+                          setWebsiteError(null);
+                          window.setTimeout(() => document.getElementById("website-download-url")?.focus(), 40);
+                        }}
+                      >
+                        <RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
+                    )}
+                    {isCompleted && (
+                      <button
+                        className="dl-icon-btn"
+                        type="button"
+                        title="Open containing folder"
+                        aria-label={`Open folder for ${entry.filename}`}
+                        onClick={() => void runAction(() => invoke("open_download_containing_folder", { id: entry.id }))}
+                      >
+                        <FolderOpen size={16} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
 
 function App() {
-  const [activePage, setActivePage] = useState("Dashboard");
+  const [activePage, setActivePage] = useState<"Downloads" | "Network" | "Settings">("Downloads");
+  const [networkTab, setNetworkTab] = useState<"overview" | "bdix" | "monitoring" | "speedtest">("overview");
+  const navigateTo = useCallback((target: string) => {
+    switch (target) {
+      case "Downloads":
+      case "Download Manager":
+      case "Dashboard":
+        setActivePage("Downloads");
+        break;
+      case "Network":
+      case "Network Interfaces":
+        setActivePage("Network");
+        setNetworkTab("overview");
+        break;
+      case "BDIX Analysis":
+      case "BDIX":
+        setActivePage("Network");
+        setNetworkTab("bdix");
+        break;
+      case "Network Monitoring":
+      case "Monitoring":
+        setActivePage("Network");
+        setNetworkTab("monitoring");
+        break;
+      case "Speed Test":
+        setActivePage("Network");
+        setNetworkTab("speedtest");
+        break;
+      case "Settings":
+        setActivePage("Settings");
+        break;
+      default:
+        setActivePage("Downloads");
+        break;
+    }
+  }, []);
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [pendingFileInfo, setPendingFileInfo] = useState<PendingFileInfoRequest | null>(null);
+  const [progressDialogId, setProgressDialogId] = useState<string | null>(null);
+  const [completedDialogEntry, setCompletedDialogEntry] = useState<DownloadEntry | null>(null);
+  const [liveDownloads, setLiveDownloads] = useState<Record<string, DownloadEntry>>({});
+  const previousDownloadStatusesRef = useRef<Record<string, DownloadEntry["status"]>>({});
+  const showCompleteDialogRef = useRef(true);
+  const progressDialogIdRef = useRef<string | null>(null);
+  showCompleteDialogRef.current = appSettings.showDownloadCompleteDialog !== false;
+  progressDialogIdRef.current = progressDialogId;
   const [appSettingsLoaded, setAppSettingsLoaded] = useState(false);
   const [settingsBootstrapError, setSettingsBootstrapError] = useState<string | null>(null);
+  const [installedVersion, setInstalledVersion] = useState<string | null>(null);
+  const [updaterConfigured, setUpdaterConfigured] = useState<boolean | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("unavailable");
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [updateDownloaded, setUpdateDownloaded] = useState(false);
+  const [downloadedBytes, setDownloadedBytes] = useState(0);
+  const [updateContentLength, setUpdateContentLength] = useState<number | null>(null);
   const [showTrayNotice, setShowTrayNotice] = useState(
     () => localStorage.getItem("fluxnet.tray-notice-dismissed") !== "true",
   );
   const [interfaces, setInterfaces] = useState<NetworkInterface[] | null>(null);
+  const [_networkTelemetry, setNetworkTelemetry] = useState<QualityMonitorUpdate | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [diagnosticHostname, setDiagnosticHostname] = useState("1.1.1.1");
@@ -3177,10 +3976,15 @@ function App() {
   const [speedTestResult, setSpeedTestResult] = useState<SpeedTestResult | null>(null);
   const [speedTestError, setSpeedTestError] = useState<string | null>(null);
   const [speedTestWasStopped, setSpeedTestWasStopped] = useState(false);
+  const [browserHandoffNotice, setBrowserHandoffNotice] = useState<string | null>(null);
   const [browserHandoffError, setBrowserHandoffError] = useState<string | null>(null);
   const speedTestStartedAt = useRef<number | null>(null);
   const interfaceRefreshInFlight = useRef(false);
-  const handledBrowserHandoffs = useRef(new Set<string>());
+  const runBrowserHandoff = useRef(createBrowserHandoffRunner());
+  const updateResource = useRef<Update | null>(null);
+  const updateOperationInFlight = useRef(false);
+  const updateDownloadBytes = useRef(0);
+  const autoUpdateCheckAttempted = useRef(false);
 
   useEffect(() => {
     let disposed = false;
@@ -3201,13 +4005,158 @@ function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = appSettings.theme;
+    let disposed = false;
+    if (!isTauri()) {
+      setUpdaterConfigured(false);
+      setUpdateStatus("unavailable");
+      setUpdateError("Updates can only be checked from the FluxNet desktop application.");
+      return () => { disposed = true; };
+    }
+
+    void getVersion()
+      .then((version) => {
+        if (!disposed) setInstalledVersion(version);
+      })
+      .catch((error: unknown) => {
+        if (!disposed) {
+          setUpdateError(`Could not read the installed FluxNet version: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
+    void invoke<boolean>("is_updater_configured")
+      .then((configured) => {
+        if (disposed) return;
+        setUpdaterConfigured(configured);
+        setUpdateStatus(configured ? "idle" : "unavailable");
+      })
+      .catch((error: unknown) => {
+        if (disposed) return;
+        setUpdaterConfigured(false);
+        setUpdateStatus("failed");
+        setUpdateError(`Could not read the updater configuration: ${error instanceof Error ? error.message : String(error)}`);
+      });
+
+    return () => { disposed = true; };
+  }, []);
+
+  const checkForUpdates = useCallback(async () => {
+    if (!isTauri() || updaterConfigured !== true || updateOperationInFlight.current) return;
+    updateOperationInFlight.current = true;
+    setUpdateStatus("checking");
+    setUpdateError(null);
+    try {
+      const update = await check({ timeout: 30_000 });
+      const previousUpdate = updateResource.current;
+      if (previousUpdate) {
+        try {
+          await previousUpdate.close();
+        } catch (closeError) {
+          console.error("Could not release the previous updater response:", closeError);
+        }
+      }
+      updateResource.current = update;
+      setAvailableUpdate(update);
+      setUpdateDownloaded(false);
+      setDownloadedBytes(0);
+      setUpdateContentLength(null);
+      setUpdateStatus(update ? "available" : "up-to-date");
+    } catch (error) {
+      setUpdateStatus("failed");
+      setUpdateError(`Could not check for updates: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      updateOperationInFlight.current = false;
+    }
+  }, [updaterConfigured]);
+
+  useEffect(() => {
+    if (!appSettingsLoaded || updaterConfigured === null || autoUpdateCheckAttempted.current) return;
+    autoUpdateCheckAttempted.current = true;
+    if (appSettings.autoCheckUpdates && updaterConfigured) void checkForUpdates();
+  }, [appSettings.autoCheckUpdates, appSettingsLoaded, checkForUpdates, updaterConfigured]);
+
+  const downloadUpdate = useCallback(async () => {
+    const update = updateResource.current;
+    if (!update || updateOperationInFlight.current) return;
+    if (!window.confirm(
+      `Download FluxNet ${update.version}? FluxNet will ask again before installation. Installing will close the application and may interrupt its active downloads.`,
+    )) return;
+
+    updateOperationInFlight.current = true;
+    updateDownloadBytes.current = 0;
+    setDownloadedBytes(0);
+    setUpdateContentLength(null);
+    setUpdateError(null);
+    setUpdateStatus("downloading");
+    try {
+      await update.download((event) => {
+        if (event.event === "Started") {
+          setUpdateContentLength(event.data.contentLength ?? null);
+        } else if (event.event === "Progress") {
+          updateDownloadBytes.current += event.data.chunkLength;
+          setDownloadedBytes(updateDownloadBytes.current);
+        }
+      }, { timeout: 60_000 });
+      setUpdateDownloaded(true);
+      setUpdateStatus("downloaded");
+    } catch (error) {
+      setUpdateStatus("failed");
+      setUpdateError(`Could not download the update: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      updateOperationInFlight.current = false;
+    }
+  }, []);
+
+  const installUpdate = useCallback(async () => {
+    const update = updateResource.current;
+    if (!update || !updateDownloaded || updateOperationInFlight.current) return;
+    updateOperationInFlight.current = true;
+    setUpdateError(null);
+    try {
+      const downloads = await invoke<DownloadEntry[]>("get_downloads");
+      const activeCount = downloads.filter((entry) => ["queued", "downloading", "paused"].includes(entry.status)).length;
+      const transferWarning = activeCount
+        ? `${activeCount} queued, downloading, or paused FluxNet download${activeCount === 1 ? "" : "s"} may be interrupted.`
+        : "FluxNet will close while the update installs.";
+      if (!window.confirm(`Install FluxNet ${update.version} and restart the application? ${transferWarning}`)) return;
+      setUpdateStatus("installing");
+      await update.install({ restartAfterInstall: true });
+      setUpdateStatus("restart-required");
+    } catch (error) {
+      setUpdateStatus("failed");
+      setUpdateError(`Could not install the update: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      updateOperationInFlight.current = false;
+    }
+  }, [updateDownloaded]);
+
+  const restartApplication = useCallback(async () => {
+    if (!window.confirm("Restart FluxNet now?")) return;
+    try {
+      await relaunch();
+    } catch (error) {
+      setUpdateStatus("failed");
+      setUpdateError(`The update was installed, but FluxNet could not restart: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const systemTheme = window.matchMedia("(prefers-color-scheme: light)");
+    const applyTheme = () => {
+      root.dataset.theme = appSettings.theme;
+      root.dataset.colorScheme = appSettings.theme === "system"
+        ? (systemTheme.matches ? "light" : "dark")
+        : appSettings.theme;
+    };
+
+    applyTheme();
+    systemTheme.addEventListener("change", applyTheme);
+    return () => systemTheme.removeEventListener("change", applyTheme);
   }, [appSettings.theme]);
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen("navigate-to-download-manager", () => setActivePage("Download Manager"))
+    void listen("navigate-to-download-manager", () => navigateTo("Downloads"))
       .then((stopListening) => {
         if (disposed) stopListening();
         else unlisten = stopListening;
@@ -3224,38 +4173,140 @@ function App() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<BrowserMediaPayload>("browser-download-handoff", async (event) => {
+    void listen<BrowserMediaPayload & { handoffId?: string | null; fallbackUrl?: string | null; videoOnly?: boolean; cookieToken?: string | null; desiredQuality?: string | null }>("browser-download-handoff", async (event) => {
       const resource = event.payload;
-      if (handledBrowserHandoffs.current.has(resource.url)) return;
-      handledBrowserHandoffs.current.add(resource.url);
-      setBrowserHandoffError(null);
-      setActivePage("Video Detection");
-      try {
-        const downloads = await invoke<DownloadEntry[]>("get_downloads");
-        const existing = downloads.find((entry) => entry.url === resource.url
-          && ["queued", "downloading", "paused", "completed"].includes(entry.status));
-        if (existing) {
-          setActivePage("Download Manager");
-          return;
+      await runBrowserHandoff.current(resource, async () => {
+        setBrowserHandoffError(null);
+        const loginState = appSettings.useBrowserLoginForDownloads ? "ON" : "OFF";
+        const cookiePresence = resource.cookieToken ? "present" : "absent";
+        const receivedAt = new Date().toLocaleTimeString();
+        setBrowserHandoffNotice(
+          `Handoff received (${receivedAt}): ${resource.url} · format: ${resource.mediaType} · browser login: ${loginState} · cookies: ${cookiePresence}`,
+        );
+        navigateTo("Downloads");
+        try {
+          const downloads = await invoke<DownloadEntry[]>("get_downloads");
+          const existing = downloads.find((entry) => entry.url === resource.url
+            && ["queued", "downloading", "paused"].includes(entry.status));
+          if (existing) {
+            await invoke<void>("prepare_browser_download_dialog").catch(() => {});
+            navigateTo("Downloads");
+            return true;
+          }
+
+          // Website-video handoff: route the page URL through yt-dlp discovery (discover_in_workspace)
+          // so muxed formats or split bestvideo+bestaudio (Part 6 LGPL FFmpeg merge) produce a complete .mp4 with audio.
+          if (resource.mediaType === "website-video") {
+            let discovered: VideoDiscovery | null = null;
+            let discoverErrorMessage: string | null = null;
+            try {
+              discovered = await invoke<VideoDiscovery>("discover_website_media", {
+                url: resource.url,
+                cookieToken: resource.cookieToken ?? null,
+              });
+            } catch (discoverError) {
+              discoverErrorMessage = discoverError instanceof Error
+                ? discoverError.message
+                : String(discoverError);
+            }
+
+            if (discovered) {
+              const selectionKey = resolveDefaultWebsiteSelection(
+                discovered,
+                resource.desiredQuality,
+                appSettings.preferredQuality ?? null,
+              );
+              const ext = resolveWebsiteContainerExtension(discovered, selectionKey) ?? "mp4";
+              const suggestedFilename = await invoke<string>("get_download_filename", {
+                url: resource.url,
+                pageTitle: discovered.title || resource.pageTitle,
+                pageDomain: resource.pageDomain,
+                mediaType: ext,
+                preferredFilename: resource.filename,
+                directory: appSettings.defaultDownloadDirectory,
+              });
+              await invoke<void>("prepare_browser_download_dialog");
+              navigateTo("Downloads");
+              const isAudio = ["mp3", "m4a", "opus", "flac", "wav"].includes(ext);
+              setPendingFileInfo({
+                kind: "website",
+                url: resource.url,
+                filename: replaceMediaPathExtension(suggestedFilename, ext),
+                mimeType: isAudio ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
+                fileSizeBytes: resolveWebsiteEstimatedFileSize(discovered, selectionKey),
+                websiteCatalog: discovered,
+                websiteFormatSelection: selectionKey,
+                cookieToken: resource.cookieToken ?? null,
+              });
+              return true;
+            }
+
+            // If yt-dlp discovery failed (e.g. login-gated or no audio found) and we have a detected
+            // video-only fallback stream, report clearly AND open Download File Info for the video-only stream.
+            if (resource.fallbackUrl) {
+              setBrowserHandoffError(
+                `yt-dlp could not retrieve audio for this URL (${discoverErrorMessage ?? "no audio stream available"}). Offering the detected video-only stream instead.`,
+              );
+              const suggestedFilename = await invoke<string>("get_download_filename", {
+                url: resource.fallbackUrl,
+                pageTitle: resource.pageTitle,
+                pageDomain: resource.pageDomain,
+                mediaType: "mp4",
+                preferredFilename: resource.filename,
+                directory: appSettings.defaultDownloadDirectory,
+              });
+              await invoke<void>("prepare_browser_download_dialog");
+              navigateTo("Downloads");
+              setPendingFileInfo({
+                kind: "direct",
+                url: resource.fallbackUrl,
+                filename: suggestedFilename,
+                mimeType: "video/mp4",
+                hlsPlaylist: null,
+              });
+              return true;
+            }
+
+            setBrowserHandoffError(
+              formatWebsiteDiscoveryError(
+                discoverErrorMessage,
+                appSettings.useBrowserLoginForDownloads,
+                cookiePresence,
+              ),
+            );
+            await invoke<void>("prepare_browser_download_dialog").catch(() => {});
+            navigateTo("Downloads");
+            return false;
+          }
+
+          const effectiveMediaType = resource.mediaType === "video-only" ? "mp4" : resource.mediaType;
+          const suggestedFilename = await invoke<string>("get_download_filename", {
+            url: resource.url,
+            pageTitle: resource.pageTitle,
+            pageDomain: resource.pageDomain,
+            mediaType: effectiveMediaType,
+            preferredFilename: resource.filename,
+            directory: appSettings.defaultDownloadDirectory,
+          });
+          await invoke<void>("prepare_browser_download_dialog");
+          navigateTo("Downloads");
+          setPendingFileInfo({
+            kind: "direct",
+            url: resource.url,
+            filename: suggestedFilename,
+            mimeType: resource.mimeType ?? null,
+            fileSizeBytes: resource.totalBytes ?? resource.observedBytes ?? null,
+            hlsPlaylist: resource.hlsPlaylist ?? null,
+          });
+          return true;
+        } catch (handoffError) {
+          const detail = handoffError instanceof Error ? handoffError.message : String(handoffError);
+          console.error("Could not queue the accepted browser download:", handoffError);
+          setBrowserHandoffError(`FluxNet could not queue this item (${detail}). Your original browser download continues.`);
+          navigateTo("Downloads");
+          return false;
         }
-        const suggestedFilename = resource.filename
-          || await invoke<string>("get_download_filename", { url: resource.url });
-        const defaultPath = appSettings.defaultDownloadDirectory
-          ? `${appSettings.defaultDownloadDirectory.replace(/[\\/]$/, "")}\\${suggestedFilename}`
-          : suggestedFilename;
-        const destination = await save({
-          title: "Save browser download with FluxNet",
-          defaultPath,
-        });
-        if (!destination) return;
-        await invoke<DownloadEntry>("start_download", { url: resource.url, destination });
-        setActivePage("Download Manager");
-      } catch (handoffError) {
-        const detail = handoffError instanceof Error ? handoffError.message : String(handoffError);
-        console.error("Could not queue the accepted browser download:", handoffError);
-        setBrowserHandoffError(`FluxNet could not queue this item (${detail}). Your original browser download continues.`);
-        setActivePage("Video Detection");
-      }
+      });
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -3266,7 +4317,7 @@ function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [appSettings.defaultDownloadDirectory]);
+  }, [appSettings.defaultDownloadDirectory, appSettings.useBrowserLoginForDownloads]);
 
   const startBdixAnalysis = useCallback(async () => {
     setIsBdixRunning(true);
@@ -3404,16 +4455,140 @@ function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void invoke<DownloadEntry[]>("get_downloads")
+      .then((initial) => {
+        if (!active) return;
+        const map: Record<string, DownloadEntry> = {};
+        const statuses: Record<string, DownloadEntry["status"]> = {};
+        for (const item of initial) {
+          map[item.id] = item;
+          statuses[item.id] = item.status;
+        }
+        previousDownloadStatusesRef.current = statuses;
+        setLiveDownloads(map);
+      })
+      .catch(() => {});
+    void listen<DownloadEntry>("download-manager-update", (event) => {
+      const incoming = event.payload;
+      const prevStatus = previousDownloadStatusesRef.current[incoming.id];
+      previousDownloadStatusesRef.current[incoming.id] = incoming.status;
+      setLiveDownloads((current) => {
+        const existing = current[incoming.id];
+        if (existing && existing.updatedAtMs > incoming.updatedAtMs) return current;
+        return { ...current, [incoming.id]: incoming };
+      });
+      if (incoming.status === "completed" && prevStatus !== "completed") {
+        const trackedInMain = progressDialogIdRef.current === incoming.id;
+        if (trackedInMain) {
+          setProgressDialogId(null);
+          if (showCompleteDialogRef.current) {
+            setCompletedDialogEntry(incoming);
+          }
+        }
+      }
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const persistAppSettingsPatch = useCallback(async (patch: Partial<AppSettings>) => {
+    const next: AppSettings = { ...appSettings, ...patch };
+    setAppSettings(next);
+    await invoke("save_app_settings", { value: next });
+  }, [appSettings]);
+
+  const handleRememberCategoryPath = useCallback(async (category: DownloadCategory, directory: string) => {
+    const nextDirs = { ...(appSettings.categoryDownloadDirectories ?? {}), [category]: directory };
+    await persistAppSettingsPatch({ categoryDownloadDirectories: nextDirs });
+  }, [appSettings.categoryDownloadDirectories, persistAppSettingsPatch]);
+
+  const handleDontShowCompleteAgain = useCallback(async (dontShowAgain: boolean) => {
+    await persistAppSettingsPatch({ showDownloadCompleteDialog: !dontShowAgain });
+  }, [persistAppSettingsPatch]);
+
+  const handleFileInfoSubmit = useCallback(async (mode: "start" | "later", destination: string) => {
+    if (!pendingFileInfo) return;
+    const req = pendingFileInfo;
+    let created: DownloadEntry;
+    if (req.kind === "website" && req.websiteCatalog) {
+      const resolvedSelection = resolveDefaultWebsiteSelection(
+        req.websiteCatalog,
+        req.websiteFormatSelection,
+        appSettings.preferredQuality ?? null,
+      );
+      const expectedExtension = resolveWebsiteContainerExtension(
+        req.websiteCatalog,
+        resolvedSelection,
+      ) ?? "mp4";
+      const validated = validateWebsiteDestinationPath(destination, expectedExtension);
+      if (!validated.ok) {
+        throw new Error(validated.error);
+      }
+      if (appSettings.preferredQuality !== "always-ask") {
+        void invoke<string | null>("remember_preferred_quality", { quality: resolvedSelection })
+          .then((saved) => {
+            if (saved) setAppSettings((cur) => ({ ...cur, preferredQuality: saved }));
+          })
+          .catch(() => {});
+      }
+      created = await invoke<DownloadEntry>("start_website_download", {
+        url: req.url,
+        destination: validated.destination,
+        catalog: req.websiteCatalog,
+        selection: buildWebsiteFormatSelection(resolvedSelection),
+        cookieToken: req.cookieToken ?? null,
+      });
+    } else {
+      created = await invoke<DownloadEntry>("start_download", {
+        url: req.url,
+        destination,
+        hlsPlaylist: req.hlsPlaylist ?? null,
+      });
+    }
+    previousDownloadStatusesRef.current[created.id] = created.status;
+    setLiveDownloads((current) => ({ ...current, [created.id]: created }));
+    setPendingFileInfo(null);
+    req.onQueued?.(created);
+    if (mode === "start") {
+      setProgressDialogId(created.id);
+    } else {
+      // Download later: attempt to pause once worker starts (or leave queued if slots are full)
+      window.setTimeout(() => {
+        void invoke("pause_download", { id: created.id }).catch(() => {});
+      }, 150);
+    }
+  }, [pendingFileInfo]);
+
+  useEffect(() => {
     void refreshInterfaces();
   }, [refreshInterfaces]);
 
   useEffect(() => {
-    if (activePage !== "Network Interfaces") return;
-    const timer = window.setInterval(() => {
-      void refreshInterfaces(false);
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [activePage, refreshInterfaces]);
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void listen<QualityMonitorUpdate>("network-monitor-update", (event) => {
+      setNetworkTelemetry(event.payload);
+      setInterfaces(event.payload.interfaces);
+      setError(event.payload.interfaceError);
+      setIsLoading(false);
+    }).then((stopListening) => {
+      if (active) unlisten = stopListening;
+      else stopListening();
+    }).catch((listenError: unknown) => {
+      console.error("Could not subscribe to shared network telemetry:", listenError);
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!isSpeedTestRunning) return;
@@ -3435,11 +4610,18 @@ function App() {
     <div className="app-shell">
       <Sidebar
         activePage={activePage}
-        onNavigate={setActivePage}
+        onNavigate={navigateTo}
         interfaceSummary={interfaceSummary}
         navigationDisabled={isSpeedTestRunning || isBdixRunning}
+        installedVersion={installedVersion}
       />
       <main className="main-content">
+        {browserHandoffNotice && (
+          <div className="download-feedback is-success" role="status">
+            {browserHandoffNotice}
+            <button type="button" className="secondary-button" onClick={() => setBrowserHandoffNotice(null)}>Dismiss</button>
+          </div>
+        )}
         {browserHandoffError && (
           <div className="download-feedback is-error" role="alert">
             {browserHandoffError}
@@ -3453,6 +4635,7 @@ function App() {
               <span>Closing this window hides FluxNet; it does not exit the app. Use the tray menu’s “Exit FluxNet” action to stop monitoring and quit.</span>
             </div>
             <button
+              className="secondary-button"
               type="button"
               onClick={() => {
                 localStorage.setItem("fluxnet.tray-notice-dismissed", "true");
@@ -3463,92 +4646,217 @@ function App() {
             </button>
           </div>
         )}
-        {activePage === "Dashboard" ? (
-          <Dashboard
-            onNavigate={setActivePage}
-            interfaces={interfaces}
-            isLoading={isLoading}
-            error={error}
-            onRefresh={() => void refreshInterfaces()}
-            diagnosticHostname={diagnosticHostname}
-            onDiagnosticHostnameChange={setDiagnosticHostname}
-            diagnostic={diagnostic}
-            isDiagnosticLoading={isDiagnosticLoading}
-            diagnosticError={diagnosticError}
-            onTestConnection={() => void testConnection()}
+        {activePage === "Downloads" ? (
+          <DownloadManagerPage
+            defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
+            onOpenFileInfoDialog={(req) => setPendingFileInfo(req)}
+            onOpenProgressDialog={(id) => setProgressDialogId(id)}
           />
+        ) : activePage === "Network" ? (
+          <div className="network-shell">
+            <header className="network-header">
+              <h1>Network</h1>
+              <div className="network-tabs" role="tablist" aria-label="Network sections">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "overview"}
+                  className={`network-tab-btn${networkTab === "overview" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("overview")}
+                >
+                  <Network size={16} strokeWidth={1.75} aria-hidden="true" />
+                  Overview
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "bdix"}
+                  className={`network-tab-btn${networkTab === "bdix" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("bdix")}
+                >
+                  <TrendingUp size={16} strokeWidth={1.75} aria-hidden="true" />
+                  BDIX
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "monitoring"}
+                  className={`network-tab-btn${networkTab === "monitoring" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("monitoring")}
+                >
+                  <Activity size={16} strokeWidth={1.75} aria-hidden="true" />
+                  Monitoring
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={networkTab === "speedtest"}
+                  className={`network-tab-btn${networkTab === "speedtest" ? " active" : ""}`}
+                  disabled={isSpeedTestRunning || isBdixRunning}
+                  onClick={() => setNetworkTab("speedtest")}
+                >
+                  <Gauge size={16} strokeWidth={1.75} aria-hidden="true" />
+                  Speed Test
+                </button>
+              </div>
+            </header>
+
+            {networkTab === "overview" ? (
+              <>
+                <NetworkInterfacesPage
+                  interfaces={interfaces}
+                  isLoading={isLoading}
+                  error={error}
+                  onRefresh={() => void refreshInterfaces()}
+                />
+                <DiagnosticPanel
+                  hostname={diagnosticHostname}
+                  onHostnameChange={setDiagnosticHostname}
+                  diagnostic={diagnostic}
+                  isLoading={isDiagnosticLoading}
+                  error={diagnosticError}
+                  onTest={() => void testConnection()}
+                />
+              </>
+            ) : networkTab === "bdix" ? (
+              <BdixAnalysisPage
+                target={bdixTarget}
+                onTargetChange={setBdixTarget}
+                probeCount={bdixProbeCount}
+                onProbeCountChange={setBdixProbeCount}
+                timeoutMs={bdixTimeoutMs}
+                onTimeoutChange={setBdixTimeoutMs}
+                result={bdixResult}
+                isRunning={isBdixRunning}
+                error={bdixError}
+                wasStopped={bdixWasStopped}
+                onStart={() => void startBdixAnalysis()}
+                onStop={() => void stopBdixAnalysis()}
+                onClear={clearBdixResults}
+                servers={bdixServerList.servers}
+                onServersChange={(servers) => setBdixServerList({ servers, error: null })}
+                storageError={bdixServerList.error}
+                onStorageError={(storageError) => setBdixServerList((current) => ({ ...current, error: storageError }))}
+              />
+            ) : networkTab === "monitoring" ? (
+              <NetworkQualityPage
+                onAppSettingsChange={setAppSettings}
+              />
+            ) : (
+              <SpeedTestPage
+                provider={speedTestProvider}
+                onProviderChange={(provider) => {
+                  setSpeedTestProvider(provider);
+                  setTrustedEndpoint(false);
+                  setSpeedTestResult(null);
+                  setSpeedTestError(null);
+                  setSpeedTestWasStopped(false);
+                }}
+                endpoint={speedEndpoint}
+                onEndpointChange={setSpeedEndpoint}
+                trustedEndpoint={trustedEndpoint}
+                onTrustedEndpointChange={setTrustedEndpoint}
+                isRunning={isSpeedTestRunning}
+                progress={speedTestProgress}
+                elapsedMs={speedTestElapsedMs}
+                result={speedTestResult}
+                error={speedTestError}
+                wasStopped={speedTestWasStopped}
+                onStart={() => void startSpeedTest()}
+                onStop={() => void stopSpeedTest()}
+                onProgress={updateSpeedTestProgress}
+                onProgressError={reportProgressError}
+              />
+            )}
+          </div>
         ) : (
-          activePage === "Network Interfaces" ? (
-            <NetworkInterfacesPage
-              interfaces={interfaces}
-              isLoading={isLoading}
-              error={error}
-              onRefresh={() => void refreshInterfaces()}
-            />
-          ) : activePage === "BDIX Analysis" ? (
-            <BdixAnalysisPage
-              target={bdixTarget}
-              onTargetChange={setBdixTarget}
-              probeCount={bdixProbeCount}
-              onProbeCountChange={setBdixProbeCount}
-              timeoutMs={bdixTimeoutMs}
-              onTimeoutChange={setBdixTimeoutMs}
-              result={bdixResult}
-              isRunning={isBdixRunning}
-              error={bdixError}
-              wasStopped={bdixWasStopped}
-              onStart={() => void startBdixAnalysis()}
-              onStop={() => void stopBdixAnalysis()}
-              onClear={clearBdixResults}
-              servers={bdixServerList.servers}
-              onServersChange={(servers) => setBdixServerList({ servers, error: null })}
-              storageError={bdixServerList.error}
-              onStorageError={(storageError) => setBdixServerList((current) => ({ ...current, error: storageError }))}
-            />
-          ) : activePage === "Speed Test" ? (
-            <SpeedTestPage
-              provider={speedTestProvider}
-              onProviderChange={(provider) => {
-                setSpeedTestProvider(provider);
-                setTrustedEndpoint(false);
-                setSpeedTestResult(null);
-                setSpeedTestError(null);
-                setSpeedTestWasStopped(false);
-              }}
-              endpoint={speedEndpoint}
-              onEndpointChange={setSpeedEndpoint}
-              trustedEndpoint={trustedEndpoint}
-              onTrustedEndpointChange={setTrustedEndpoint}
-              isRunning={isSpeedTestRunning}
-              progress={speedTestProgress}
-              elapsedMs={speedTestElapsedMs}
-              result={speedTestResult}
-              error={speedTestError}
-              wasStopped={speedTestWasStopped}
-              onStart={() => void startSpeedTest()}
-              onStop={() => void stopSpeedTest()}
-              onProgress={updateSpeedTestProgress}
-              onProgressError={reportProgressError}
-            />
-          ) : activePage === "Network Quality" ? (
-            <NetworkQualityPage onAppSettingsChange={setAppSettings} />
-          ) : activePage === "Download Manager" ? (
-            <DownloadManagerPage defaultDownloadDirectory={appSettings.defaultDownloadDirectory} />
-          ) : activePage === "Video Detection" ? (
-            <VideoDetectionPage defaultDownloadDirectory={appSettings.defaultDownloadDirectory} />
-          ) : activePage === "Settings" ? (
-            <SettingsPage
-              settings={appSettings}
-              onSettingsChange={setAppSettings}
-              settingsLoaded={appSettingsLoaded}
-              loadError={settingsBootstrapError}
-              onNavigate={setActivePage}
-            />
-          ) : (
-            <ComingSoon page={activePage} />
-          )
+          <SettingsPage
+            settings={appSettings}
+            onSettingsChange={setAppSettings}
+            settingsLoaded={appSettingsLoaded}
+            loadError={settingsBootstrapError}
+            updaterConfigured={updaterConfigured}
+            installedVersion={installedVersion}
+            updateStatus={updateStatus}
+            updateError={updateError}
+            availableUpdate={availableUpdate}
+            updateDownloaded={updateDownloaded}
+            downloadedBytes={downloadedBytes}
+            updateContentLength={updateContentLength}
+            onCheckForUpdates={() => void checkForUpdates()}
+            onDownloadUpdate={() => void downloadUpdate()}
+            onInstallUpdate={() => void installUpdate()}
+            onRestartApplication={() => void restartApplication()}
+          />
         )}
       </main>
+      {pendingFileInfo && (
+        <DownloadFileInfoDialog
+          request={pendingFileInfo}
+          defaultDownloadDirectory={appSettings.defaultDownloadDirectory}
+          categoryDirectories={appSettings.categoryDownloadDirectories ?? {}}
+          preferredQuality={appSettings.preferredQuality ?? null}
+          sortDownloadsIntoFolders={Boolean(appSettings.sortDownloadsIntoFolders)}
+          autoSortSuggestionShown={Boolean(appSettings.autoSortSuggestionShown)}
+          onAutoSortSuggestionDecision={async (enableAutoSort) => {
+            setAppSettings((cur) => ({
+              ...cur,
+              autoSortSuggestionShown: true,
+              sortDownloadsIntoFolders: enableAutoSort ? true : cur.sortDownloadsIntoFolders,
+            }));
+            await invoke("record_auto_sort_suggestion", { enableAutoSort }).catch(() => {});
+          }}
+          onRememberCategoryPath={handleRememberCategoryPath}
+          onChangeWebsiteFormat={(nextKey) => {
+            if (appSettings.preferredQuality !== "always-ask") {
+              void invoke<string | null>("remember_preferred_quality", { quality: nextKey })
+                .then((saved) => {
+                  if (saved) setAppSettings((cur) => ({ ...cur, preferredQuality: saved }));
+                })
+                .catch(() => {});
+            }
+            setPendingFileInfo((current) => {
+              if (!current || !current.websiteCatalog) return current;
+              const ext = resolveWebsiteContainerExtension(current.websiteCatalog, nextKey) ?? "mp4";
+              const nextSize = resolveWebsiteEstimatedFileSize(current.websiteCatalog, nextKey);
+              const nextFilename = replaceMediaPathExtension(current.filename, ext);
+              const isAudio = ["mp3", "m4a", "opus", "flac", "wav"].includes(ext);
+              return {
+                ...current,
+                filename: nextFilename,
+                mimeType: isAudio ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
+                fileSizeBytes: nextSize,
+                websiteFormatSelection: nextKey,
+              };
+            });
+          }}
+          onStartDownload={(dest) => handleFileInfoSubmit("start", dest)}
+          onDownloadLater={(dest) => handleFileInfoSubmit("later", dest)}
+          onCancel={() => {
+            pendingFileInfo.onDismissed?.();
+            setPendingFileInfo(null);
+          }}
+        />
+      )}
+      {progressDialogId && liveDownloads[progressDialogId] && (
+        <DownloadProgressDialog
+          entry={liveDownloads[progressDialogId]}
+          onPause={(id) => invoke("pause_download", { id })}
+          onResume={(id) => invoke("resume_download", { id })}
+          onCancelDownload={(id) => invoke("cancel_download", { id })}
+          onClose={() => setProgressDialogId(null)}
+        />
+      )}
+      {completedDialogEntry && (
+        <DownloadCompleteDialog
+          entry={completedDialogEntry}
+          onDontShowAgainChange={handleDontShowCompleteAgain}
+          onClose={() => setCompletedDialogEntry(null)}
+        />
+      )}
     </div>
   );
 }

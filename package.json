@@ -1,28 +1,35 @@
 {
   "name": "fluxnet",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test:extension": "node --test browser-extension/tests/media.test.mjs",
+    "build:extension": "node browser-extension/build.mjs",
+    "test:browser-handoff": "node --test tests/browserHandoff.test.mjs",
+    "test:extension": "node --test browser-extension/tests/media.test.mjs browser-extension/tests/extension-build.test.mjs",
     "preview": "vite preview",
+    "tauri:build": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin fluxnet_native_host && npm run tauri build",
     "tauri": "tauri"
   },
   "dependencies": {
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
+    "@fontsource/plus-jakarta-sans": "^5.3.1",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2",
-    "@tauri-apps/plugin-opener": "^2"
+    "@tauri-apps/plugin-opener": "^2",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
+    "lucide-react": "^1.92.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
     "typescript": "~6.0.3",
-    "vite": "^8.0.16",
-    "@tauri-apps/cli": "^2"
+    "vite": "^8.0.16"
   }
 }

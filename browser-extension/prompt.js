@@ -43,7 +43,7 @@ function render() {
     ? formatBytes(resource.totalBytes)
     : (resource.width && resource.height ? `${resource.width} × ${resource.height}` : "Resolution not reported");
   byId("limitation").textContent = browserDownload
-    ? "Chrome reports downloads after transfer begins. FluxNet leaves the browser copy running while you choose a destination and confirms the FluxNet queue; only then should you cancel the browser copy if you want to avoid downloading twice."
+    ? "The browser copy keeps running while FluxNet confirms your queue. Cancel it afterward to avoid downloading twice."
     : "FluxNet will receive this link for review. Choose a destination in the FluxNet app before it enters the download queue.";
   byId("remember").disabled = !prompt.fileType;
   byId("prompt-feedback").textContent = "";

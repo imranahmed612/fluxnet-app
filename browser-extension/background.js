@@ -707,8 +707,8 @@ async function createPromptOnce(prompt) {
     const window = await chrome.windows.create({
       url: chrome.runtime.getURL(`prompt.html?id=${encodeURIComponent(prompt.id)}`),
       type: "popup",
-      width: 390,
-      height: 330,
+      width: 500,
+      height: 500,
       focused: true,
     });
     prompts[prompt.id].windowId = window.id;

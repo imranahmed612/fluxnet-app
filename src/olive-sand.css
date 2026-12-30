@@ -1666,12 +1666,6 @@ html[data-color-scheme="light"] button:disabled {
   opacity: 0.5;
 }
 
-/* Part 54c: Rail footer credit subtle emphasis */
-.sidebar-credit strong {
-  color: var(--os-text);
-  font-weight: 600;
-}
-
 /* --------------------------------------------------------------------------
    Reduced Motion (disable lift/scale, preserve calm color fades)
    -------------------------------------------------------------------------- */

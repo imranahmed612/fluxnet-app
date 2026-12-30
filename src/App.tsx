@@ -421,9 +421,7 @@ function Sidebar({
       <div className="sidebar-bottom">
         <div className="sidebar-footer">
           <span>FluxNet v{installedVersion ?? "..."}</span>
-          <span className="sidebar-credit">
-            Developed by <strong>Imran</strong>
-          </span>
+          <span className="sidebar-credit">Made by Imu Labs</span>
         </div>
       </div>
     </aside>
@@ -1194,7 +1192,6 @@ function SettingsPage({
         <div>
           <div className="eyebrow">FLUXNET PREFERENCES</div>
           <h1>Settings</h1>
-          <p className="page-subtitle">Configure desktop behavior, updates, downloads, browser integration, and network alerts.</p>
         </div>
         <button
           className="test-connection-button"
@@ -1211,15 +1208,15 @@ function SettingsPage({
         <div className="panel-heading"><div><div className="eyebrow">DESKTOP</div><h2>General</h2></div></div>
         <div className="settings-grid">
           <label className="settings-choice">
-            <span><strong>Launch FluxNet on Windows startup</strong><small>Registers FluxNet for the current Windows user.</small></span>
+            <span><strong>Launch FluxNet on Windows startup</strong></span>
             <input type="checkbox" checked={settings.launchOnStartup} onChange={(event) => onSettingsChange({ ...settings, launchOnStartup: event.currentTarget.checked })} />
           </label>
           <label className="settings-choice">
-            <span><strong>Minimize to system tray on close</strong><small>Keep FluxNet running in the notification area when the window is closed.</small></span>
+            <span><strong>Minimize to system tray on close</strong></span>
             <input type="checkbox" checked={settings.minimizeToTray} onChange={(event) => onSettingsChange({ ...settings, minimizeToTray: event.currentTarget.checked })} />
           </label>
           <label className="settings-choice">
-            <span><strong>Start minimized</strong><small>Applies on the next launch; FluxNet remains available from the tray.</small></span>
+            <span><strong>Start minimized</strong></span>
             <input type="checkbox" checked={settings.startMinimized} onChange={(event) => onSettingsChange({ ...settings, startMinimized: event.currentTarget.checked })} />
           </label>
           <div className="settings-field">
@@ -1259,11 +1256,11 @@ function SettingsPage({
           <div className="settings-field">
             <span>Current installed version</span>
             <strong className="update-version-value">{installedVersion ? `v${installedVersion}` : "Unavailable"}</strong>
+            <small className="settings-note settings-credit-note">Made by Imu Labs</small>
           </div>
           <label className="settings-choice">
             <span>
               <strong>Check for updates at startup</strong>
-              <small>Checks once when FluxNet starts. Updates are never installed automatically.</small>
             </span>
             <input
               type="checkbox"
@@ -1341,9 +1338,6 @@ function SettingsPage({
             </button>
           )}
         </div>
-        <p className="settings-note">
-          Updates are verified by Tauri’s signature check. The configured public verification key is retained, but update checks stay disabled until a signed release and its HTTPS metadata endpoint are publicly available; automatic checking is off by default.
-        </p>
       </section>
 
       <section className="panel settings-section">
@@ -1431,7 +1425,6 @@ function SettingsPage({
             <label className="settings-choice">
               <span>
                 <strong>Sort downloads into folders</strong>
-                <small>Place videos in Videos\ and audio in Music\ inside the default download folder. Explicit Browse or category paths always take priority.</small>
               </span>
               <input
                 type="checkbox"
@@ -1455,17 +1448,16 @@ function SettingsPage({
               />
             </label>
             <label className="settings-choice">
-              <span><strong>Download completed notifications</strong><small>Show a Windows notification after a download completes.</small></span>
+              <span><strong>Download completed notifications</strong></span>
               <input type="checkbox" checked={downloadSettings.notifyOnComplete} onChange={(event) => updateDownloadSettings({ notifyOnComplete: event.currentTarget.checked })} />
             </label>
             <label className="settings-choice">
-              <span><strong>Download failed notifications</strong><small>Show a Windows notification when a download fails.</small></span>
+              <span><strong>Download failed notifications</strong></span>
               <input type="checkbox" checked={downloadSettings.notifyOnFailure} onChange={(event) => updateDownloadSettings({ notifyOnFailure: event.currentTarget.checked })} />
             </label>
             <label className="settings-choice">
               <span>
                 <strong>Use browser login for downloads</strong>
-                <small>Opt-in only. Sends only the clicked site&apos;s cookies for that single download to a temporary file deleted immediately after the job ends.</small>
               </span>
               <input
                 type="checkbox"
@@ -1572,10 +1564,7 @@ function SettingsPage({
           })}
         </div>
         <p className="settings-note">
-          FluxNet verifies each binary’s exact file size and SHA-256 before moving it into its trusted tools directory. Unverified binaries are never executed. You can also use Browse and Verify above as a manual fallback.
-        </p>
-        <p className="settings-note">
-          Third-party media components: <strong>yt-dlp 2026.10.26</strong> (The Unlicense; official standalone Windows release bundle includes Python and third-party notices — github.com/yt-dlp/yt-dlp) and <strong>FFmpeg / FFprobe 9.0.2</strong> (BtbN build, licensed under the GNU Lesser General Public License v3.0 — full license text installed alongside the binaries as <code>FFMPEG-LICENSE.txt</code>; see ffmpeg.org/legal.html).
+          Third-party: <strong>yt-dlp 2026.10.26</strong> (The Unlicense) · <strong>FFmpeg / FFprobe 9.0.2</strong> (LGPL v3.0; full text in <code>FFMPEG-LICENSE.txt</code>).
         </p>
       </section>
 
@@ -1604,11 +1593,7 @@ function SettingsPage({
             <li>Run <code>browser-extension\install-native-host.ps1 -HostExePath src-tauri\target\release\fluxnet_native_host.exe -Browser Both</code>.</li>
             <li>Keep FluxNet open; the extension connects automatically and retries when the app becomes available.</li>
           </ol>
-          <p className="settings-note">
-            Automatic video detection, player overlays, file-type filters, and domain exclusions are managed directly in the Chrome/Edge extension popup.
-          </p>
         </details>
-        <p className="settings-note">The extension connects automatically and retries when FluxNet becomes available; no pairing code is required. Refresh rereads the Windows host registration and recent authenticated extension handshake. “Connected” means a valid Native Messaging request was received within the last 150 seconds. Native Messaging itself is not a persistent connection. No cookies or authorization data are shared.</p>
       </section>
 
       <section className="panel settings-section">
@@ -1628,7 +1613,7 @@ function SettingsPage({
             <input type="number" min={500} max={5000} step={500} value={settings.pingTimeoutMs} onChange={(event) => onSettingsChange({ ...settings, pingTimeoutMs: Number(event.currentTarget.value) })} />
           </label>
           <label className="settings-choice">
-            <span><strong>Network alert notifications</strong><small>Alert after consecutive failed probes; packet loss remains part of quality statistics.</small></span>
+            <span><strong>Network alert notifications</strong></span>
             <input type="checkbox" checked={settings.networkAlertsEnabled} onChange={(event) => onSettingsChange({ ...settings, networkAlertsEnabled: event.currentTarget.checked })} />
           </label>
           <div className="settings-field">
@@ -1650,22 +1635,21 @@ function SettingsPage({
             />
           </div>
         </div>
-        <p className="settings-note">Monitoring interval and ping timeout are applied to Network Monitoring probes. Packet loss is always measured from probe outcomes and cannot be disabled separately.</p>
       </section>
 
       <section className="panel settings-section">
         <div className="panel-heading"><div><div className="eyebrow">ALERTS</div><h2>Notifications</h2></div></div>
         <div className="settings-grid">
           <label className="settings-choice">
-            <span><strong>Download completed</strong><small>Managed above with the download preferences.</small></span>
+            <span><strong>Download completed</strong></span>
             <input type="checkbox" checked={downloadSettings?.notifyOnComplete ?? false} onChange={(event) => updateDownloadSettings({ notifyOnComplete: event.currentTarget.checked })} />
           </label>
           <label className="settings-choice">
-            <span><strong>Download failed</strong><small>Managed above with the download preferences.</small></span>
+            <span><strong>Download failed</strong></span>
             <input type="checkbox" checked={downloadSettings?.notifyOnFailure ?? false} onChange={(event) => updateDownloadSettings({ notifyOnFailure: event.currentTarget.checked })} />
           </label>
           <div className="settings-choice settings-readonly">
-            <span><strong>Network alerts</strong><small>Uses the Network Monitoring failure threshold and cooldown above.</small></span>
+            <span><strong>Network alerts</strong></span>
             <span>{settings.networkAlertsEnabled ? "Enabled" : "Disabled"}</span>
           </div>
         </div>
@@ -1674,7 +1658,6 @@ function SettingsPage({
       {feedback && <div className={`download-feedback is-${feedback.kind}`} role={feedback.kind === "error" ? "alert" : "status"}>{feedback.message}</div>}
       <footer className="settings-footer">
         <button className="secondary-button" type="button" onClick={resetToDefaults} disabled={saving || loading || !settingsLoaded || Boolean(loadError) || !downloadSettings}>Reset to Defaults</button>
-        <span>Settings are stored in FluxNet’s per-user configuration and download history files.</span>
       </footer>
     </div>
   );

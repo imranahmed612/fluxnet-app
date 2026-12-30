@@ -281,14 +281,13 @@ a:focus-visible {
 
 .sidebar-credit {
   width: 100%;
-  margin-top: 10px;
-  padding-top: 9px;
-  border-top: 1px solid var(--os-accent-soft);
+  margin-top: 3px;
   color: var(--os-muted);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 400;
   letter-spacing: 0;
-  text-align: center;
+  line-height: 1.4;
+  text-align: left;
 }
 
 .main-content {
@@ -1484,6 +1483,11 @@ h2 {
   line-height: 1.6;
 }
 
+.settings-credit-note {
+  margin-top: 0;
+  font-weight: 400;
+}
+
 .update-version-value {
   color: var(--theme-text);
   font-size: 12px;
@@ -2146,8 +2150,8 @@ h2 {
   }
 
   .sidebar-credit {
-    margin-top: 7px;
-    padding-top: 7px;
+    margin-top: 0;
+    text-align: center;
   }
 
   .navigation {

@@ -1,9 +1,9 @@
 [package]
 name = "fluxnet"
 default-run = "fluxnet"
-version = "0.2.0"
+version = "0.2.1"
 description = "FluxNet network utility desktop application"
-authors = ["Imran"]
+authors = ["Imu Labs"]
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -62,6 +62,6 @@ windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation"] }
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = 3
+opt-level = "s"
 panic = "abort"
 strip = true

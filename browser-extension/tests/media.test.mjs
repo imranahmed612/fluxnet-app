@@ -5346,7 +5346,7 @@ test("Part 48: overlay escapes a player stacking context when its icon hit-test 
   harness.videos.push(video);
 
   let host;
-  const playlistOverlay = {};
+  const playlistOverlay = { parentElement: playerOuter };
   const hitTargets = [];
   harness.document.elementFromPoint = () => {
     const hit = host?.parentElement === root ? host : playlistOverlay;
@@ -5671,6 +5671,272 @@ test("part 53: remembered quality preselection, always-ask override, and auto-so
   assert.equal(shouldShowAutoSortSuggestion({ filename: "video.mp4", sortDownloadsIntoFolders: false, autoSortSuggestionShown: false }), false);
   assert.equal(shouldShowAutoSortSuggestion({ filename: "song.mp3", sortDownloadsIntoFolders: false, autoSortSuggestionShown: true }), false);
   assert.equal(shouldShowAutoSortSuggestion({ filename: "song.mp3", sortDownloadsIntoFolders: true, autoSortSuggestionShown: false }), false);
+});
+
+test("Part 56: overlay hides under unrelated page UI (Messenger chat, modals, menus, clipping), closes open panel, and preserves Part 48 player-internal click reliability", async () => {
+  const loc = {
+    href: "https://www.facebook.com/watch/?v=dzFrags123",
+    origin: "https://www.facebook.com",
+    hostname: "www.facebook.com",
+    pathname: "/watch/",
+    search: "?v=dzFrags123",
+  };
+  const harness = await createContentScriptHarness([], { location: loc });
+
+  const makeEl = (w, h, opts = {}) => {
+    const el = {
+      tagName: opts.tagName || "DIV",
+      style: {},
+      dataset: {},
+      children: [],
+      parentElement: opts.parentElement || null,
+      isConnected: true,
+      getAttribute: (name) => opts.attrs?.[name] ?? null,
+      append(child) {
+        child.parentElement = this;
+        child.isConnected = true;
+        this.children.push(child);
+      },
+      getBoundingClientRect: () => (
+        typeof opts.rect === "function"
+          ? opts.rect()
+          : { left: opts.left ?? 40, top: opts.top ?? 120, right: (opts.left ?? 40) + w, bottom: (opts.top ?? 120) + h, width: w, height: h }
+      ),
+    };
+    return el;
+  };
+
+  // Wire computed styles for clipping / fixed-position checks via elementsFromPoint harness
+  const root = harness.document.documentElement;
+  const appendToRoot = root.append;
+  root.append = (child) => {
+    const previousChildren = child.parentElement?.children;
+    if (Array.isArray(previousChildren)) {
+      const idx = previousChildren.indexOf(child);
+      if (idx >= 0) previousChildren.splice(idx, 1);
+    }
+    child.parentElement = root;
+    child.isConnected = true;
+    appendToRoot(child);
+  };
+
+  let videoTop = 120;
+  const feedClip = makeEl(720, 1200, { left: 20, top: 80 });
+  const postArticle = makeEl(640, 760, { left: 40, top: 100, parentElement: feedClip, attrs: { role: "article" } });
+  const playerOuter = makeEl(600, 360, {
+    parentElement: postArticle,
+    rect: () => ({ left: 40, top: videoTop, right: 640, bottom: videoTop + 360, width: 600, height: 360 }),
+  });
+  const innerContainer = makeEl(600, 360, {
+    parentElement: playerOuter,
+    rect: () => ({ left: 40, top: videoTop, right: 640, bottom: videoTop + 360, width: 600, height: 360 }),
+  });
+  const playerInternalOverlay = makeEl(600, 360, {
+    parentElement: playerOuter,
+    rect: () => ({ left: 40, top: videoTop, right: 640, bottom: videoTop + 360, width: 600, height: 360 }),
+  });
+
+  // Unrelated Messenger chat panel mounted outside the feed/post
+  const messengerDock = makeEl(340, 460, {
+    left: 500,
+    top: 100,
+    attrs: { role: "dialog" },
+  });
+  const messengerMessage = makeEl(300, 40, {
+    left: 520,
+    top: 140,
+    parentElement: messengerDock,
+  });
+
+  const video = new harness.MockVideo({ paused: false });
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  video.getBoundingClientRect = () => ({ left: 40, top: videoTop, right: 640, bottom: videoTop + 360, width: 600, height: 360 });
+  video.parentElement = innerContainer;
+  video.currentSrc = "blob:https://www.facebook.com/dz-frags-video";
+  video.src = video.currentSrc;
+  harness.videos.push(video);
+
+  // Case 1: Messenger chat is ALREADY open over the video's icon spot on first layout.
+  // The icon MUST hide instead of promoting to viewportLayer above Messenger chat.
+  let stackMode = "messenger";
+  let host;
+  harness.document.elementsFromPoint = () => {
+    if (stackMode === "messenger") {
+      return host && !host.hidden && host.parentElement === root
+        ? [host, messengerMessage, messengerDock, playerInternalOverlay, video]
+        : [messengerMessage, messengerDock, playerInternalOverlay, video];
+    }
+    if (stackMode === "player-intercepted") {
+      return host && !host.hidden && host.parentElement === root
+        ? [host, playerInternalOverlay, video]
+        : [playerInternalOverlay, host, video].filter(Boolean);
+    }
+    // "video-clear"
+    return host && !host.hidden ? [host, video] : [video];
+  };
+
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [video] }]);
+  host = playerOuter.children[0];
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+
+  assert.equal(host.hidden, true, "icon must hide when covered by Messenger chat");
+  assert.notEqual(host.parentElement, root, "unrelated UI must NOT trigger Part 48 viewportLayer escape");
+
+  // Scrolling while still covered by Messenger chat keeps icon hidden
+  videoTop = 180;
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [] }]);
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+  assert.equal(host.hidden, true, "icon must stay hidden while scrolling under Messenger chat");
+
+  // Case 2: Messenger chat closes, and a player-internal overlay intercepts the icon spot.
+  // Icon must reappear AND escape to viewportLayer (Part 48 click reliability preserved!).
+  stackMode = "player-intercepted";
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [] }]);
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+  assert.equal(host.hidden, false, "icon must reappear once uncovered by unrelated UI");
+  assert.equal(host.parentElement, root, "player-internal interception must still promote to viewportLayer");
+  assert.match(host.style.cssText, /position:fixed/);
+
+  // Open the quality panel while uncovered
+  const toggle = host._shadow.querySelector(".toggle");
+  const panel = host._shadow.querySelector(".panel");
+  panel.hidden = true;
+  for (const fn of toggle.listeners.get("click") || []) {
+    fn({ type: "click", preventDefault() {}, stopPropagation() {} });
+  }
+  assert.equal(panel.hidden, false, "clicking uncovered icon opens quality panel");
+
+  // Case 3: Messenger chat re-opens over the viewportLayer icon while quality panel is open.
+  // Even with viewportLayer=true, icon MUST hide and quality panel MUST close cleanly!
+  stackMode = "messenger";
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [messengerDock] }]);
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+  assert.equal(host.hidden, true, "viewportLayer icon must hide when Messenger chat covers its spot");
+  assert.equal(panel.hidden, true, "open quality panel must close when video becomes covered");
+
+  // Case 4: Uncovered again -> icon reappears; then video scrolls completely offscreen while panel is open -> panel closes cleanly
+  stackMode = "video-clear";
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [] }]);
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+  assert.equal(host.hidden, false, "icon reappears cleanly when Messenger chat closes");
+
+  for (const fn of toggle.listeners.get("click") || []) {
+    fn({ type: "click", preventDefault() {}, stopPropagation() {} });
+  }
+  assert.equal(panel.hidden, false, "panel opens again after uncover");
+
+  videoTop = -500;
+  harness.mutationObservers[0].callback([{ type: "childList", addedNodes: [] }]);
+  while (harness.animationFrames.length > 0) harness.animationFrames.shift()();
+  assert.equal(host.hidden, true, "icon hides when video scrolls offscreen");
+  assert.equal(panel.hidden, true, "open quality panel closes when video scrolls away");
+});
+
+test("Part 56b: player-containment and ancestor-clipping helpers distinguish player chrome from fixed/modal/clipped page UI", async () => {
+  const styleMap = new WeakMap();
+  const baseContext = {
+    Element: class {},
+    HTMLVideoElement: class {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    document: {
+      title: "Test",
+      documentElement: { append() {}, dataset: {} },
+      body: {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return true; },
+      createElement: () => ({ dataset: {}, style: {}, attachShadow: () => ({ querySelector: () => null, querySelectorAll: () => [] }) }),
+      querySelectorAll: () => [],
+    },
+    window: { addEventListener() {}, removeEventListener() {} },
+    location: { href: "https://www.facebook.com/", origin: "https://www.facebook.com", hostname: "www.facebook.com", pathname: "/", search: "" },
+    URL,
+    atob,
+    TextDecoder,
+    queueMicrotask,
+    innerHeight: 900,
+    innerWidth: 1400,
+    performance: { getEntriesByName: () => [], getEntriesByType: () => [], now: () => 0 },
+    getComputedStyle: (el) => styleMap.get(el) || { display: "block", visibility: "visible", opacity: "1", position: "static", overflow: "visible" },
+    requestAnimationFrame: () => {},
+    chrome: {
+      runtime: { onMessage: { addListener() {}, removeListener() {} }, sendMessage: () => Promise.resolve({ ok: true }) },
+      storage: { local: { get: () => Promise.resolve({ settings: {} }) } },
+    },
+  };
+  const vmCtx = createContext(baseContext);
+  const [videoSources, gesture, content] = await Promise.all([
+    readFile(new URL("../video-sources.js", import.meta.url), "utf8"),
+    readFile(new URL("../download-gesture.js", import.meta.url), "utf8"),
+    readFile(new URL("../content.js", import.meta.url), "utf8"),
+  ]);
+  new Script([videoSources, gesture, content].join("\n"), { filename: "content-scripts.js" }).runInContext(vmCtx);
+  const { isPlayerInternalElement, isPointClippedByAncestors } = vmCtx.FluxNetOverlayPlacement;
+
+  const makeNode = (rect, opts = {}) => {
+    const node = {
+      tagName: opts.tagName || "DIV",
+      parentElement: opts.parentElement || null,
+      getAttribute: (k) => opts.attrs?.[k] ?? null,
+      getBoundingClientRect: () => rect,
+    };
+    if (opts.style) styleMap.set(node, { display: "block", visibility: "visible", opacity: "1", position: "static", overflow: "visible", ...opts.style });
+    return node;
+  };
+
+  const videoRect = { left: 100, top: 100, right: 700, bottom: 460, width: 600, height: 360 };
+  const clipContainer = makeNode({ left: 80, top: 150, right: 720, bottom: 500, width: 640, height: 350 }, {
+    style: { overflowY: "hidden", overflowX: "visible" },
+  });
+  const reelCard = makeNode({ left: 100, top: 100, right: 700, bottom: 460, width: 600, height: 360 }, { parentElement: clipContainer });
+  const playerWrapper = makeNode(videoRect, { parentElement: reelCard });
+  const video = makeNode(videoRect, { tagName: "VIDEO", parentElement: playerWrapper });
+
+  const playerChild = makeNode(videoRect, { parentElement: playerWrapper });
+  const boundedSiblingChrome = makeNode(videoRect, { parentElement: reelCard });
+  const boundedSiblingBtn = makeNode({ left: 660, top: 108, right: 692, bottom: 140, width: 32, height: 32 }, { parentElement: boundedSiblingChrome });
+  const dropdownMenuInsidePlayer = makeNode({ left: 500, top: 120, right: 680, bottom: 320, width: 180, height: 200 }, {
+    parentElement: playerWrapper,
+    attrs: { role: "menu" },
+  });
+  const fixedNavbar = makeNode({ left: 0, top: 0, right: 1400, bottom: 56, width: 1400, height: 56 }, {
+    style: { position: "fixed" },
+    attrs: { role: "banner" },
+  });
+  const messengerPanel = makeNode({ left: 600, top: 100, right: 940, bottom: 600, width: 340, height: 500 }, {
+    style: { position: "fixed" },
+  });
+  const messengerMsg = makeNode({ left: 620, top: 120, right: 900, bottom: 160, width: 280, height: 40 }, {
+    parentElement: messengerPanel,
+  });
+
+  // Player-internal elements pass
+  assert.equal(isPlayerInternalElement(video, video, videoRect, playerWrapper), true);
+  assert.equal(isPlayerInternalElement(playerChild, video, videoRect, playerWrapper), true);
+  assert.equal(isPlayerInternalElement(boundedSiblingBtn, video, videoRect, playerWrapper), true);
+
+  // Unrelated page UI fails
+  assert.equal(isPlayerInternalElement(dropdownMenuInsidePlayer, video, videoRect, playerWrapper), false);
+  assert.equal(isPlayerInternalElement(fixedNavbar, video, videoRect, playerWrapper), false);
+  assert.equal(isPlayerInternalElement(messengerMsg, video, videoRect, playerWrapper), false);
+  assert.equal(isPlayerInternalElement(baseContext.document.body, video, videoRect, playerWrapper), false);
+  assert.equal(isPlayerInternalElement(null, video, videoRect, playerWrapper), false);
+
+  // Video inside a lightbox dialog: player child inside the SAME dialog is still allowed
+  const lightboxDialog = makeNode({ left: 50, top: 50, right: 800, bottom: 520, width: 750, height: 470 }, {
+    attrs: { role: "dialog", "aria-modal": "true" },
+    style: { position: "fixed" },
+  });
+  const lightboxPlayer = makeNode(videoRect, { parentElement: lightboxDialog });
+  const lightboxVideo = makeNode(videoRect, { tagName: "VIDEO", parentElement: lightboxPlayer });
+  const lightboxOverlay = makeNode(videoRect, { parentElement: lightboxPlayer });
+  assert.equal(isPlayerInternalElement(lightboxOverlay, lightboxVideo, videoRect, lightboxPlayer), true);
+
+  // Ancestor overflow clipping check: clipContainer top is 150, so y=122 is clipped and y=200 is visible
+  assert.equal(isPointClippedByAncestors(video, 678, 122), true, "point above overflow-y:hidden clip edge is clipped");
+  assert.equal(isPointClippedByAncestors(video, 678, 200), false, "point inside overflow-y:hidden clip rect is visible");
 });
 
 
